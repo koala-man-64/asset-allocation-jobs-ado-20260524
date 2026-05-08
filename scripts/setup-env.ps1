@@ -55,7 +55,7 @@ function Parse-EnvFile {
 function Load-ContractRows {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path $Path)) { throw "Env contract not found at $Path" }
-    return @(Import-Csv -Path $Path | Where-Object { $_.template -eq "true" -and $_.github_storage -in @("var", "secret") })
+    return @(Import-Csv -Path $Path | Where-Object { $_.template -eq "true" -and $_.ado_storage -in @("variable", "keyvault", "secret") })
 }
 
 function ConvertFrom-SecureStringPlain {
@@ -271,7 +271,7 @@ $results = New-Object System.Collections.Generic.List[object]
 foreach ($row in $contractRows) {
     $name = $row.name
     $description = (($row.notes | Out-String).Trim())
-    $isSecret = $row.github_storage -eq "secret"
+    $isSecret = $row.ado_storage -in @("keyvault", "secret")
     $defaultValue = if ($templateMap.ContainsKey($name)) { Normalize-EnvValue -Value $templateMap[$name] } else { "" }
 
     if ($existingMap.ContainsKey($name) -and -not [string]::IsNullOrWhiteSpace($existingMap[$name])) {

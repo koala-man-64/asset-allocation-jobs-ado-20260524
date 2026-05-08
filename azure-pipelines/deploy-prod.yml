@@ -1,0 +1,176 @@
+name: jobs-deploy-prod-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+parameters:
+  - name: imageDigest
+    displayName: Manual image digest override
+    type: string
+    default: ""
+  - name: releaseSourceSha
+    displayName: Manual release source SHA
+    type: string
+    default: ""
+  - name: rollbackReason
+    displayName: Rollback reason
+    type: string
+    default: ""
+
+resources:
+  pipelines:
+    - pipeline: jobsRelease
+      source: asset-allocation-jobs-release
+      trigger:
+        branches:
+          include:
+            - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-aa-prod-shared
+  - group: vg-aa-prod-jobs
+  - group: vg-aa-prod-secrets-runtime
+  - name: PYTHON_VERSION
+    value: "3.14"
+
+stages:
+  - stage: DeployProd
+    displayName: Deploy jobs production
+    jobs:
+      - deployment: DeployJobs
+        displayName: Deploy Container Apps Jobs by digest
+        environment: prod-jobs
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - ${{ if eq(parameters.imageDigest, '') }}:
+                    - download: jobsRelease
+                      artifact: jobs-release
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: "$(PYTHON_VERSION)"
+
+                - task: PipAuthenticate@1
+                  inputs:
+                    artifactFeeds: AdaptiveAssetAllocation/asset-allocation-packages
+                    onlyAddExtraIndex: true
+
+                - script: |
+                    set -euo pipefail
+                    if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
+                      if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
+                        echo "releaseSourceSha is required when imageDigest is supplied." >&2
+                        exit 1
+                      fi
+                      case "${MANUAL_IMAGE_DIGEST}" in
+                        *@sha256:*) ;;
+                        *) echo "Manual imageDigest must be an immutable image@sha256 digest." >&2; exit 1 ;;
+                      esac
+                      echo "##vso[task.setvariable variable=IMAGE_DIGEST]${MANUAL_IMAGE_DIGEST}"
+                      echo "##vso[task.setvariable variable=RELEASE_SOURCE_SHA]${MANUAL_RELEASE_SOURCE_SHA}"
+                      echo "##vso[task.setvariable variable=DEPLOY_SOURCE]manual-digest"
+                      exit 0
+                    fi
+                    manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
+                    python - <<'PY' "${manifest}"
+                    import json
+                    import sys
+                    from pathlib import Path
+                    manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+                    digest = str(manifest.get("image_digest") or "")
+                    if "@sha256:" not in digest:
+                        raise SystemExit(f"release-manifest.json image_digest is not immutable: {digest!r}")
+                    print(f"##vso[task.setvariable variable=IMAGE_DIGEST]{digest}")
+                    print(f"##vso[task.setvariable variable=RELEASE_SOURCE_SHA]{manifest['source_sha']}")
+                    print("##vso[task.setvariable variable=DEPLOY_SOURCE]jobs-release")
+                    PY
+                  displayName: Resolve rollout image
+                  env:
+                    MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
+                    MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
+
+                - task: AzureCLI@2
+                  displayName: Render, deploy, and verify jobs
+                  inputs:
+                    azureSubscription: sc-asset-allocation-prod-deploy
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      python scripts/workflows/install_jobs_dependencies.py \
+                        --jobs-path . \
+                        --requirements requirements.lock.txt \
+                        --editable-no-deps . \
+                        --pip-check
+                      mkdir -p artifacts/deploy-support/redacted-manifests
+                      python scripts/workflows/capture_current_job_images.py \
+                        --deploy-dir deploy \
+                        --resource-group "${RESOURCE_GROUP}" \
+                        --output artifacts/previous-job-images.json
+                      identity_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
+                      identity_client_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query clientId -o tsv)"
+                      environment_id="$(az containerapp env show --name "${CONTAINER_APPS_ENVIRONMENT_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
+                      export JOB_IMAGE="${IMAGE_DIGEST}"
+                      export ACR_PULL_IDENTITY_RESOURCE_ID="${identity_id}"
+                      export ACR_PULL_IDENTITY_CLIENT_ID="${identity_client_id}"
+                      export CONTAINER_APPS_ENVIRONMENT_ID="${environment_id}"
+                      python scripts/workflows/render_and_apply_job_manifests.py \
+                        --deploy-dir deploy \
+                        --rendered-dir artifacts/rendered \
+                        --redacted-dir artifacts/deploy-support/redacted-manifests \
+                        --resource-group "${RESOURCE_GROUP}"
+                      python scripts/workflows/verify_deployed_job_images.py \
+                        --rendered-dir artifacts/rendered \
+                        --resource-group "${RESOURCE_GROUP}" \
+                        --expected-image "${IMAGE_DIGEST}"
+                      python scripts/workflows/verify_deployed_job_runtime.py \
+                        --rendered-dir artifacts/rendered \
+                        --resource-group "${RESOURCE_GROUP}" \
+                        --expected-image "${IMAGE_DIGEST}"
+                      python scripts/workflows/delete_retired_jobs.py --resource-group "${RESOURCE_GROUP}"
+                  env:
+                    AZURE_STORAGE_CONNECTION_STRING: $(AZURE_STORAGE_CONNECTION_STRING)
+                    FRED_API_KEY: $(FRED_API_KEY)
+                    NASDAQ_API_KEY: $(NASDAQ_API_KEY)
+                    MASSIVE_API_KEY: $(MASSIVE_API_KEY)
+                    ALPHA_VANTAGE_API_KEY: $(ALPHA_VANTAGE_API_KEY)
+                    ALPACA_KEY_ID: $(ALPACA_KEY_ID)
+                    ALPACA_SECRET_KEY: $(ALPACA_SECRET_KEY)
+                    POSTGRES_DSN: $(POSTGRES_DSN)
+                    ASSET_ALLOCATION_API_SCOPE: $(ASSET_ALLOCATION_API_SCOPE)
+
+                - script: |
+                    set -euo pipefail
+                    mkdir -p artifacts/deploy-support
+                    python - <<'PY'
+                    import json
+                    import os
+                    from pathlib import Path
+
+                    payload = {
+                        "image_digest": os.environ["IMAGE_DIGEST"],
+                        "release_source_sha": os.environ["RELEASE_SOURCE_SHA"],
+                        "deploy_source": os.environ["DEPLOY_SOURCE"],
+                        "rollback_reason": os.environ.get("ROLLBACK_REASON") or "",
+                    }
+                    Path("artifacts/deploy-support/deploy-provenance.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                    PY
+                  displayName: Write deploy provenance
+                  env:
+                    ROLLBACK_REASON: ${{ parameters.rollbackReason }}
+
+                - script: |
+                    set -euo pipefail
+                    python scripts/azure-devops/assert_clean_artifacts.py artifacts/deploy-support artifacts/previous-job-images.json
+                  displayName: Verify deployment evidence contains no secrets
+
+                - publish: artifacts
+                  artifact: jobs-deploy-evidence
+                  condition: always()

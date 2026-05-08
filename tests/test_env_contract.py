@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 ALLOWED_CLASSES = {"deploy_var", "secret"}
-ALLOWED_STORAGE = {"var", "secret"}
+ALLOWED_STORAGE = {"variable", "secret", "keyvault", "feed"}
 ALLOWED_SOURCES = {"deploy_config", "secret_store"}
 ALLOWED_TEMPLATE_FLAGS = {"true", "false"}
 WORKFLOW_VAR_PATTERN = re.compile(r"\bvars\.([A-Z][A-Z0-9_]+)\b")
@@ -76,7 +76,7 @@ def test_contract_rows_are_well_formed() -> None:
     assert len(names) == len(set(names))
     for row in rows:
         assert row["class"] in ALLOWED_CLASSES
-        assert row["github_storage"] in ALLOWED_STORAGE
+        assert row["ado_storage"] in ALLOWED_STORAGE
         assert row["source_of_truth"] in ALLOWED_SOURCES
         assert row["template"] in ALLOWED_TEMPLATE_FLAGS
 
@@ -94,20 +94,20 @@ def test_workflow_refs_are_documented() -> None:
     contract = contract_map()
     for name in workflow_refs(WORKFLOW_VAR_PATTERN):
         assert name in contract
-        assert contract[name]["github_storage"] == "var"
+        assert contract[name]["ado_storage"] in {"variable", "feed"}
 
     for name in workflow_refs(WORKFLOW_SECRET_PATTERN):
         assert name in contract
-        assert contract[name]["github_storage"] == "secret"
+        assert contract[name]["ado_storage"] in {"secret", "keyvault", "feed"}
 
 
 def test_sync_script_reads_repo_local_contract() -> None:
-    text = (repo_root() / "scripts" / "sync-all-to-github.ps1").read_text(encoding="utf-8")
+    text = (repo_root() / "scripts" / "sync-all-to-azure-devops.ps1").read_text(encoding="utf-8")
     assert 'Join-Path $repoRoot "docs\\ops\\env-contract.csv"' in text
     assert 'Join-Path $repoRoot ".env.web"' in text
 
 
-def test_sync_script_dry_run_ignores_undocumented_env_keys(tmp_path: Path) -> None:
+def test_sync_script_dry_run_rejects_undocumented_env_keys(tmp_path: Path) -> None:
     root = repo_root()
     temp_repo = tmp_path / "repo"
     scripts_dir = temp_repo / "scripts"
@@ -117,8 +117,8 @@ def test_sync_script_dry_run_ignores_undocumented_env_keys(tmp_path: Path) -> No
     docs_ops_dir.mkdir(parents=True)
     bin_dir.mkdir()
 
-    (scripts_dir / "sync-all-to-github.ps1").write_text(
-        (root / "scripts" / "sync-all-to-github.ps1").read_text(encoding="utf-8"),
+    (scripts_dir / "sync-all-to-azure-devops.ps1").write_text(
+        (root / "scripts" / "sync-all-to-azure-devops.ps1").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
     (docs_ops_dir / "env-contract.csv").write_text(
@@ -140,20 +140,22 @@ def test_sync_script_dry_run_ignores_undocumented_env_keys(tmp_path: Path) -> No
     (bin_dir / "gh.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
 
     completed = subprocess.run(
-        powershell_script_command(scripts_dir / "sync-all-to-github.ps1", "-DryRun"),
+        powershell_script_command(scripts_dir / "sync-all-to-azure-devops.ps1", "-DryRun"),
         cwd=temp_repo,
-        check=True,
         capture_output=True,
         text=True,
         env={**os.environ, "PATH": str(bin_dir) + ";" + os.environ.get("PATH", "")},
     )
 
-    assert "Ignoring undocumented .env.web keys: BEA_API_KEY" in completed.stdout
+    assert completed.returncode != 0
+    assert ".env.web contains undocumented keys: BEA_API_KEY" in (
+        completed.stdout + completed.stderr
+    )
 
 
 def test_env_bootstrap_scripts_handle_control_plane_bootstrap_secrets() -> None:
     setup_text = (repo_root() / "scripts" / "setup-env.ps1").read_text(encoding="utf-8")
-    sync_text = (repo_root() / "scripts" / "sync-all-to-github.ps1").read_text(encoding="utf-8")
+    sync_text = (repo_root() / "scripts" / "sync-all-to-azure-devops.ps1").read_text(encoding="utf-8")
     env_contract = (repo_root() / "docs" / "ops" / "env-contract.csv").read_text(encoding="utf-8")
 
     assert "Test-CanAutoDiscoverSecretValue" in setup_text
@@ -161,8 +163,8 @@ def test_env_bootstrap_scripts_handle_control_plane_bootstrap_secrets() -> None:
     assert '"ASSET_ALLOCATION_API_SCOPE"' in setup_text
     assert "asset-allocation-api" in setup_text
     assert "Get-ContainerAppFqdn" not in setup_text
-    assert "ASSET_ALLOCATION_API_BASE_URL,deploy_var,var" in env_contract
-    assert "ASSET_ALLOCATION_API_SCOPE" in sync_text
+    assert "ASSET_ALLOCATION_API_BASE_URL,deploy_var,variable" in env_contract
+    assert "az pipelines variable-group variable update" in sync_text
 
 
 def test_setup_env_dry_run_reports_sources_without_prompting() -> None:

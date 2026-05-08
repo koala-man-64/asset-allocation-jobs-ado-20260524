@@ -504,7 +504,7 @@ def test_results_reconcile_job_is_scheduled_reconciler_and_not_dry_run() -> None
     assert "name: ASSET_ALLOCATION_API_TIMEOUT_SECONDS" in text
     assert 'value: "600"' in text
     assert "RESULTS_RECONCILE_JOB=results-reconcile-job" in env_template
-    assert "RESULTS_RECONCILE_JOB,deploy_var,var,deploy_config,true" in env_contract
+    assert "RESULTS_RECONCILE_JOB,deploy_var,variable,deploy_config,true" in env_contract
 
 
 def test_symbol_cleanup_job_is_scheduled_and_points_to_worker_module() -> None:

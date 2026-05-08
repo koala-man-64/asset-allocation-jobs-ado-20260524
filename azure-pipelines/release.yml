@@ -1,0 +1,157 @@
+name: jobs-release-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+resources:
+  pipelines:
+    - pipeline: jobsQuality
+      source: asset-allocation-jobs-quality
+      trigger:
+        branches:
+          include:
+            - main
+    - pipeline: runtimeCommonRelease
+      source: asset-allocation-runtime-common-release
+      trigger:
+        branches:
+          include:
+            - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: vg-aa-prod-shared
+  - group: vg-aa-prod-jobs
+  - name: AZURE_ARTIFACTS_PROJECT_FEED
+    value: AdaptiveAssetAllocation/asset-allocation-packages
+  - name: IMAGE_REPOSITORY
+    value: asset-allocation-jobs
+  - name: PYTHON_VERSION
+    value: "3.14"
+
+stages:
+  - stage: Release
+    displayName: Build and publish jobs image
+    condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    jobs:
+      - deployment: PublishJobsImage
+        displayName: Publish jobs image to ACR
+        environment: prod-acr-release
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 0
+
+                - task: UsePythonVersion@0
+                  inputs:
+                    versionSpec: "$(PYTHON_VERSION)"
+
+                - task: PipAuthenticate@1
+                  inputs:
+                    artifactFeeds: "$(AZURE_ARTIFACTS_PROJECT_FEED)"
+                    onlyAddExtraIndex: true
+
+                - script: |
+                    set -euo pipefail
+                    python scripts/workflows/install_jobs_dependencies.py \
+                      --jobs-path . \
+                      --requirements requirements.lock.txt \
+                      --include-dev-lockfile \
+                      --editable-no-deps . \
+                      --pip-check
+                    python -m ruff check .
+                    python -m pytest -q
+                    python scripts/workflows/validate_shared_dependency_compatibility.py
+                    python scripts/workflows/resolve_shared_versions.py > artifacts-versions.env
+                    cat artifacts-versions.env
+                    while IFS='=' read -r key value; do
+                      test -n "${key}" || continue
+                      echo "##vso[task.setvariable variable=${key}]${value}"
+                    done < artifacts-versions.env
+                  displayName: Release validation and version resolution
+
+                - task: AzureCLI@2
+                  displayName: Build and push immutable jobs image
+                  inputs:
+                    azureSubscription: sc-asset-allocation-prod-acr-push
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      : "${ACR_NAME:?Set ACR_NAME in vg-aa-prod-shared.}"
+                      registry="${ACR_LOGIN_SERVER:-}"
+                      if [ -z "${registry}" ]; then
+                        registry="$(az acr show --name "${ACR_NAME}" --query loginServer -o tsv)"
+                      fi
+                      registry="${registry#https://}"
+                      registry="${registry%/}"
+                      image_ref="${registry}/${IMAGE_REPOSITORY}:${BUILD_SOURCEVERSION}"
+                      az acr login --name "${ACR_NAME}"
+                      DOCKER_BUILDKIT=1 docker build --pull \
+                        --file Dockerfile \
+                        --label "org.opencontainers.image.source=${BUILD_REPOSITORY_URI}" \
+                        --label "org.opencontainers.image.revision=${BUILD_SOURCEVERSION}" \
+                        --build-arg "CONTRACTS_VERSION=${CONTRACTS_VERSION}" \
+                        --build-arg "RUNTIME_COMMON_VERSION=${RUNTIME_COMMON_VERSION}" \
+                        --tag "${image_ref}" \
+                        .
+                      docker push "${image_ref}"
+                      image_digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${image_ref}")"
+                      test -n "${image_digest}"
+                      echo "##vso[task.setvariable variable=IMAGE_REF]${image_ref}"
+                      echo "##vso[task.setvariable variable=IMAGE_DIGEST]${image_digest}"
+                  env:
+                    CONTRACTS_VERSION: $(contracts_version)
+                    RUNTIME_COMMON_VERSION: $(runtime_common_version)
+
+                - script: |
+                    set -euo pipefail
+                    mkdir -p artifacts
+                    python - <<'PY'
+                    import json
+                    import os
+                    from pathlib import Path
+
+                    artifact_uri = (
+                        f"{os.environ['SYSTEM_COLLECTIONURI']}{os.environ['SYSTEM_TEAMPROJECT']}"
+                        f"/_build/results?buildId={os.environ['BUILD_BUILDID']}&view=artifacts&type=publishedArtifacts"
+                    )
+                    manifest = {
+                        "schema_version": 1,
+                        "ci_provider": "azure-devops",
+                        "repo": "asset-allocation-jobs",
+                        "source_repo": os.environ["BUILD_REPOSITORY_NAME"],
+                        "source_sha": os.environ["BUILD_SOURCEVERSION"],
+                        "build_id": os.environ["BUILD_BUILDID"],
+                        "pipeline_definition_id": os.environ["BUILD_DEFINITIONID"],
+                        "run_id": os.environ["BUILD_BUILDID"],
+                        "run_attempt": os.environ["BUILD_BUILDNUMBER"],
+                        "artifact_uri": artifact_uri,
+                        "artifact_kind": "container-image",
+                        "artifact_ref": os.environ["IMAGE_REF"],
+                        "artifact_hashes": {"image_digest": os.environ["IMAGE_DIGEST"]},
+                        "image_digest": os.environ["IMAGE_DIGEST"],
+                        "package_version": os.environ["JOBS_VERSION"],
+                        "version_matrix": {
+                            "contracts": os.environ["CONTRACTS_VERSION"],
+                            "runtime_common": os.environ["RUNTIME_COMMON_VERSION"],
+                            "control_plane": None,
+                            "jobs": os.environ["JOBS_VERSION"],
+                            "ui": None,
+                        },
+                    }
+                    Path("artifacts/release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                    PY
+                  displayName: Write release manifest
+                  env:
+                    CONTRACTS_VERSION: $(contracts_version)
+                    RUNTIME_COMMON_VERSION: $(runtime_common_version)
+                    JOBS_VERSION: $(jobs_version)
+
+                - publish: artifacts
+                  artifact: jobs-release
+                  displayName: Publish retained release manifest

@@ -27,7 +27,7 @@ def test_jobs_repo_does_not_ship_shared_azure_provisioners() -> None:
 def test_jobs_repo_keeps_repo_local_env_bootstrap_scripts() -> None:
     scripts_dir = repo_root() / "scripts"
     assert (scripts_dir / "setup-env.ps1").exists()
-    assert (scripts_dir / "sync-all-to-github.ps1").exists()
+    assert (scripts_dir / "sync-all-to-azure-devops.ps1").exists()
 
 
 def test_delete_all_jobs_discovers_aca_jobs_dynamically() -> None:
