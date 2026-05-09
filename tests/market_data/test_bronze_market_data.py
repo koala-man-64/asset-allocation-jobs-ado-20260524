@@ -1157,10 +1157,36 @@ def test_main_async_records_no_history_candidate_for_market_history_gap(unique_t
 
 
 def test_main_async_treats_noncritical_provider_failures_as_warnings(unique_ticker):
-    symbol = unique_ticker
+    successful_symbol = unique_ticker
+    failing_symbol = f"{unique_ticker}_FAIL"
     client_manager = MagicMock()
 
-    def _raise_provider_error(*_args, **_kwargs) -> None:
+    def _download_or_raise_provider_error(
+        symbol: str,
+        _client_manager,
+        *,
+        collected_symbol_frames,
+        collected_lock=None,
+        existing_symbol_df=None,
+        **_,
+    ) -> None:
+        del _client_manager, collected_lock, existing_symbol_df
+        if symbol == successful_symbol:
+            collected_symbol_frames[symbol] = pd.DataFrame(
+                [
+                    {
+                        "Date": "2024-01-03",
+                        "Open": 10.0,
+                        "High": 11.0,
+                        "Low": 9.5,
+                        "Close": 10.5,
+                        "Volume": 100.0,
+                        "ShortInterest": None,
+                        "ShortVolume": None,
+                    }
+                ]
+            )
+            return
         raise bronze.MassiveGatewayError(
             "Massive auth failed.",
             status_code=403,
@@ -1175,7 +1201,7 @@ def test_main_async_treats_noncritical_provider_failures_as_warnings(unique_tick
             return_value=_sync_result(),
         ), patch(
             "tasks.market_data.bronze_market_data.symbol_availability.get_domain_symbols",
-            return_value=pd.DataFrame({"Symbol": [symbol]}),
+            return_value=pd.DataFrame({"Symbol": [successful_symbol, failing_symbol]}),
         ), patch(
             "tasks.market_data.bronze_market_data.bronze_bucketing.bronze_layout_mode",
             return_value="alpha26",
@@ -1193,7 +1219,7 @@ def test_main_async_treats_noncritical_provider_failures_as_warnings(unique_tick
             return_value=1,
         ), patch(
             "tasks.market_data.bronze_market_data._download_and_save_raw_with_recovery",
-            side_effect=_raise_provider_error,
+            side_effect=_download_or_raise_provider_error,
         ), patch(
             "tasks.market_data.bronze_market_data.resolve_job_run_status",
             return_value=("succeededWithWarnings", 0),

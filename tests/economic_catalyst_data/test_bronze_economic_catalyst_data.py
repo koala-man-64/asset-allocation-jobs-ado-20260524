@@ -20,6 +20,8 @@ def _config(**overrides: object) -> EconomicCatalystConfig:
         "general_poll_minutes": 15,
         "fred_api_key": "fred",
         "alpha_vantage_api_key": "av",
+        "alpha_vantage_circuit_failure_threshold": 3,
+        "alpha_vantage_circuit_open_seconds": 300.0,
         "massive_api_key": "massive",
         "alpaca_key_id": "alpaca-key",
         "alpaca_secret_key": "alpaca-secret",

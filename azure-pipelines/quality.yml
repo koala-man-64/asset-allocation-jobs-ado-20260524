@@ -10,14 +10,6 @@ pr:
     include:
       - main
 
-schedules:
-  - cron: "30 9 * * 1"
-    displayName: Weekly jobs security scan
-    branches:
-      include:
-        - main
-    always: true
-
 pool:
   vmImage: ubuntu-latest
 
@@ -70,33 +62,3 @@ stages:
               set -euo pipefail
               docker build --pull --file Dockerfile --tag asset-allocation-jobs:ci .
             displayName: Build jobs image
-
-      - job: Security
-        displayName: Security governance
-        condition: or(eq(variables['Build.Reason'], 'Schedule'), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
-        steps:
-          - checkout: self
-
-          - task: UsePythonVersion@0
-            inputs:
-              versionSpec: "$(PYTHON_VERSION)"
-
-          - task: PipAuthenticate@1
-            inputs:
-              artifactFeeds: "$(AZURE_ARTIFACTS_PROJECT_FEED)"
-              onlyAddExtraIndex: true
-
-          - script: |
-              set -euo pipefail
-              python scripts/workflows/install_jobs_dependencies.py \
-                --jobs-path . \
-                --requirements requirements.lock.txt \
-                --include-dev-lockfile \
-                --editable-no-deps . \
-                --pip-check
-              python scripts/workflows/run_security_governance.py --artifacts-dir artifacts
-            displayName: Run security governance
-
-          - publish: artifacts
-            artifact: jobs-security
-            condition: always()

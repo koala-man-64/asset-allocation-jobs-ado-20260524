@@ -26,6 +26,8 @@ def _config(
         general_poll_minutes=15,
         fred_api_key=fred_api_key,
         alpha_vantage_api_key="",
+        alpha_vantage_circuit_failure_threshold=3,
+        alpha_vantage_circuit_open_seconds=300.0,
         massive_api_key=massive_api_key,
         alpaca_key_id="",
         alpaca_secret_key="",

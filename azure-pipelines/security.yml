@@ -1,0 +1,53 @@
+name: jobs-security-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+schedules:
+  - cron: "30 9 * * 1"
+    displayName: Weekly jobs security scan
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  AZURE_ARTIFACTS_PROJECT_FEED: AdaptiveAssetAllocation/asset-allocation-packages
+  PYTHON_VERSION: "3.14"
+
+stages:
+  - stage: Security
+    displayName: Jobs security
+    jobs:
+      - job: PythonAudit
+        displayName: Python dependency audit and governance
+        steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "$(PYTHON_VERSION)"
+
+          - task: PipAuthenticate@1
+            inputs:
+              artifactFeeds: "$(AZURE_ARTIFACTS_PROJECT_FEED)"
+              onlyAddExtraIndex: true
+
+          - script: |
+              set -euo pipefail
+              python scripts/workflows/run_security_governance.py --artifacts-dir artifacts
+            displayName: Run security governance
+
+          - publish: artifacts
+            artifact: jobs-security
+            condition: always()

@@ -1627,13 +1627,80 @@ def test_verify_deployed_job_runtime_detects_drift_without_printing_env_values(
 def test_run_security_governance_invokes_expected_commands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     module = load_module("scripts/workflows/run_security_governance.py", "run_security_governance")
     commands: list[list[str]] = []
-    monkeypatch.setattr(module, "run", lambda command, allow_failure=False: commands.append(list(command)))
+    audits: list[tuple[str, str, tuple[str, ...]]] = []
+
+    monkeypatch.setattr(
+        module,
+        "run",
+        lambda command, allow_failure=False: commands.append(list(command))
+        or subprocess.CompletedProcess(command, 0),
+    )
+    monkeypatch.setattr(
+        module,
+        "install_pip_audit",
+        lambda python_exe, artifacts_dir: commands.append(
+            [python_exe, "install_pip_audit", str(artifacts_dir)]
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "run_pip_audit",
+        lambda source, requirements_path, output_path, ignore_vulns=(): audits.append(
+            (source, str(requirements_path), tuple(ignore_vulns))
+        )
+        or module.AuditResult(
+            source=source,
+            report_path=str(output_path),
+            finding_count=0,
+            unknown_severity_count=0,
+            max_severity=None,
+            failing_findings=[],
+        ),
+    )
 
     module.run_security_governance(tmp_path / "artifacts")
 
     assert commands[0][:4] == [module.sys.executable, "-m", "pip", "install"]
-    assert ["pip-audit", "--strict", "-r", "requirements.lock.txt"] in commands
+    assert audits == [
+        ("runtime", "requirements.lock.txt", ()),
+        ("dev", "requirements-dev.lock.txt", (module.IGNORED_DEV_VULN,)),
+    ]
     assert any("scripts/dependency_governance.py" in part for command in commands for part in command)
+    assert (tmp_path / "artifacts" / "dependency-audit-summary.json").exists()
+
+
+def test_run_security_governance_fails_only_on_high_or_critical_vulnerabilities(tmp_path: Path) -> None:
+    module = load_module("scripts/workflows/run_security_governance.py", "run_security_governance_threshold")
+
+    medium_result = module.evaluate_audit_report(
+        "runtime",
+        tmp_path / "medium.json",
+        {
+            "dependencies": [
+                {
+                    "name": "example-medium",
+                    "vulns": [{"id": "MEDIUM-1", "severity": "medium"}],
+                }
+            ]
+        },
+    )
+    high_result = module.evaluate_audit_report(
+        "runtime",
+        tmp_path / "high.json",
+        {
+            "dependencies": [
+                {
+                    "name": "example-high",
+                    "vulns": [{"id": "HIGH-1", "severity": [{"score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}],
+                }
+            ]
+        },
+    )
+
+    assert medium_result.max_severity == 4.0
+    assert medium_result.failing_findings == []
+    assert high_result.max_severity == 9.8
+    assert high_result.failing_findings[0].vulnerability_id == "HIGH-1"
 
 
 def test_trigger_job_uses_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
