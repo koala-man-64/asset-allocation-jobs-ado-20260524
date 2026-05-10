@@ -37,6 +37,7 @@ _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 60.0
 _TRADING_DAYS_PER_YEAR = 252.0
 _TRADING_MINUTES_PER_DAY = 390.0
 _DEFAULT_ROLLING_WINDOW_DAYS = 63
+_RANKING_COLUMNS = ["rebalance_ts", "symbol", "score", "ordinal", "selected", "target_weight", "target_notional"]
 _RESEARCH_INTEGRITY_STRICT = "strict"
 _RESEARCH_INTEGRITY_LEGACY = "legacy_replay"
 _SLOW_AVAILABILITY_COLUMNS = (
@@ -668,6 +669,7 @@ def validate_backtest_submission(
     end_ts: datetime,
     bar_size: str | None,
 ) -> list[datetime]:
+    _validate_strategy_execution_policy(definition)
     table_specs = universe_service._load_gold_table_specs(dsn)
     required = _required_columns(definition)
     missing_tables = [name for name in required if name not in table_specs]
@@ -720,9 +722,24 @@ def validate_backtest_submission(
 
 
 def _empty_ranking_frame() -> pd.DataFrame:
-    return pd.DataFrame(
-        columns=["rebalance_ts", "symbol", "score", "ordinal", "selected", "target_weight", "target_notional"]
-    )
+    return pd.DataFrame(columns=_RANKING_COLUMNS)
+
+
+def _validate_strategy_execution_policy(definition: ResolvedBacktestDefinition) -> None:
+    strategy_config = definition.strategy_config
+    if not getattr(strategy_config, "longOnly", True):
+        raise ValueError("Strategy backtests only support longOnly=true until short accounting is implemented.")
+
+    policy = getattr(strategy_config, "positionPolicy", None)
+    if policy is None:
+        return
+
+    allowed_asset_classes = set(getattr(policy, "allowedAssetClasses", None) or ["equity"])
+    if "equity" not in allowed_asset_classes:
+        raise ValueError(
+            "Strategy backtests support equity execution only; "
+            "positionPolicy.allowedAssetClasses must include 'equity'."
+        )
 
 
 def _position_policy(definition: ResolvedBacktestDefinition) -> Any | None:
@@ -749,8 +766,11 @@ def _target_size_for_selection(
 
     policy = _position_policy(definition)
     if policy is None or getattr(policy, "targetPositionSize", None) is None:
-        configured_top_n = max(int(definition.strategy_config.topN), 1)
-        return float(target_weight_multiplier) / configured_top_n, None
+        allocation_slots = max(int(definition.strategy_config.topN), 1)
+        max_open_positions = getattr(policy, "maxOpenPositions", None) if policy is not None else None
+        if max_open_positions is not None:
+            allocation_slots = max(min(allocation_slots, int(max_open_positions)), 1)
+        return float(target_weight_multiplier) / allocation_slots, None
 
     target_size = policy.targetPositionSize
     max_size = getattr(policy, "maxPositionSize", None)
@@ -855,7 +875,7 @@ def _score_snapshot(
     filtered["target_weight"] = np.where(filtered["selected"], target_weight, 0.0)
     filtered["target_notional"] = np.where(filtered["selected"] & (target_notional is not None), target_notional, None)
     filtered["rebalance_ts"] = pd.Timestamp(rebalance_ts)
-    return filtered[["rebalance_ts", "symbol", "score", "ordinal", "selected", "target_weight", "target_notional"]]
+    return filtered[_RANKING_COLUMNS]
 
 
 def _market_row(snapshot: pd.DataFrame | dict[str, pd.Series], symbol: str) -> pd.Series | None:

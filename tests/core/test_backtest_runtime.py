@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from core.backtest_runtime import (
     BacktestDataQualityError,
+    RebalanceTarget,
     ResolvedBacktestDefinition,
     _apply_rebalance_target,
     _apply_trade_to_position,
@@ -28,6 +29,7 @@ from core.backtest_runtime import (
     _slow_frame_point_in_time_filter,
     _compute_rolling_metrics,
     _compute_summary,
+    _target_quantities_for_pending_targets,
     validate_backtest_submission,
 )
 from asset_allocation_runtime_common import BACKTEST_RESULTS_SCHEMA_VERSION
@@ -116,6 +118,39 @@ def _sample_definition() -> ResolvedBacktestDefinition:
         ranking_universe_name="large-cap-quality",
         ranking_universe_version=5,
         ranking_universe=universe,
+    )
+
+
+def _definition_with_position_policy(
+    position_policy: dict[str, object],
+    *,
+    top_n: int = 3,
+) -> ResolvedBacktestDefinition:
+    base = _sample_definition()
+    strategy_config_raw = {
+        **base.strategy_config_raw,
+        "topN": top_n,
+        "positionPolicy": position_policy,
+    }
+    return ResolvedBacktestDefinition(
+        **(
+            base.__dict__
+            | {
+                "strategy_config": StrategyConfig.model_validate(strategy_config_raw),
+                "strategy_config_raw": strategy_config_raw,
+            }
+        )
+    )
+
+
+def _ranking_snapshot() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "date": [pd.Timestamp("2026-03-03T14:30:00Z")] * 4,
+            "symbol": ["MSFT", "AAPL", "NVDA", "GOOG"],
+            "market_data__close": [10.0, 10.0, 10.0, 10.0],
+            "market_data__return_20d": [0.5, 0.6, 0.2, 0.4],
+        }
     )
 
 
@@ -395,6 +430,98 @@ def test_strict_intraday_snapshot_does_not_see_slow_value_before_available_at() 
 
     assert "filings_daily__filing_score" not in early_snapshot.columns
     assert late_snapshot.loc[0, "filings_daily__filing_score"] == 0.88
+
+
+def test_score_snapshot_applies_position_policy_max_open_positions() -> None:
+    ranked = _score_snapshot(
+        _ranking_snapshot(),
+        definition=_definition_with_position_policy({"maxOpenPositions": 2}),
+        rebalance_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+    )
+
+    selected = ranked[ranked["selected"]]
+    assert selected["symbol"].tolist() == ["AAPL", "MSFT"]
+    assert selected["target_weight"].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_score_snapshot_applies_percent_target_and_cap() -> None:
+    ranked = _score_snapshot(
+        _ranking_snapshot(),
+        definition=_definition_with_position_policy(
+            {
+                "targetPositionSize": {"mode": "pct_of_allocatable_capital", "value": 30},
+                "maxPositionSize": {"mode": "pct_of_allocatable_capital", "value": 20},
+                "maxOpenPositions": 3,
+            }
+        ),
+        rebalance_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+    )
+
+    selected = ranked[ranked["selected"]]
+    assert selected["target_weight"].tolist() == pytest.approx([0.2, 0.2, 0.2])
+
+
+def test_score_snapshot_carries_notional_target_and_cap() -> None:
+    ranked = _score_snapshot(
+        _ranking_snapshot(),
+        definition=_definition_with_position_policy(
+            {
+                "targetPositionSize": {"mode": "notional_base_ccy", "value": 25_000},
+                "maxPositionSize": {"mode": "notional_base_ccy", "value": 10_000},
+                "maxOpenPositions": 2,
+            }
+        ),
+        rebalance_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+    )
+
+    selected = ranked[ranked["selected"]]
+    assert selected["target_weight"].tolist() == pytest.approx([0.0, 0.0])
+    assert selected["target_notional"].tolist() == pytest.approx([10_000, 10_000])
+
+
+def test_target_quantities_reject_long_only_overallocation() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0},
+            ]
+        )
+    )
+
+    with pytest.raises(ValueError, match="exceeds available strategy capital"):
+        _target_quantities_for_pending_targets(
+            {
+                "AAPL": RebalanceTarget(target_weight=0.0, target_notional=60_000.0),
+                "MSFT": RebalanceTarget(target_weight=0.0, target_notional=50_000.0),
+            },
+            snapshot_index=snapshot_index,
+            market_equity_open=100_000.0,
+            definition=_definition_with_position_policy(
+                {
+                    "targetPositionSize": {"mode": "notional_base_ccy", "value": 60_000},
+                    "allowedAssetClasses": ["equity"],
+                },
+                top_n=2,
+            ),
+            run_id="run-123",
+            bar_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            research_integrity_mode="strict",
+            data_quality_event_rows=[],
+            commission_bps=0.0,
+            slippage_bps=0.0,
+        )
+
+
+def test_validate_backtest_submission_rejects_option_only_policy() -> None:
+    with pytest.raises(ValueError, match="equity execution only"):
+        validate_backtest_submission(
+            "postgresql://test:test@localhost:5432/asset_allocation",
+            definition=_definition_with_position_policy({"allowedAssetClasses": ["option"]}),
+            start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            end_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+            bar_size="5m",
+        )
 
 
 def test_validate_backtest_submission_rejects_intraday_coverage_gaps(monkeypatch: pytest.MonkeyPatch) -> None:
