@@ -11,7 +11,9 @@ pr:
       - main
 
 pool:
-  vmImage: ubuntu-latest
+  name: local-docker-agents
+  demands:
+    - Agent.OS -equals Linux
 
 variables:
   AZURE_ARTIFACTS_PROJECT_FEED: AdaptiveAssetAllocation/asset-allocation-packages
@@ -27,9 +29,21 @@ stages:
           - checkout: self
             fetchDepth: 0
 
-          - task: UsePythonVersion@0
-            inputs:
-              versionSpec: "$(PYTHON_VERSION)"
+          - script: |
+              set -euo pipefail
+              echo "Agent.Name=${AGENT_NAME:-unknown}"
+              echo "Agent.OS=${AGENT_OS:-unknown}"
+              python --version
+              python - <<'PY'
+              import os
+              import sys
+
+              expected = os.environ.get("PYTHON_VERSION", "3.14").removesuffix(".x")
+              actual = f"{sys.version_info.major}.{sys.version_info.minor}"
+              if actual != expected:
+                  raise SystemExit(f"Expected Python {expected}.x, got {sys.version.split()[0]}")
+              PY
+            displayName: Validate local Python toolchain
 
           - task: PipAuthenticate@1
             inputs:
@@ -38,6 +52,8 @@ stages:
 
           - script: |
               set -euo pipefail
+              python -m venv "$(Pipeline.Workspace)/jobs-quality-venv"
+              . "$(Pipeline.Workspace)/jobs-quality-venv/bin/activate"
               python scripts/workflows/install_jobs_dependencies.py \
                 --jobs-path . \
                 --requirements requirements.lock.txt \
@@ -48,6 +64,7 @@ stages:
 
           - script: |
               set -euo pipefail
+              . "$(Pipeline.Workspace)/jobs-quality-venv/bin/activate"
               python -m ruff check .
               python -m pytest -q
               python scripts/workflows/validate_shared_dependency_compatibility.py
@@ -57,6 +74,14 @@ stages:
         displayName: Docker build
         steps:
           - checkout: self
+
+          - script: |
+              set -euo pipefail
+              echo "Agent.Name=${AGENT_NAME:-unknown}"
+              echo "Agent.OS=${AGENT_OS:-unknown}"
+              docker --version
+              docker info
+            displayName: Validate local Docker toolchain
 
           - task: PipAuthenticate@1
             inputs:
