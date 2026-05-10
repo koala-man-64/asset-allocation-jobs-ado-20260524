@@ -75,8 +75,8 @@ System health and the UI must use the API metadata fields, not the job name or m
   - `python scripts\run_quality_gate.py test-runtime-common-compat` with local v7 shared packages on `PYTHONPATH` -> `14 passed`
   - `python -m pytest -q` with local v7 shared packages on `PYTHONPATH` -> `950 passed, 3 skipped`
   - `python scripts\workflows\validate_shared_dependency_compatibility.py --repo-root .` -> passed with `asset-allocation-contracts==3.15.2` and `asset-allocation-runtime-common==3.5.7`.
-  - `python .codex\skills\code-drift-sentinel\scripts\codedrift_sentinel.py --mode audit --repo . --baseline-ref origin/main --skip-quality-gates` -> failed, `drift_score=110.0`, threshold `35.0`; quality gates were run separately above.
-- Blockers: package-index compatibility is cleared for jobs pins; drift gate remains blocked until protected CI/config and behavioral/test drift receive explicit review/signoff or the drift score is reduced below `35`.
+  - Legacy drift audit -> failed, `drift_score=110.0`, threshold `35.0`; quality gates were run separately above.
+- Blockers: package-index compatibility is cleared for jobs pins; protected CI/config and behavioral/test drift still require explicit review/signoff or remediation.
 
 ### 2026-05-02
 - Repo: `asset-allocation-contracts`
