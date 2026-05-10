@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import json
+from pathlib import Path
 import time as monotonic_time
 
+from asset_allocation_contracts.options import OptionChainSnapshot
 from asset_allocation_runtime_common.backtest_repository import BacktestRepository
 from core.backtest_runtime import execute_backtest_run
 from asset_allocation_runtime_common.control_plane_transport import ControlPlaneTransport
@@ -43,6 +46,45 @@ def _probe_control_plane(transport: ControlPlaneTransport) -> None:
     transport.probe("/api/internal/backtests/ready")
 
 
+def validate_option_chain_fixture(path: str | Path, *, max_quote_age_seconds: int = 900) -> OptionChainSnapshot:
+    fixture_path = Path(path)
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    chain = OptionChainSnapshot.model_validate(payload)
+    failures: list[str] = []
+    if not chain.chainComplete:
+        failures.append("chain_incomplete")
+    if not chain.paginationComplete:
+        failures.append("pagination_incomplete")
+    if not chain.feed:
+        failures.append("feed_missing")
+    if chain.maxQuoteAgeSeconds is None:
+        failures.append("max_quote_age_missing")
+    elif chain.maxQuoteAgeSeconds > max_quote_age_seconds:
+        failures.append("quote_stale")
+    if chain.missingQuoteCount:
+        failures.append("quotes_missing")
+    if chain.missingGreeksCount:
+        failures.append("greeks_missing")
+    for quote in chain.quotes:
+        if quote.bid is None or quote.ask is None:
+            failures.append(f"quote_bid_ask_missing:{quote.contract.optionSymbol}")
+        if quote.impliedVolatility is None:
+            failures.append(f"iv_missing:{quote.contract.optionSymbol}")
+        if None in {quote.delta, quote.gamma, quote.theta, quote.vega}:
+            failures.append(f"greeks_missing:{quote.contract.optionSymbol}")
+    if failures:
+        raise ValueError(f"Option chain fixture failed data-quality gates: {', '.join(failures)}")
+    return chain
+
+
+def _preflight_option_fixture_from_env() -> OptionChainSnapshot | None:
+    fixture_path = str(os.environ.get("BACKTEST_OPTION_CHAIN_FIXTURE_PATH") or "").strip()
+    if not fixture_path:
+        return None
+    max_quote_age_seconds = int(os.environ.get("BACKTEST_OPTION_MAX_QUOTE_AGE_SECONDS") or "900")
+    return validate_option_chain_fixture(fixture_path, max_quote_age_seconds=max_quote_age_seconds)
+
+
 def _log_stage_timing(phase: str, started_at: float, **fields: object) -> None:
     duration = monotonic_time.monotonic() - started_at
     _log_lifecycle(phase, duration_sec=f"{duration:.2f}", **fields)
@@ -72,6 +114,18 @@ def preflight_dependencies(*, dsn: str, execution_name: str | None, explicit_run
             execution_name=execution_name,
             run_id=explicit_run_id,
         )
+        option_chain = _preflight_option_fixture_from_env()
+        if option_chain is not None:
+            _log_stage_timing(
+                "preflight_option_chain_fixture_ok",
+                preflight_started_at,
+                execution_name=execution_name,
+                run_id=explicit_run_id,
+                underlying=option_chain.underlyingSymbol,
+                contracts=option_chain.totalContractCount,
+                feed=option_chain.feed,
+                max_quote_age_seconds=option_chain.maxQuoteAgeSeconds,
+            )
         _log_lifecycle("preflight_ok", execution_name=execution_name, run_id=explicit_run_id)
     except Exception as exc:
         logger.error(

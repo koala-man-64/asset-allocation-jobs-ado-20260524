@@ -19,7 +19,9 @@ _STRICT_ALLOWED_SECTIONS: Dict[str, Set[str]] = {
         "trading_base_url",
         "trading_ws_url",
         "marketdata_feed",
+        "marketdata_base_url",
         "marketdata_ws_url",
+        "options_feed",
         "http",
         "reconcile",
     },
@@ -94,7 +96,9 @@ class AlpacaConfig:
     trading_base_url: Optional[str] = None
     trading_ws_url: Optional[str] = None
     marketdata_feed: Literal["v2/iex", "v2/sip", "v2/delayed_sip"] = "v2/iex"
+    marketdata_base_url: Optional[str] = None
     marketdata_ws_url: Optional[str] = None
+    options_feed: Literal["opra", "indicative"] = "indicative"
     http: HttpConfig = field(default_factory=HttpConfig)
     reconcile: ReconcileConfig = field(default_factory=ReconcileConfig)
 
@@ -107,6 +111,9 @@ class AlpacaConfig:
         marketdata_feed = data.get("marketdata_feed", "v2/iex")
         if marketdata_feed not in {"v2/iex", "v2/sip", "v2/delayed_sip"}:
             raise ValueError("alpaca.marketdata_feed must be 'v2/iex', 'v2/sip', or 'v2/delayed_sip'.")
+        options_feed = data.get("options_feed", "indicative")
+        if options_feed not in {"opra", "indicative"}:
+            raise ValueError("alpaca.options_feed must be 'opra' or 'indicative'.")
 
         return AlpacaConfig(
             env=env,  # type: ignore
@@ -115,7 +122,9 @@ class AlpacaConfig:
             trading_base_url=data.get("trading_base_url"),
             trading_ws_url=data.get("trading_ws_url"),
             marketdata_feed=marketdata_feed,  # type: ignore
+            marketdata_base_url=data.get("marketdata_base_url"),
             marketdata_ws_url=data.get("marketdata_ws_url"),
+            options_feed=options_feed,  # type: ignore
             http=HttpConfig.from_dict(data.get("http") or {}),
             reconcile=ReconcileConfig.from_dict(data.get("reconcile") or {}),
         )
@@ -136,6 +145,9 @@ class AlpacaConfig:
         if self.trading_base_url:
             return self.trading_base_url
         return "https://paper-api.alpaca.markets" if self.env == "paper" else "https://api.alpaca.markets"
+
+    def get_marketdata_base_url(self) -> str:
+        return self.marketdata_base_url or "https://data.alpaca.markets"
 
     def get_trading_ws_url(self) -> str:
         if self.trading_ws_url:

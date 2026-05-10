@@ -9,9 +9,9 @@ logger = logging.getLogger(__name__)
 
 
 class AlpacaHttpTransport:
-    def __init__(self, config: AlpacaConfig):
+    def __init__(self, config: AlpacaConfig, *, base_url: str | None = None):
         self._config = config
-        self._base_url = config.get_trading_base_url()
+        self._base_url = base_url or config.get_trading_base_url()
         self._headers = {
             "APCA-API-KEY-ID": config.get_api_key(),
             "APCA-API-SECRET-KEY": config.get_api_secret(),

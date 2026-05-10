@@ -38,7 +38,9 @@ def test_live_config_from_dict():
             "env": "live", 
             "api_key_env": "K", 
             "api_secret_env": "S",
-            "marketdata_feed": "v2/sip"
+            "marketdata_feed": "v2/sip",
+            "marketdata_base_url": "https://example.invalid",
+            "options_feed": "opra",
         },
         "execution": {
             "lot_size": 100,
@@ -48,8 +50,23 @@ def test_live_config_from_dict():
     cfg = LiveConfig.from_dict(data)
     assert cfg.alpaca.env == "live"
     assert cfg.alpaca.marketdata_feed == "v2/sip"
+    assert cfg.alpaca.get_marketdata_base_url() == "https://example.invalid"
+    assert cfg.alpaca.options_feed == "opra"
     assert cfg.execution.lot_size == 100
     assert cfg.execution.rounding_mode == "floor"
+
+
+def test_live_config_rejects_unknown_options_feed():
+    data = {
+        "alpaca": {
+            "env": "paper",
+            "api_key_env": "K",
+            "api_secret_env": "S",
+            "options_feed": "free",
+        },
+    }
+    with pytest.raises(ValueError, match="alpaca.options_feed"):
+        LiveConfig.from_dict(data)
 
 def test_execution_config_defaults():
     data = {}
