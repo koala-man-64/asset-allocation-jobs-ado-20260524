@@ -82,6 +82,23 @@ stages:
                     scriptLocation: inlineScript
                     inlineScript: |
                       set -euo pipefail
+                      if [ -z "${PIP_INDEX_URL:-}" ] && [ -z "${PIP_EXTRA_INDEX_URL:-}" ]; then
+                        echo "PipAuthenticate did not configure a pip index for the Docker build." >&2
+                        exit 1
+                      fi
+
+                      pip_config="$(mktemp)"
+                      trap 'rm -f "${pip_config}"' EXIT
+                      {
+                        echo "[global]"
+                        if [ -n "${PIP_INDEX_URL:-}" ]; then
+                          printf 'index-url = %s\n' "${PIP_INDEX_URL}"
+                        fi
+                        if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
+                          printf 'extra-index-url = %s\n' "${PIP_EXTRA_INDEX_URL}"
+                        fi
+                      } > "${pip_config}"
+
                       : "${ACR_NAME:?Set ACR_NAME in vg-aa-prod-shared.}"
                       registry="${ACR_LOGIN_SERVER:-}"
                       if [ -z "${registry}" ]; then
@@ -95,6 +112,7 @@ stages:
                         --file Dockerfile \
                         --label "org.opencontainers.image.source=${BUILD_REPOSITORY_URI}" \
                         --label "org.opencontainers.image.revision=${BUILD_SOURCEVERSION}" \
+                        --secret "id=pipconfig,src=${pip_config}" \
                         --build-arg "CONTRACTS_VERSION=${CONTRACTS_VERSION}" \
                         --build-arg "RUNTIME_COMMON_VERSION=${RUNTIME_COMMON_VERSION}" \
                         --tag "${image_ref}" \

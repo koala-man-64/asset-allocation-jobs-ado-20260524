@@ -58,7 +58,33 @@ stages:
         steps:
           - checkout: self
 
+          - task: PipAuthenticate@1
+            inputs:
+              artifactFeeds: "$(AZURE_ARTIFACTS_PROJECT_FEED)"
+              onlyAddExtraIndex: true
+
           - script: |
               set -euo pipefail
-              docker build --pull --file Dockerfile --tag asset-allocation-jobs:ci .
+              if [ -z "${PIP_INDEX_URL:-}" ] && [ -z "${PIP_EXTRA_INDEX_URL:-}" ]; then
+                echo "PipAuthenticate did not configure a pip index for the Docker build." >&2
+                exit 1
+              fi
+
+              pip_config="$(mktemp)"
+              trap 'rm -f "${pip_config}"' EXIT
+              {
+                echo "[global]"
+                if [ -n "${PIP_INDEX_URL:-}" ]; then
+                  printf 'index-url = %s\n' "${PIP_INDEX_URL}"
+                fi
+                if [ -n "${PIP_EXTRA_INDEX_URL:-}" ]; then
+                  printf 'extra-index-url = %s\n' "${PIP_EXTRA_INDEX_URL}"
+                fi
+              } > "${pip_config}"
+
+              DOCKER_BUILDKIT=1 docker build --pull \
+                --secret "id=pipconfig,src=${pip_config}" \
+                --file Dockerfile \
+                --tag asset-allocation-jobs:ci \
+                .
             displayName: Build jobs image

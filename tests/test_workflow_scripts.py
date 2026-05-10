@@ -475,6 +475,8 @@ def test_build_jobs_image_pushes_and_emits_outputs(monkeypatch: pytest.MonkeyPat
     )
 
     assert commands[0][:5] == ["docker", "build", "--pull", "--file", "Dockerfile"]
+    assert "--secret" in commands[0]
+    assert "id=pipconfig,src=C:/tmp/pip.conf" in commands[0]
     assert commands[1] == ["docker", "push", "registry/image:tag"]
     assert outputs["image_digest"] == "registry/image:tag@sha256:1234"
     assert "image_ref=registry/image:tag" in output_path.read_text(encoding="utf-8")

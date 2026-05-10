@@ -112,6 +112,10 @@ def test_jobs_dockerfile_does_not_copy_sibling_repos() -> None:
     assert "COPY asset-allocation-runtime-common/" not in text
     assert '"asset-allocation-contracts==${CONTRACTS_VERSION}"' in text
     assert '"asset-allocation-runtime-common==${RUNTIME_COMMON_VERSION}"' in text
+    assert (
+        "RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \\\n"
+        "    pip install --no-cache-dir -r requirements.lock.txt"
+    ) in text
 
 
 def test_jobs_dockerfile_shared_package_defaults_match_repo_pins() -> None:
@@ -136,6 +140,16 @@ def test_quality_and_release_workflows_do_not_checkout_sibling_repos() -> None:
         assert '${{ steps.shared.outputs.contracts_version }}' in text
         assert '${{ steps.shared.outputs.runtime_common_version }}' in text
     assert "scripts/workflows/validate_shared_dependency_compatibility.py --repo-root ." in quality
+
+
+def test_azure_pipeline_docker_builds_use_authenticated_pip_feed_secret() -> None:
+    quality = (repo_root() / "azure-pipelines" / "quality.yml").read_text(encoding="utf-8")
+    release = (repo_root() / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
+
+    for text in (quality, release):
+        assert "PipAuthenticate did not configure a pip index for the Docker build." in text
+        assert 'printf \'extra-index-url = %s\\n\' "${PIP_EXTRA_INDEX_URL}"' in text
+        assert '--secret "id=pipconfig,src=${pip_config}"' in text
 
 
 def test_release_workflow_runs_from_successful_mainline_quality_or_manual_dispatch() -> None:
