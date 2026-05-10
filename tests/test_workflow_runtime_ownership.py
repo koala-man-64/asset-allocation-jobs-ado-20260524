@@ -209,6 +209,25 @@ def test_consolidated_quiver_bronze_job_metadata_is_cataloged() -> None:
     assert metadata.triggerOwner == "schedule"
 
 
+def test_job_manifests_split_registry_pull_and_runtime_api_identities() -> None:
+    for manifest in sorted((repo_root() / "deploy").glob("job_*.yaml")):
+        text = manifest.read_text(encoding="utf-8")
+        assert '"${ACR_PULL_IDENTITY_RESOURCE_ID}": {}' in text, manifest.name
+        assert '"${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}' in text, manifest.name
+        assert 'identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"' in text, manifest.name
+        assert "name: AZURE_CLIENT_ID" in text, manifest.name
+        assert "value: ${JOB_RUNTIME_IDENTITY_CLIENT_ID}" in text, manifest.name
+        assert "value: ${ACR_PULL_IDENTITY_CLIENT_ID}" not in text, manifest.name
+
+
+def test_jobs_deploy_workflow_resolves_dedicated_job_runtime_identity() -> None:
+    text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    assert "JOB_RUNTIME_IDENTITY_NAME: ${{ vars.JOB_RUNTIME_IDENTITY_NAME || 'asset-allocation-job-control-mi' }}" in text
+    assert 'az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}"' in text
+    assert "JOB_RUNTIME_IDENTITY_RESOURCE_ID: ${{ steps.azure.outputs.job_runtime_identity_id }}" in text
+    assert "JOB_RUNTIME_IDENTITY_CLIENT_ID: ${{ steps.azure.outputs.job_runtime_identity_client_id }}" in text
+
+
 def test_strategy_compute_target_jobs_have_required_classifications() -> None:
     deploy_dir = repo_root() / "deploy"
     expected = {

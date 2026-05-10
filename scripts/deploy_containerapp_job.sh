@@ -11,6 +11,8 @@ template_path="$2"
 
 : "${RESOURCE_GROUP:?RESOURCE_GROUP is required}"
 : "${ACR_PULL_IDENTITY_RESOURCE_ID:?ACR_PULL_IDENTITY_RESOURCE_ID is required}"
+: "${JOB_RUNTIME_IDENTITY_RESOURCE_ID:?JOB_RUNTIME_IDENTITY_RESOURCE_ID is required}"
+: "${JOB_RUNTIME_IDENTITY_CLIENT_ID:?JOB_RUNTIME_IDENTITY_CLIENT_ID is required}"
 : "${JOB_IMAGE:?JOB_IMAGE is required}"
 
 if [ ! -f "$template_path" ]; then

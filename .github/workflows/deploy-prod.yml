@@ -32,6 +32,7 @@ jobs:
       ACR_NAME: ${{ vars.ACR_NAME }}
       ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
       ACR_PULL_IDENTITY_NAME: ${{ vars.ACR_PULL_IDENTITY_NAME || 'asset-allocation-acr-pull-mi' }}
+      JOB_RUNTIME_IDENTITY_NAME: ${{ vars.JOB_RUNTIME_IDENTITY_NAME || 'asset-allocation-job-control-mi' }}
       CONTAINER_APPS_ENVIRONMENT_NAME: ${{ vars.CONTAINER_APPS_ENVIRONMENT_NAME || 'asset-allocation-env' }}
       SERVICE_ACCOUNT_NAME: ${{ vars.SERVICE_ACCOUNT_NAME || 'asset-allocation-sa' }}
       AZURE_STORAGE_ACCOUNT_NAME: ${{ vars.AZURE_STORAGE_ACCOUNT_NAME }}
@@ -198,6 +199,8 @@ jobs:
           az config set extension.use_dynamic_install=yes_without_prompt > /dev/null
           identity_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
           identity_client_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query clientId -o tsv)"
+          job_runtime_identity_id="$(az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
+          job_runtime_identity_client_id="$(az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query clientId -o tsv)"
           if ! env_id="$(az containerapp env show --name "${CONTAINER_APPS_ENVIRONMENT_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"; then
             echo "Container Apps environment '${CONTAINER_APPS_ENVIRONMENT_NAME}' was not found in resource group '${RESOURCE_GROUP}'." >&2
             echo "Available Container Apps environments in '${RESOURCE_GROUP}':" >&2
@@ -229,6 +232,8 @@ jobs:
           {
             echo "identity_id=${identity_id}"
             echo "identity_client_id=${identity_client_id}"
+            echo "job_runtime_identity_id=${job_runtime_identity_id}"
+            echo "job_runtime_identity_client_id=${job_runtime_identity_client_id}"
             echo "environment_id=${env_id}"
           } >> "$GITHUB_OUTPUT"
 
@@ -246,6 +251,8 @@ jobs:
           JOB_IMAGE: ${{ steps.image.outputs.image_digest }}
           ACR_PULL_IDENTITY_RESOURCE_ID: ${{ steps.azure.outputs.identity_id }}
           ACR_PULL_IDENTITY_CLIENT_ID: ${{ steps.azure.outputs.identity_client_id }}
+          JOB_RUNTIME_IDENTITY_RESOURCE_ID: ${{ steps.azure.outputs.job_runtime_identity_id }}
+          JOB_RUNTIME_IDENTITY_CLIENT_ID: ${{ steps.azure.outputs.job_runtime_identity_client_id }}
           CONTAINER_APPS_ENVIRONMENT_ID: ${{ steps.azure.outputs.environment_id }}
         shell: bash
         run: |

@@ -14,6 +14,7 @@ identity:
   type: UserAssigned
   userAssignedIdentities:
     "${ACR_PULL_IDENTITY_RESOURCE_ID}": {}
+    "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}
 properties:
   configuration:
     triggerType: Schedule
@@ -63,7 +64,7 @@ properties:
       - name: JOB_STARTUP_API_CONTAINER_APPS
         value: ${JOB_STARTUP_API_CONTAINER_APPS}
       - name: AZURE_CLIENT_ID
-        value: ${ACR_PULL_IDENTITY_CLIENT_ID}
+        value: ${JOB_RUNTIME_IDENTITY_CLIENT_ID}
       - name: TRIGGER_NEXT_JOB_NAME
         value: ${SILVER_EARNINGS_JOB}
       - name: AZURE_CONTAINER_GOLD

@@ -14,6 +14,7 @@ identity:
   type: UserAssigned
   userAssignedIdentities:
     "${ACR_PULL_IDENTITY_RESOURCE_ID}": {}
+    "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}
 properties:
   configuration:
     triggerType: Manual
@@ -52,7 +53,7 @@ properties:
       - name: TRIGGER_NEXT_JOB_NAME
         value: ${GOLD_ECONOMIC_CATALYST_JOB}
       - name: AZURE_CLIENT_ID
-        value: ${ACR_PULL_IDENTITY_CLIENT_ID}
+        value: ${JOB_RUNTIME_IDENTITY_CLIENT_ID}
       - name: AZURE_STORAGE_ACCOUNT_NAME
         value: ${AZURE_STORAGE_ACCOUNT_NAME}
       - name: AZURE_STORAGE_CONNECTION_STRING

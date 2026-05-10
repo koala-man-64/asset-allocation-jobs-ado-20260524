@@ -6,6 +6,7 @@ RESOURCE_GROUP,deploy_var,variable,deploy_config,true,Shared runtime resource gr
 ACR_NAME,deploy_var,variable,deploy_config,true,Shared Azure Container Registry name.
 ACR_LOGIN_SERVER,deploy_var,variable,deploy_config,false,Optional ACR login server host for workflows. Defaults to <ACR_NAME>.azurecr.io and avoids Azure control-plane registry reads.
 ACR_PULL_IDENTITY_NAME,deploy_var,variable,deploy_config,true,User-assigned identity used by jobs to pull from ACR.
+JOB_RUNTIME_IDENTITY_NAME,deploy_var,variable,deploy_config,true,User-assigned identity used by jobs for runtime OIDC calls to the control plane.
 CONTAINER_APPS_ENVIRONMENT_NAME,deploy_var,variable,deploy_config,true,Shared Container Apps environment name.
 SERVICE_ACCOUNT_NAME,deploy_var,variable,deploy_config,true,Shared workload identity or service account name.
 AZURE_STORAGE_ACCOUNT_NAME,deploy_var,variable,deploy_config,true,Primary storage account for runtime data.
