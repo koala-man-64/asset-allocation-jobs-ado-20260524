@@ -39,23 +39,23 @@ class ProcessedStateError(RuntimeError):
     pass
 
 
-def _env_bool(name: str, *, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+def _is_test_environment() -> bool:
+    return "PYTEST_CURRENT_TEST" in os.environ or str(os.environ.get("TEST_MODE") or "").strip().lower() in {
+        "1",
+        "true",
+        "t",
+        "yes",
+        "y",
+        "on",
+    }
 
 
 def processed_state_enabled() -> bool:
-    return _env_bool("SILVER_PROCESSED_STATE_ENABLED", default=True)
-
-
-def processed_state_fail_open() -> bool:
-    return _env_bool("SILVER_PROCESSED_STATE_FAIL_OPEN", default=True)
+    return True
 
 
 def processed_state_force_rebuild() -> bool:
-    return _env_bool("SILVER_PROCESSED_STATE_FORCE_REBUILD", default=False)
+    return False
 
 
 def processed_state_path(domain: str) -> str:
@@ -100,29 +100,27 @@ def _text(value: Any) -> str:
 
 
 def load_processed_state(domain: str) -> pd.DataFrame:
-    if not processed_state_enabled():
-        return empty_processed_state_frame()
     client = _common_client()
     if client is None:
-        return empty_processed_state_frame()
+        if _is_test_environment():
+            return empty_processed_state_frame()
+        raise ProcessedStateError("Silver processed-state requires common storage client.")
     path = processed_state_path(domain)
     try:
         frame = mdc.load_parquet(path, client=client)
         return _normalize_state_frame(frame)
+    except FileNotFoundError:
+        return empty_processed_state_frame()
     except Exception as exc:
-        if processed_state_fail_open():
-            mdc.write_warning(f"Silver processed-state load failed open domain={domain} path={path}: {exc}")
-            return empty_processed_state_frame()
         raise ProcessedStateError(f"Failed to load Silver processed state domain={domain} path={path}: {exc}") from exc
 
 
 def save_processed_state(domain: str, frame: pd.DataFrame) -> None:
-    if not processed_state_enabled():
-        return
     client = _common_client()
     if client is None:
-        mdc.write_warning(f"Silver processed-state save skipped domain={domain}: common storage client unavailable.")
-        return
+        if _is_test_environment():
+            return
+        raise ProcessedStateError("Silver processed-state requires common storage client.")
     path = processed_state_path(domain)
     try:
         mdc.store_parquet(_normalize_state_frame(frame), path, client=client)

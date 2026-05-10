@@ -1,12 +1,21 @@
 from __future__ import annotations
 
-import os
 import json
+import os
 from typing import Optional
 
 from dotenv import load_dotenv
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_DEPLOYED_RUNTIME_MARKER_ENV_VARS = (
+    "CONTAINER_APP_JOB_NAME",
+    "CONTAINER_APP_JOB_EXECUTION_NAME",
+    "CONTAINER_APP_REPLICA_NAME",
+    "CONTAINER_APP_ENV_DNS_SUFFIX",
+    "KUBERNETES_SERVICE_HOST",
+)
 
 
 def _is_truthy(raw: Optional[str]) -> bool:
@@ -62,7 +71,13 @@ def parse_debug_symbols(value: object) -> list[str]:
     return [token] if token else []
 
 
-if not _is_truthy(os.environ.get("DISABLE_DOTENV")):
+def _should_load_dotenv() -> bool:
+    if "PYTEST_CURRENT_TEST" in os.environ or _is_truthy(os.environ.get("TEST_MODE")):
+        return False
+    return not any(str(os.environ.get(name) or "").strip() for name in _DEPLOYED_RUNTIME_MARKER_ENV_VARS)
+
+
+if _should_load_dotenv():
     load_dotenv(override=False)
 
 
@@ -137,13 +152,10 @@ class AppSettings(BaseSettings):
     MASSIVE_TICKERS_PAGE_LIMIT: int = 1000
     MASSIVE_FINANCE_FRESH_DAYS: int = 28
 
-    # Bronze/Silver/Gold storage layout strategy (alpha26-only).
-    BRONZE_LAYOUT_MODE: str = "alpha26"
+    # Bronze/Silver/Gold storage layout strategy is fixed at alpha26.
     BRONZE_ALPHA26_FORCE_REBUILD: bool = True
     BRONZE_ALPHA26_CODEC: str = "snappy"
-    SILVER_LAYOUT_MODE: str = "alpha26"
     SILVER_ALPHA26_FORCE_REBUILD: bool = True
-    GOLD_LAYOUT_MODE: str = "alpha26"
 
     # Comma-separated list for debug runs (e.g., "AAPL,MSFT"). Empty disables filtering.
     # Note: ETL jobs may override this from Postgres at startup.
@@ -154,21 +166,8 @@ class AppSettings(BaseSettings):
     def _parse_debug_symbols(cls, value):
         return parse_debug_symbols(value)
 
-    @field_validator("BRONZE_LAYOUT_MODE", "SILVER_LAYOUT_MODE", "GOLD_LAYOUT_MODE", mode="before")
-    @classmethod
-    def _validate_alpha26_layout_mode(cls, value: object) -> str:
-        mode = str(value or "").strip().lower()
-        if mode != "alpha26":
-            raise ValueError("Only alpha26 storage layout mode is supported.")
-        return mode
-
     @model_validator(mode="after")
     def _validate_storage_auth(self):
-        # Storage credentials are only required for workflows that actually read/write to Azure.
-        # Allow FastAPI/local tooling to start without Azure configured.
-        if _is_truthy(os.environ.get("ASSET_ALLOCATION_REQUIRE_AZURE_STORAGE")):
-            if not self.AZURE_STORAGE_ACCOUNT_NAME and not self.AZURE_STORAGE_CONNECTION_STRING:
-                raise ValueError("AZURE_STORAGE_ACCOUNT_NAME or AZURE_STORAGE_CONNECTION_STRING is required.")
         return self
 
 
@@ -205,12 +204,9 @@ def _apply_settings(new_settings: AppSettings) -> None:
     global MASSIVE_CIRCUIT_OPEN_SECONDS
     global MASSIVE_TICKERS_PAGE_LIMIT
     global MASSIVE_FINANCE_FRESH_DAYS
-    global BRONZE_LAYOUT_MODE
     global BRONZE_ALPHA26_FORCE_REBUILD
     global BRONZE_ALPHA26_CODEC
-    global SILVER_LAYOUT_MODE
     global SILVER_ALPHA26_FORCE_REBUILD
-    global GOLD_LAYOUT_MODE
     global DEBUG_SYMBOLS
 
     settings = new_settings
@@ -246,12 +242,9 @@ def _apply_settings(new_settings: AppSettings) -> None:
     MASSIVE_TICKERS_PAGE_LIMIT = settings.MASSIVE_TICKERS_PAGE_LIMIT
     MASSIVE_FINANCE_FRESH_DAYS = settings.MASSIVE_FINANCE_FRESH_DAYS
 
-    BRONZE_LAYOUT_MODE = settings.BRONZE_LAYOUT_MODE
     BRONZE_ALPHA26_FORCE_REBUILD = settings.BRONZE_ALPHA26_FORCE_REBUILD
     BRONZE_ALPHA26_CODEC = settings.BRONZE_ALPHA26_CODEC
-    SILVER_LAYOUT_MODE = settings.SILVER_LAYOUT_MODE
     SILVER_ALPHA26_FORCE_REBUILD = settings.SILVER_ALPHA26_FORCE_REBUILD
-    GOLD_LAYOUT_MODE = settings.GOLD_LAYOUT_MODE
 
     DEBUG_SYMBOLS = settings.DEBUG_SYMBOLS
 

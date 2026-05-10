@@ -164,7 +164,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
    - obtain a token for `ASSET_ALLOCATION_API_SCOPE`
    - call the control-plane at the internal service URL configured in `ASSET_ALLOCATION_API_BASE_URL`
    - for `gold-regime-job`, render `GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS`, `GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS`, `STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS`, and `ASSET_ALLOCATION_API_TIMEOUT_SECONDS`
-   - for `results-reconcile-job`, run on the `*/30 * * * *` schedule without `RESULTS_RECONCILE_DRY_RUN`
+   - for `results-reconcile-job`, run the live reconciler on the `*/30 * * * *` schedule
 
 ## Rollback
 

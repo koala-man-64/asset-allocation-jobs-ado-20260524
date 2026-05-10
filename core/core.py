@@ -39,28 +39,26 @@ def _is_test_environment() -> bool:
 
 
 def _has_storage_config() -> bool:
-    val = bool(
+    return bool(
         os.environ.get('AZURE_STORAGE_ACCOUNT_NAME')
         or os.environ.get('AZURE_STORAGE_CONNECTION_STRING')
     )
-    if not val:
-        logger.warning("Storage Config Missing: Neither AZURE_STORAGE_ACCOUNT_NAME nor AZURE_STORAGE_CONNECTION_STRING is set in environment.")
-        # Flush to ensure this warning persists before any potential crash
-        sys.stdout.flush()
-    return val
 
 def _init_storage_client(container_name: str, error_context: str, error_types) -> Optional[BlobStorageClient]:
     # In tests we avoid creating real Azure clients to prevent network calls and auth flakiness.
     if _is_test_environment():
         return None
     if not _has_storage_config():
-        return None
+        raise ValueError(
+            "AZURE_STORAGE_ACCOUNT_NAME or AZURE_STORAGE_CONNECTION_STRING is required "
+            f"before initializing {error_context}."
+        )
     try:
         return BlobStorageClient(container_name=container_name)
     except error_types as e:
-        logger.warning(f"Failed to initialize {error_context}: {e}")
+        logger.error(f"Failed to initialize {error_context}: {e}")
         sys.stdout.flush()
-        return None
+        raise
 
 # Create a logger for this module
 logger = logging.getLogger(__name__)
@@ -95,7 +93,7 @@ def log_environment_diagnostics():
     - Does not dump the full environment by default.
     - Redacts values for sensitive keys (secrets/credentials/PII).
 
-    Set ENABLE_ENV_DIAGNOSTICS=true to log a broader (still allowlisted) set.
+    Logs only allowlisted, non-secret runtime context.
     """
 
     def _is_truthy(value: str) -> bool:
@@ -198,23 +196,15 @@ def log_environment_diagnostics():
         "AZURE_FOLDER_EARNINGS",
         "AZURE_FOLDER_TARGETS",
         "AZURE_CONTAINER_PLATINUM",
-        # Job behavior toggles
         "LOG_FORMAT",
         "TEST_MODE",
-    ]
-
-    verbose_allowlist = [
         "PYTHONUNBUFFERED",
         "PYTHONIOENCODING",
         "LANG",
         "TZ",
     ]
 
-    keys = list(base_allowlist)
-    if _is_truthy(os.environ.get("ENABLE_ENV_DIAGNOSTICS", "")):
-        keys.extend(verbose_allowlist)
-
-    for key in sorted(set(keys)):
+    for key in sorted(set(base_allowlist)):
         value = os.environ.get(key, "")
         is_sensitive = any(pattern in key.upper() for pattern in sensitive_patterns)
 

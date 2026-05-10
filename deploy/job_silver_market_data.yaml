@@ -48,8 +48,6 @@ properties:
         value: JSON
       - name: LOG_LEVEL
         value: INFO
-      - name: DISABLE_DOTENV
-        value: "true"
       - name: BACKFILL_START_DATE
         value: ${BACKFILL_START_DATE}
       - name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID

@@ -39,8 +39,6 @@ properties:
         value: JSON
       - name: LOG_LEVEL
         value: INFO
-      - name: DISABLE_DOTENV
-        value: "true"
       - name: JOB_STARTUP_API_CONTAINER_APPS
         value: ${JOB_STARTUP_API_CONTAINER_APPS}
       - name: AZURE_CLIENT_ID

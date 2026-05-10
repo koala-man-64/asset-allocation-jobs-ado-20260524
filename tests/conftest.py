@@ -5,7 +5,6 @@ from contextlib import ExitStack
 from unittest.mock import patch, MagicMock
 
 # Force hermetic test env so local shell/.env values cannot leak into unit tests.
-os.environ["DISABLE_DOTENV"] = "true"
 os.environ.setdefault("LOG_FORMAT", "JSON")
 os.environ.setdefault("LOG_LEVEL", "INFO")
 

@@ -3,10 +3,11 @@ from __future__ import annotations
 from io import BytesIO
 
 import pandas as pd
-import pytest
 
 from asset_allocation_runtime_common.market_data import bronze_bucketing
 from asset_allocation_runtime_common.market_data import layer_bucketing
+
+
 def test_bucket_letter_mapping_examples() -> None:
     assert bronze_bucketing.bucket_letter("AAPL") == "A"
     assert bronze_bucketing.bucket_letter("brk.b") == "B"
@@ -64,24 +65,7 @@ def test_list_active_bucket_blob_infos_prefers_manifest(monkeypatch) -> None:
     ]
 
 
-def test_layout_modes_fail_fast_when_not_alpha26(monkeypatch) -> None:
-    monkeypatch.setenv("BRONZE_LAYOUT_MODE", "unsupported")
-    monkeypatch.setenv("SILVER_LAYOUT_MODE", "unsupported")
-    monkeypatch.setenv("GOLD_LAYOUT_MODE", "unsupported")
-
-    with pytest.raises(ValueError, match="BRONZE_LAYOUT_MODE must be 'alpha26' when set."):
-        bronze_bucketing.bronze_layout_mode()
-    with pytest.raises(ValueError, match="SILVER_LAYOUT_MODE must be 'alpha26' when set."):
-        layer_bucketing.silver_layout_mode()
-    with pytest.raises(ValueError, match="GOLD_LAYOUT_MODE must be 'alpha26' when set."):
-        layer_bucketing.gold_layout_mode()
-
-
-def test_layout_modes_default_to_alpha26_when_unset(monkeypatch) -> None:
-    monkeypatch.delenv("BRONZE_LAYOUT_MODE", raising=False)
-    monkeypatch.delenv("SILVER_LAYOUT_MODE", raising=False)
-    monkeypatch.delenv("GOLD_LAYOUT_MODE", raising=False)
-
+def test_layout_modes_are_fixed_to_alpha26() -> None:
     assert bronze_bucketing.bronze_layout_mode() == "alpha26"
     assert layer_bucketing.silver_layout_mode() == "alpha26"
     assert layer_bucketing.gold_layout_mode() == "alpha26"

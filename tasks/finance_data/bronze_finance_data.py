@@ -87,14 +87,6 @@ _COVERAGE_PROVIDER = "massive"
 _INVALID_CANDIDATE_REASON = "core_statements_provider_invalid"
 _FINANCE_SCHEMA_VERSION = 2
 _CORE_FINANCE_REPORTS = frozenset({"balance_sheet", "cash_flow", "income_statement"})
-_TRACE_FINANCE_ENABLED = (os.environ.get("MASSIVE_FINANCE_TRACE_ENABLED") or "").strip().lower() in {
-    "1",
-    "true",
-    "t",
-    "yes",
-    "y",
-    "on",
-}
 try:
     _TRACE_FINANCE_SUCCESS_LIMIT = max(
         0, int(str(os.environ.get("MASSIVE_FINANCE_TRACE_SUCCESS_LIMIT") or "40").strip())
@@ -285,8 +277,6 @@ def _log_finance_payload_observation(
             f"timeframe={timeframe or 'n/a'} {_summarize_massive_payload(payload, report_name=report_name)}",
             warning=True,
         )
-        return
-    if not _TRACE_FINANCE_ENABLED:
         return
     _emit_bounded_trace(
         "provider_response_success",
