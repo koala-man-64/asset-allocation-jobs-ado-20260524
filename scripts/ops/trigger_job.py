@@ -79,7 +79,7 @@ def _load_job_template(*, job_name: str, resource_group: str) -> dict:
     return template
 
 
-def _override_quiver_job_mode(template: dict, *, mode: str) -> dict:
+def _set_template_env_value(template: dict, *, name: str, value: str) -> dict:
     containers = template.get("containers") if isinstance(template.get("containers"), list) else []
     for container in containers:
         if not isinstance(container, dict):
@@ -88,11 +88,18 @@ def _override_quiver_job_mode(template: dict, *, mode: str) -> dict:
         for env_item in env_items:
             if not isinstance(env_item, dict):
                 continue
-            if env_item.get("name") == "QUIVER_DATA_JOB_MODE":
-                env_item["value"] = mode
+            if env_item.get("name") == name:
+                env_item["value"] = value
                 env_item.pop("secretRef", None)
                 return template
-    raise SystemExit("QUIVER_DATA_JOB_MODE was not found in the live job template.")
+    raise SystemExit(f"{name} was not found in the live job template.")
+
+
+def _override_quiver_job_mode(template: dict, *, mode: str) -> dict:
+    _set_template_env_value(template, name="QUIVER_DATA_JOB_MODE", value=mode)
+    if mode == "historical_backfill":
+        _set_template_env_value(template, name="QUIVER_DATA_MAX_PAGES_PER_REQUEST", value="0")
+    return template
 
 
 def _start_job(*, job_name: str, resource_group: str, yaml_path: str | None = None) -> None:

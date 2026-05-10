@@ -22,7 +22,7 @@ def test_quiver_data_config_defaults_are_rollout_defaults(monkeypatch: pytest.Mo
     assert config.historical_batch_size == 20
     assert config.symbol_limit == 500
     assert config.page_size == 100
-    assert config.max_pages_per_request == 0
+    assert config.max_pages_per_request == 100
     assert config.sec13f_today_only is True
     assert config.postgres_dsn is None
 
@@ -33,6 +33,24 @@ def test_quiver_data_config_reads_positive_max_pages(monkeypatch: pytest.MonkeyP
     config = QuiverDataConfig.from_env()
 
     assert config.max_pages_per_request == 25
+
+
+def test_quiver_data_config_historical_backfill_defaults_to_unbounded_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("QUIVER_DATA_JOB_MODE", "historical_backfill")
+    monkeypatch.delenv("QUIVER_DATA_MAX_PAGES_PER_REQUEST", raising=False)
+
+    config = QuiverDataConfig.from_env()
+
+    assert config.max_pages_per_request == 0
+
+
+def test_quiver_data_config_preserves_explicit_unbounded_incremental_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("QUIVER_DATA_JOB_MODE", "incremental")
+    monkeypatch.setenv("QUIVER_DATA_MAX_PAGES_PER_REQUEST", "0")
+
+    config = QuiverDataConfig.from_env()
+
+    assert config.max_pages_per_request == 0
 
 
 @pytest.mark.parametrize(

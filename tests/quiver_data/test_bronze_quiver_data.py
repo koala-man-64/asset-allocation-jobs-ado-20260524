@@ -5,7 +5,6 @@ import pytest
 from tasks.quiver_data import bronze_quiver_data as bronze
 from tasks.quiver_data import constants
 from tasks.quiver_data.bronze_quiver_data import (
-    PaginationLimitExceeded,
     QuiverRequestFetchError,
     QuiverSourceRequest,
     RequestFetchResult,
@@ -198,11 +197,12 @@ def test_non_paginated_request_is_called_once() -> None:
     assert result.metadata["stopReason"] == "single_request"
 
 
-def test_paginated_request_fails_when_page_cap_is_full() -> None:
+def test_paginated_request_returns_fetched_rows_when_page_cap_is_full() -> None:
     client = _FakeClient()
     client.pages["get_live_sec13f"] = {
         1: [{"Ticker": "AAPL", "id": 1}],
         2: [{"Ticker": "AAPL", "id": 2}],
+        3: [{"Ticker": "AAPL", "id": 3}],
     }
     request = _request_by_id(
         _build_requests(client, _config(page_size=1, max_pages_per_request=2), selected_symbols=("AAPL",)),
@@ -210,14 +210,14 @@ def test_paginated_request_fails_when_page_cap_is_full() -> None:
         "AAPL",
     )
 
-    with pytest.raises(PaginationLimitExceeded) as exc_info:
-        request.fetch()
+    result = request.fetch()
 
     assert [call[1]["page"] for call in client.calls if call[0] == "get_live_sec13f"] == [1, 2]
-    assert exc_info.value.metadata["pagesFetched"] == 2
-    assert exc_info.value.metadata["rowsFetched"] == 2
-    assert exc_info.value.metadata["stopReason"] == "max_pages_reached"
-    assert exc_info.value.metadata["capHit"] is True
+    assert [row["id"] for row in result.rows] == [1, 2]
+    assert result.metadata["pagesFetched"] == 2
+    assert result.metadata["rowsFetched"] == 2
+    assert result.metadata["stopReason"] == "max_pages_reached"
+    assert result.metadata["capHit"] is True
 
 
 def test_wall_street_bets_global_and_ticker_sources_use_distinct_raw_paths() -> None:

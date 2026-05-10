@@ -239,6 +239,7 @@ def _fetch_paginated_request(
     rows: list[dict[str, Any]] = []
     pages_fetched = 0
     page = 1
+    cap_hit = False
     while True:
         try:
             payload = page_callback(page)
@@ -269,22 +270,9 @@ def _fetch_paginated_request(
             stop_reason = "short_page"
             break
         if config.max_pages_per_request > 0 and page >= config.max_pages_per_request:
-            metadata = _request_metadata_with_config(
-                request,
-                config,
-                pages_fetched=pages_fetched,
-                rows_fetched=len(rows),
-                stop_reason="max_pages_reached",
-                cap_hit=True,
-            )
-            raise PaginationLimitExceeded(
-                (
-                    f"{request.source_dataset} ({request.requested_symbol or 'all'}) reached "
-                    f"QUIVER_DATA_MAX_PAGES_PER_REQUEST={config.max_pages_per_request} "
-                    f"with a full page of {config.page_size} rows"
-                ),
-                metadata=metadata,
-            )
+            stop_reason = "max_pages_reached"
+            cap_hit = True
+            break
         page += 1
 
     metadata = _request_metadata_with_config(
@@ -293,6 +281,7 @@ def _fetch_paginated_request(
         pages_fetched=pages_fetched,
         rows_fetched=len(rows),
         stop_reason=stop_reason,
+        cap_hit=cap_hit,
     )
     return RequestFetchResult(rows=rows, metadata=metadata)
 
@@ -343,6 +332,8 @@ def _log_request_fetch(metadata: dict[str, Any]) -> None:
         "Quiver pagination summary: "
         f"source_dataset={metadata.get('sourceDataset')} "
         f"requested_symbol={metadata.get('requestedSymbol') or 'all'} "
+        f"page_size={metadata.get('pageSize')} "
+        f"max_pages={metadata.get('maxPages')} "
         f"pages_fetched={metadata.get('pagesFetched')} "
         f"rows_fetched={metadata.get('rowsFetched')} "
         f"stop_reason={metadata.get('stopReason')} "

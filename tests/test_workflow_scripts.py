@@ -1869,6 +1869,8 @@ containers:
   env:
   - name: QUIVER_DATA_JOB_MODE
     value: incremental
+  - name: QUIVER_DATA_MAX_PAGES_PER_REQUEST
+    value: "100"
   - name: POSTGRES_DSN
     secretRef: pg-dsn
 """
@@ -1906,6 +1908,10 @@ containers:
         "value": "historical_backfill",
     }
     assert rendered_templates[0]["containers"][0]["env"][1] == {
+        "name": "QUIVER_DATA_MAX_PAGES_PER_REQUEST",
+        "value": "0",
+    }
+    assert rendered_templates[0]["containers"][0]["env"][2] == {
         "name": "POSTGRES_DSN",
         "secretRef": "pg-dsn",
     }

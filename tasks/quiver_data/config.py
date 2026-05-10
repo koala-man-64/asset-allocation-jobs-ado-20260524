@@ -3,6 +3,9 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+_INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT = 100
+_HISTORICAL_MAX_PAGES_PER_REQUEST_DEFAULT = 0
+
 
 def _strip(value: object) -> str:
     return str(value or "").strip()
@@ -28,6 +31,12 @@ def _env_bool(name: str, default: bool) -> bool:
     if not raw:
         return bool(default)
     return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def _max_pages_default(job_mode: str) -> int:
+    if job_mode == "historical_backfill":
+        return _HISTORICAL_MAX_PAGES_PER_REQUEST_DEFAULT
+    return _INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -64,7 +73,7 @@ class QuiverDataConfig:
             historical_batch_size=max(1, _env_int("QUIVER_DATA_HISTORICAL_BATCH_SIZE", 20)),
             symbol_limit=max(0, _env_int("QUIVER_DATA_SYMBOL_LIMIT", 500)),
             page_size=max(1, min(500, _env_int("QUIVER_DATA_PAGE_SIZE", 100))),
-            max_pages_per_request=max(0, _env_int("QUIVER_DATA_MAX_PAGES_PER_REQUEST", 0)),
+            max_pages_per_request=max(0, _env_int("QUIVER_DATA_MAX_PAGES_PER_REQUEST", _max_pages_default(job_mode))),
             sec13f_today_only=_env_bool("QUIVER_DATA_SEC13F_TODAY_ONLY", True),
             postgres_dsn=_env_text("POSTGRES_DSN") or None,
         )
