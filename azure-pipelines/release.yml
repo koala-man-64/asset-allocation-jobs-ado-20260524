@@ -13,10 +13,7 @@ resources:
             - main
     - pipeline: runtimeCommonRelease
       source: asset-allocation-runtime-common-release
-      trigger:
-        branches:
-          include:
-            - main
+      trigger: none
 
 pool:
   vmImage: ubuntu-latest
