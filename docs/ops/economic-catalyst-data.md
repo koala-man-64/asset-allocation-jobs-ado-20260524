@@ -52,6 +52,7 @@ Serving views:
 ## Operations
 
 - Configure cadence, source URLs, credentials, and Nasdaq table mappings from `.env.web` using the `ECONOMIC_CATALYST_*` contract surface.
+- Silver uses bounded bootstrap controls: `SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BLOBS` defaults to `25`, `SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES` defaults to `256MiB`, and `SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD=true` is required before replaying the full Bronze history.
 - Validate `ECONOMIC_CATALYST_NASDAQ_TABLES` against the entitled table schema before supplying mappings.
 - Source failure details in logs and manifests are sanitized. Optional source outages are recorded as warnings when at least one selected source succeeds; the Bronze run fails when no sources are configured, all selected sources fail, or all selected official sources fail.
 - Failed Bronze runs do not update the `bronze_economic_catalyst_data` last-success marker, so downstream monitoring should use the latest manifest and job exit code instead of assuming a fresh success watermark.

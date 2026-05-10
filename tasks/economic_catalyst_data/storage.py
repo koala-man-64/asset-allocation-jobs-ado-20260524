@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import pandas as pd
 
@@ -22,8 +22,7 @@ def load_blob_infos(*, client: Any, prefix: str) -> list[dict[str, Any]]:
     return [dict(item) for item in client.list_blob_infos(name_starts_with=str(prefix or "").strip("/"))]
 
 
-def read_json_batches(*, client: Any, blob_infos: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    batches: list[dict[str, Any]] = []
+def iter_json_batches(*, client: Any, blob_infos: Sequence[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     for blob in blob_infos:
         name = str(blob.get("name") or "").strip()
         if not name:
@@ -36,8 +35,11 @@ def read_json_batches(*, client: Any, blob_infos: Sequence[dict[str, Any]]) -> l
             continue
         if isinstance(payload, dict):
             payload["__source_blob_name"] = name
-            batches.append(payload)
-    return batches
+            yield payload
+
+
+def read_json_batches(*, client: Any, blob_infos: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return list(iter_json_batches(client=client, blob_infos=blob_infos))
 
 
 def load_parquet_snapshot(

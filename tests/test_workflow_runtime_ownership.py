@@ -182,6 +182,16 @@ def test_job_manifests_define_retry_limit_three() -> None:
         assert configuration["replicaRetryLimit"] == 3, manifest.name
 
 
+def test_silver_economic_catalyst_manifest_has_common_container_env() -> None:
+    manifest = repo_root() / "deploy" / "job_silver_economic_catalyst_data.yaml"
+    payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    container = payload["properties"]["template"]["containers"][0]
+    env = {item["name"]: item for item in container["env"] if isinstance(item, dict) and item.get("name")}
+
+    assert env["AZURE_CONTAINER_COMMON"]["value"] == "${AZURE_CONTAINER_COMMON}"
+    assert container["resources"]["memory"] == "4Gi"
+
+
 def test_consolidated_quiver_bronze_job_metadata_is_cataloged() -> None:
     metadata = validate_job_metadata_tags(
         "bronze-quiver-job",

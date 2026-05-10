@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import json
 from datetime import datetime, timezone
+from typing import Any, Iterator, Sequence
 
 import pandas as pd
 from asset_allocation_runtime_common.market_data import core as mdc
@@ -27,11 +28,18 @@ from tasks.common.watermarks import (
     normalize_watermark_blob_name,
     save_last_success,
     save_watermarks,
+    blob_last_modified_utc,
     should_process_blob_since_last_success,
 )
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
-from tasks.economic_catalyst_data.storage import load_blob_infos, load_parquet_snapshot, read_json_batches, write_domain_artifact, write_parquet_snapshot
+from tasks.economic_catalyst_data.storage import (
+    iter_json_batches,
+    load_blob_infos,
+    load_parquet_snapshot,
+    write_domain_artifact,
+    write_parquet_snapshot,
+)
 from tasks.economic_catalyst_data.transform import (
     canonicalize_source_state,
     dedupe_source_frames,
@@ -42,23 +50,223 @@ from tasks.economic_catalyst_data.transform import (
 _WATERMARK_KEY = "economic_catalyst_bronze_raw"
 _PROCESSED_STATE_DOMAIN = "economic-catalyst"
 _PROCESSED_STATE_PROCESSOR_VERSION = "silver-economic-catalyst-v1"
+_DEFAULT_MAX_CANDIDATE_BLOBS = 25
+_DEFAULT_MAX_CANDIDATE_BYTES = 256 * 1024 * 1024
+_PROCESSING_CHUNK_SIZE = 5
 
 
-def _candidate_blob_infos(*, client, watermarks: dict[str, object], last_success) -> tuple[list[dict], int]:
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if value in {"1", "true", "t", "yes", "y", "on"}:
+        return True
+    if value in {"0", "false", "f", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _env_int(name: str, *, default: int, minimum: int) -> int:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def _parse_byte_limit(raw: str, *, default: int) -> int:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    units = {
+        "gib": 1024**3,
+        "gb": 1000**3,
+        "mib": 1024**2,
+        "mb": 1000**2,
+        "kib": 1024,
+        "kb": 1000,
+        "b": 1,
+    }
+    lowered = text.lower()
+    for suffix, multiplier in units.items():
+        if lowered.endswith(suffix):
+            number = lowered[: -len(suffix)].strip()
+            try:
+                return max(0, int(float(number) * multiplier))
+            except ValueError:
+                return default
+    try:
+        return max(0, int(float(lowered)))
+    except ValueError:
+        return default
+
+
+def _max_candidate_blobs() -> int:
+    return _env_int(
+        "SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BLOBS",
+        default=_DEFAULT_MAX_CANDIDATE_BLOBS,
+        minimum=1,
+    )
+
+
+def _max_candidate_bytes() -> int:
+    return _parse_byte_limit(
+        os.environ.get("SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES", "256MiB"),
+        default=_DEFAULT_MAX_CANDIDATE_BYTES,
+    )
+
+
+def _force_full_rebuild_enabled() -> bool:
+    return _env_bool("SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD", default=False)
+
+
+def _blob_name(blob: dict[str, Any]) -> str:
+    return str(blob.get("name") or "").strip()
+
+
+def _blob_size_bytes(blob: dict[str, Any]) -> int:
+    for key in ("size", "content_length", "contentLength", "Content-Length"):
+        raw = blob.get(key)
+        if raw is None:
+            continue
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
+def _candidate_bytes(blob_infos: Sequence[dict[str, Any]]) -> int:
+    return sum(_blob_size_bytes(blob) for blob in blob_infos)
+
+
+def _iter_chunks(items: Sequence[dict[str, Any]], chunk_size: int) -> Iterator[list[dict[str, Any]]]:
+    size = max(1, int(chunk_size))
+    for index in range(0, len(items), size):
+        yield list(items[index : index + size])
+
+
+def _manifest_sort_key(blob: dict[str, Any]) -> tuple[datetime, str]:
+    parsed = blob_last_modified_utc(blob)
+    if parsed is None:
+        parsed = datetime.min.replace(tzinfo=timezone.utc)
+    return parsed, _blob_name(blob)
+
+
+def _latest_manifest_batch_paths(*, client, manifest_blobs: Sequence[dict[str, Any]]) -> tuple[list[str], str | None]:
+    for manifest_blob in sorted(manifest_blobs, key=_manifest_sort_key, reverse=True):
+        manifest_path = _blob_name(manifest_blob)
+        if not manifest_path:
+            continue
+        try:
+            raw = mdc.read_raw_bytes(manifest_path, client=client)
+            payload = json.loads(bytes(raw).decode("utf-8"))
+        except Exception as exc:
+            mdc.write_warning(
+                "Economic catalyst silver bootstrap skipped unreadable bronze manifest: "
+                f"path={manifest_path} error={type(exc).__name__}: {exc}"
+            )
+            continue
+        batch_paths = payload.get("batchPaths") if isinstance(payload, dict) else None
+        if isinstance(batch_paths, list):
+            paths = [str(path).strip() for path in batch_paths if str(path).strip()]
+            if paths:
+                return paths, manifest_path
+    return [], None
+
+
+def _candidate_blob_infos(
+    *,
+    client,
+    watermarks: dict[str, object],
+    last_success,
+    force_full_rebuild: bool = False,
+) -> tuple[list[dict], int, str]:
     all_blobs = load_blob_infos(client=client, prefix=constants.BRONZE_ROOT_PREFIX)
+    raw_blobs: list[dict] = []
+    manifest_blobs: list[dict] = []
+    for blob in all_blobs:
+        name = _blob_name(blob)
+        if name.endswith("manifest.json"):
+            manifest_blobs.append(blob)
+        elif name.endswith(".json"):
+            raw_blobs.append(blob)
+
+    if force_full_rebuild:
+        return raw_blobs, 0, "force_full_rebuild"
+
+    bootstrap_required = not watermarks or last_success is None
+    if bootstrap_required:
+        batch_paths, manifest_path = _latest_manifest_batch_paths(client=client, manifest_blobs=manifest_blobs)
+        if not batch_paths:
+            return [], len(raw_blobs), "bootstrap_no_manifest"
+        by_name = {_blob_name(blob): blob for blob in raw_blobs}
+        candidates = [dict(by_name.get(path) or {"name": path}) for path in batch_paths]
+        return candidates, max(0, len(raw_blobs) - len(candidates)), f"latest_manifest:{manifest_path}"
+
     candidates: list[dict] = []
     skipped = 0
-    for blob in all_blobs:
-        name = str(blob.get("name") or "").strip()
-        if not name.endswith(".json") or name.endswith("manifest.json"):
-            continue
+    for blob in raw_blobs:
+        name = _blob_name(blob)
         watermark_key = normalize_watermark_blob_name(name)
         prior = watermarks.get(watermark_key)
         if should_process_blob_since_last_success(blob, prior_signature=prior, last_success_at=last_success):
             candidates.append(blob)
         else:
             skipped += 1
-    return candidates, skipped
+    return candidates, skipped, "watermark"
+
+
+def _enforce_candidate_limits(
+    *,
+    candidate_blobs: Sequence[dict[str, Any]],
+    force_full_rebuild: bool,
+) -> tuple[int, int, int]:
+    candidate_bytes = _candidate_bytes(candidate_blobs)
+    max_blobs = _max_candidate_blobs()
+    max_bytes = _max_candidate_bytes()
+    if force_full_rebuild:
+        return candidate_bytes, max_blobs, max_bytes
+    if len(candidate_blobs) > max_blobs or candidate_bytes > max_bytes:
+        raise RuntimeError(
+            "silver_economic_catalyst_candidate_limit_exceeded: "
+            f"candidate_blobs={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+            f"max_candidate_blobs={max_blobs} max_candidate_bytes={max_bytes} "
+            "set SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD=true for an explicit full rebuild"
+        )
+    return candidate_bytes, max_blobs, max_bytes
+
+
+def _processed_state_record_for_batch(*, batch: dict[str, Any], output_paths: Sequence[str]) -> dict[str, Any]:
+    source_name = str(batch.get("source_name") or "unknown").strip()
+    dataset_name = str(batch.get("dataset_name") or "unknown").strip()
+    source_blob_name = str(batch.get("__source_blob_name") or "").strip()
+    entity_key = make_entity_key(
+        domain=_PROCESSED_STATE_DOMAIN,
+        bucket=source_name,
+        entity_id=f"{source_name}:{dataset_name}",
+    )
+    payload = {
+        key: value
+        for key, value in batch.items()
+        if key not in {"__source_blob_name", "fetched_at", "ingested_at", "run_id"}
+    }
+    return build_processed_state_record(
+        domain=_PROCESSED_STATE_DOMAIN,
+        bucket=source_name,
+        entity_key=entity_key,
+        sub_domain=dataset_name,
+        processor_version=_PROCESSED_STATE_PROCESSOR_VERSION,
+        source_frame=pd.DataFrame(
+            [{"payload_json": json.dumps(payload, sort_keys=True, default=str)}]
+        ),
+        source_blob={"name": source_blob_name},
+        output_paths=output_paths,
+    )
 
 
 def main() -> int:
@@ -71,7 +279,24 @@ def main() -> int:
 
     watermarks = load_watermarks(_WATERMARK_KEY)
     last_success = load_last_success("silver_economic_catalyst_data")
-    candidate_blobs, skipped = _candidate_blob_infos(client=bronze_client, watermarks=watermarks, last_success=last_success)
+    force_full_rebuild = _force_full_rebuild_enabled()
+    candidate_blobs, skipped, bootstrap_mode = _candidate_blob_infos(
+        client=bronze_client,
+        watermarks=watermarks,
+        last_success=last_success,
+        force_full_rebuild=force_full_rebuild,
+    )
+    candidate_bytes, max_candidate_blobs, max_candidate_bytes = _enforce_candidate_limits(
+        candidate_blobs=candidate_blobs,
+        force_full_rebuild=force_full_rebuild,
+    )
+    mdc.write_line(
+        "silver_economic_catalyst_candidates "
+        f"candidate_blob_count={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+        f"bootstrap_mode={bootstrap_mode} skipped_checkpoint={skipped} "
+        f"max_candidate_blobs={max_candidate_blobs} max_candidate_bytes={max_candidate_bytes} "
+        f"force_full_rebuild={str(force_full_rebuild).lower()}"
+    )
     if not candidate_blobs:
         mdc.write_line("Economic catalyst silver skipped: no changed bronze raw blobs.")
         return 0
@@ -81,15 +306,8 @@ def main() -> int:
     processed_state_index = build_processed_state_index(processed_state) if processed_state_active else None
     processed_state_updates: list[dict] = []
     processed_state_stats = new_processed_state_stats()
-    force_processed_state = processed_state_force_rebuild()
+    force_processed_state = processed_state_force_rebuild() or force_full_rebuild
 
-    batches = read_json_batches(client=bronze_client, blob_infos=candidate_blobs)
-    successful_blob_names = {
-        str(batch.get("__source_blob_name") or "").strip()
-        for batch in batches
-        if str(batch.get("__source_blob_name") or "").strip()
-    }
-    changed_batches: list[dict] = []
     output_paths = [
         constants.silver_state_table_path("source_events_raw"),
         constants.silver_state_table_path("source_headlines_raw"),
@@ -100,49 +318,77 @@ def main() -> int:
         constants.silver_table_path("headline_versions"),
         constants.silver_table_path("mentions"),
     ]
-    for batch in batches:
-        source_name = str(batch.get("source_name") or "unknown").strip()
-        dataset_name = str(batch.get("dataset_name") or "unknown").strip()
-        source_blob_name = str(batch.get("__source_blob_name") or "").strip()
-        entity_key = make_entity_key(
-            domain=_PROCESSED_STATE_DOMAIN,
-            bucket=source_name,
-            entity_id=f"{source_name}:{dataset_name}",
-        )
-        payload = {
-            key: value
-            for key, value in batch.items()
-            if key not in {"__source_blob_name", "fetched_at", "ingested_at", "run_id"}
-        }
-        current_state = build_processed_state_record(
-            domain=_PROCESSED_STATE_DOMAIN,
-            bucket=source_name,
-            entity_key=entity_key,
-            sub_domain=dataset_name,
-            processor_version=_PROCESSED_STATE_PROCESSOR_VERSION,
-            source_frame=pd.DataFrame(
-                [{"payload_json": json.dumps(payload, sort_keys=True, default=str)}]
-            ),
-            source_blob={"name": source_blob_name},
-            output_paths=output_paths,
-        )
-        if processed_state_index is not None:
-            should_process, reason = should_process_entity(
-                current_state,
-                processed_state_index.get(entity_key),
-                force_reprocess=force_processed_state,
-            )
-            record_processed_state_decision(
-                processed_state_stats,
-                should_process=should_process,
-                reason=reason,
-            )
-            if not should_process:
-                continue
-        changed_batches.append(batch)
-        processed_state_updates.append(current_state)
 
-    if not changed_batches:
+    source_events = load_parquet_snapshot(
+        client=silver_client,
+        path=constants.silver_state_table_path("source_events_raw"),
+        columns=constants.INTERNAL_SOURCE_EVENT_COLUMNS,
+    )
+    source_headlines = load_parquet_snapshot(
+        client=silver_client,
+        path=constants.silver_state_table_path("source_headlines_raw"),
+        columns=constants.INTERNAL_SOURCE_HEADLINE_COLUMNS,
+    )
+    quarantine = load_parquet_snapshot(
+        client=silver_client,
+        path=constants.silver_state_table_path("quarantine"),
+        columns=constants.QUARANTINE_COLUMNS,
+    )
+
+    successful_blob_names: set[str] = set()
+    parsed_blob_count = 0
+    changed_source_count = 0
+    chunk_count = 0
+    chunk_size = min(_PROCESSING_CHUNK_SIZE, len(candidate_blobs)) if candidate_blobs else 0
+    for chunk in _iter_chunks(candidate_blobs, _PROCESSING_CHUNK_SIZE):
+        chunk_count += 1
+        chunk_batches: list[dict[str, Any]] = []
+        chunk_parsed = 0
+        chunk_changed = 0
+        for batch in iter_json_batches(client=bronze_client, blob_infos=chunk):
+            source_blob_name = str(batch.get("__source_blob_name") or "").strip()
+            if source_blob_name:
+                successful_blob_names.add(source_blob_name)
+            parsed_blob_count += 1
+            chunk_parsed += 1
+            current_state = _processed_state_record_for_batch(batch=batch, output_paths=output_paths)
+            if processed_state_index is not None:
+                should_process, reason = should_process_entity(
+                    current_state,
+                    processed_state_index.get(str(current_state.get("entity_key") or "")),
+                    force_reprocess=force_processed_state,
+                )
+                record_processed_state_decision(
+                    processed_state_stats,
+                    should_process=should_process,
+                    reason=reason,
+                )
+                if not should_process:
+                    continue
+            chunk_batches.append(batch)
+            processed_state_updates.append(current_state)
+            chunk_changed += 1
+
+        if chunk_batches:
+            new_source_events, new_source_headlines, new_quarantine = parse_raw_batches_to_source_frames(chunk_batches)
+            source_events, source_headlines, quarantine = dedupe_source_frames(
+                existing_source_events=source_events,
+                existing_source_headlines=source_headlines,
+                existing_quarantine=quarantine,
+                new_source_events=new_source_events,
+                new_source_headlines=new_source_headlines,
+                new_quarantine=new_quarantine,
+            )
+            changed_source_count += len(chunk_batches)
+            del new_source_events, new_source_headlines, new_quarantine
+        mdc.write_line(
+            "silver_economic_catalyst_chunk "
+            f"chunk_index={chunk_count} chunk_size={len(chunk)} parsed_blob_count={chunk_parsed} "
+            f"changed_source_count={chunk_changed}"
+        )
+        del chunk_batches
+
+    if changed_source_count == 0:
         for blob in candidate_blobs:
             blob_name = str(blob.get("name") or "")
             if blob_name not in successful_blob_names:
@@ -167,39 +413,17 @@ def main() -> int:
             metadata={
                 "status": status,
                 "candidate_blob_count": len(candidate_blobs),
-                "parsed_blob_count": len(successful_blob_names),
+                "candidate_bytes": candidate_bytes,
+                "bootstrap_mode": bootstrap_mode,
+                "chunk_count": chunk_count,
+                "chunk_size": chunk_size,
+                "parsed_blob_count": parsed_blob_count,
                 "skipped_blob_count": skipped,
+                "skipped_processed_state": processed_state_stats["entities_skipped_state"],
                 "changed_source_count": 0,
             },
         )
         return exit_code
-
-    new_source_events, new_source_headlines, new_quarantine = parse_raw_batches_to_source_frames(changed_batches)
-
-    existing_source_events = load_parquet_snapshot(
-        client=silver_client,
-        path=constants.silver_state_table_path("source_events_raw"),
-        columns=constants.INTERNAL_SOURCE_EVENT_COLUMNS,
-    )
-    existing_source_headlines = load_parquet_snapshot(
-        client=silver_client,
-        path=constants.silver_state_table_path("source_headlines_raw"),
-        columns=constants.INTERNAL_SOURCE_HEADLINE_COLUMNS,
-    )
-    existing_quarantine = load_parquet_snapshot(
-        client=silver_client,
-        path=constants.silver_state_table_path("quarantine"),
-        columns=constants.QUARANTINE_COLUMNS,
-    )
-
-    source_events, source_headlines, quarantine = dedupe_source_frames(
-        existing_source_events=existing_source_events,
-        existing_source_headlines=existing_source_headlines,
-        existing_quarantine=existing_quarantine,
-        new_source_events=new_source_events,
-        new_source_headlines=new_source_headlines,
-        new_quarantine=new_quarantine,
-    )
     canonical = canonicalize_source_state(
         source_events=source_events,
         source_headlines=source_headlines,
@@ -251,7 +475,13 @@ def main() -> int:
         },
         extra_metadata={
             "candidateBlobCount": len(candidate_blobs),
+            "candidateBytes": candidate_bytes,
+            "bootstrapMode": bootstrap_mode,
+            "chunkCount": chunk_count,
+            "chunkSize": chunk_size,
+            "parsedBlobCount": parsed_blob_count,
             "skippedBlobCount": skipped,
+            "skippedProcessedState": processed_state_stats["entities_skipped_state"],
         },
     )
     if processed_state_updates and processed_state_active:
@@ -276,9 +506,14 @@ def main() -> int:
         metadata={
             "status": status,
             "candidate_blob_count": len(candidate_blobs),
-            "parsed_blob_count": len(successful_blob_names),
+            "candidate_bytes": candidate_bytes,
+            "bootstrap_mode": bootstrap_mode,
+            "chunk_count": chunk_count,
+            "chunk_size": chunk_size,
+            "parsed_blob_count": parsed_blob_count,
             "skipped_blob_count": skipped,
-            "changed_source_count": len(changed_batches),
+            "skipped_processed_state": processed_state_stats["entities_skipped_state"],
+            "changed_source_count": changed_source_count,
             "source_event_rows": int(len(source_events)),
             "source_headline_rows": int(len(source_headlines)),
             "event_rows": int(len(canonical["events"])),
@@ -288,7 +523,11 @@ def main() -> int:
     )
     mdc.write_line(
         "Economic catalyst silver complete: "
-        f"candidate_blobs={len(candidate_blobs)} source_event_rows={len(source_events)} "
+        f"candidate_blob_count={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+        f"bootstrap_mode={bootstrap_mode} chunk_count={chunk_count} chunk_size={chunk_size} "
+        f"parsed_blob_count={parsed_blob_count} skipped_checkpoint={skipped} "
+        f"skipped_processed_state={processed_state_stats['entities_skipped_state']} "
+        f"source_event_rows={len(source_events)} "
         f"source_headline_rows={len(source_headlines)} event_rows={len(canonical['events'])} "
         f"headline_rows={len(canonical['headlines'])} quarantine_rows={len(quarantine)}"
     )
