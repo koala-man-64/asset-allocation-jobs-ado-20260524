@@ -125,6 +125,7 @@ def _definition_with_position_policy(
     position_policy: dict[str, object],
     *,
     top_n: int = 3,
+    risk_profile_name: str | None = None,
 ) -> ResolvedBacktestDefinition:
     base = _sample_definition()
     strategy_config_raw = {
@@ -132,6 +133,9 @@ def _definition_with_position_policy(
         "topN": top_n,
         "positionPolicy": position_policy,
     }
+    if risk_profile_name is not None:
+        strategy_config_raw["riskProfileName"] = risk_profile_name
+
     return ResolvedBacktestDefinition(
         **(
             base.__dict__
@@ -477,6 +481,26 @@ def test_score_snapshot_carries_notional_target_and_cap() -> None:
     selected = ranked[ranked["selected"]]
     assert selected["target_weight"].tolist() == pytest.approx([0.0, 0.0])
     assert selected["target_notional"].tolist() == pytest.approx([10_000, 10_000])
+
+
+def test_score_snapshot_uses_embedded_policy_snapshot_when_risk_profile_name_is_present() -> None:
+    ranked = _score_snapshot(
+        _ranking_snapshot(),
+        definition=_definition_with_position_policy(
+            {
+                "targetPositionSize": {"mode": "pct_of_allocatable_capital", "value": 8},
+                "maxPositionSize": {"mode": "pct_of_allocatable_capital", "value": 12},
+                "maxOpenPositions": 1,
+            },
+            top_n=4,
+            risk_profile_name="aggressive",
+        ),
+        rebalance_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+    )
+
+    selected = ranked[ranked["selected"]]
+    assert selected["symbol"].tolist() == ["AAPL"]
+    assert selected["target_weight"].tolist() == pytest.approx([0.08])
 
 
 def test_target_quantities_reject_long_only_overallocation() -> None:
