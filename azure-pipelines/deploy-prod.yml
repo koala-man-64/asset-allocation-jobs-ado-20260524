@@ -137,15 +137,15 @@ stages:
                         --expected-image "${IMAGE_DIGEST}"
                       python scripts/workflows/delete_retired_jobs.py --resource-group "${RESOURCE_GROUP}"
                   env:
-                    AZURE_STORAGE_CONNECTION_STRING: $(AZURE_STORAGE_CONNECTION_STRING)
-                    FRED_API_KEY: $(FRED_API_KEY)
-                    NASDAQ_API_KEY: $(NASDAQ_API_KEY)
-                    MASSIVE_API_KEY: $(MASSIVE_API_KEY)
-                    ALPHA_VANTAGE_API_KEY: $(ALPHA_VANTAGE_API_KEY)
-                    ALPACA_KEY_ID: $(ALPACA_KEY_ID)
-                    ALPACA_SECRET_KEY: $(ALPACA_SECRET_KEY)
-                    POSTGRES_DSN: $(POSTGRES_DSN)
-                    ASSET_ALLOCATION_API_SCOPE: $(ASSET_ALLOCATION_API_SCOPE)
+                    AZURE_STORAGE_CONNECTION_STRING: $(AZURE-STORAGE-CONNECTION-STRING)
+                    FRED_API_KEY: $(FRED-API-KEY)
+                    NASDAQ_API_KEY: $(NASDAQ-API-KEY)
+                    MASSIVE_API_KEY: $(MASSIVE-API-KEY)
+                    ALPHA_VANTAGE_API_KEY: $(ALPHA-VANTAGE-API-KEY)
+                    ALPACA_KEY_ID: $(ALPACA-KEY-ID)
+                    ALPACA_SECRET_KEY: $(ALPACA-SECRET-KEY)
+                    POSTGRES_DSN: $(POSTGRES-DSN)
+                    ASSET_ALLOCATION_API_SCOPE: $(ASSET-ALLOCATION-API-SCOPE)
 
                 - script: |
                     set -euo pipefail

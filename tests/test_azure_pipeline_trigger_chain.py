@@ -45,3 +45,12 @@ def test_deploy_is_triggered_by_jobs_release_only() -> None:
     assert deploy.count(MAIN_PIPELINE_TRIGGER) == 1
     assert "source: asset-allocation-jobs-release" in pipeline_resource_block(deploy, "jobsRelease")
     assert MAIN_PIPELINE_TRIGGER in pipeline_resource_block(deploy, "jobsRelease")
+
+
+def test_deploy_maps_key_vault_secret_names_to_runtime_env_names() -> None:
+    deploy = read("azure-pipelines/deploy-prod.yml")
+
+    assert "AZURE_STORAGE_CONNECTION_STRING: $(AZURE-STORAGE-CONNECTION-STRING)" in deploy
+    assert "POSTGRES_DSN: $(POSTGRES-DSN)" in deploy
+    assert "ASSET_ALLOCATION_API_SCOPE: $(ASSET-ALLOCATION-API-SCOPE)" in deploy
+    assert "ALPHA_VANTAGE_API_KEY: $(ALPHA-VANTAGE-API-KEY)" in deploy
