@@ -80,6 +80,7 @@ stages:
               echo "Agent.Name=${AGENT_NAME:-unknown}"
               echo "Agent.OS=${AGENT_OS:-unknown}"
               docker --version
+              docker buildx version
               docker info
             displayName: Validate local Docker toolchain
 
@@ -107,9 +108,9 @@ stages:
                 fi
               } > "${pip_config}"
 
-              DOCKER_BUILDKIT=1 docker build --pull \
+              DOCKER_BUILDKIT=1 docker buildx build --progress=plain --pull \
                 --secret "id=pipconfig,src=${pip_config}" \
                 --file Dockerfile \
-                --tag asset-allocation-jobs:ci \
+                --output=type=cacheonly \
                 .
             displayName: Build jobs image
