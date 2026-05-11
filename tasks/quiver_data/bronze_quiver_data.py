@@ -21,6 +21,8 @@ from tasks.quiver_data.transform import bucket_rows
 from tasks.quiver_data.universe import resolve_symbol_universe
 
 _CURSOR_KEY_PREFIX = "quiver_bronze_cursor"
+_PAGINATED_CURSOR_KEY_PREFIX = "quiver_bronze_paginated_cursor"
+_GOV_CONTRACTS_ALL_LIVE_DATASET = "government_contracts_all_live"
 _UNIVERSE_SOURCE = "core_symbols"
 
 
@@ -48,6 +50,9 @@ class QuiverSourceRequest:
     requested_symbol: str | None
     paginated: bool
     fetch: Callable[[], RequestFetchResult]
+    start_page: int = 1
+    allow_partial_on_page_cap: bool = False
+    cursor_key: str | None = None
 
 
 class QuiverRequestFetchError(RuntimeError):
@@ -79,6 +84,10 @@ def _last_success_key(job_mode: str) -> str:
 
 def _cursor_watermark_key(job_mode: str) -> str:
     return f"{_CURSOR_KEY_PREFIX}_{str(job_mode or '').strip().lower()}"
+
+
+def _paginated_cursor_watermark_key(job_mode: str) -> str:
+    return f"{_PAGINATED_CURSOR_KEY_PREFIX}_{str(job_mode or '').strip().lower()}"
 
 
 def _batch_size_for_mode(config: QuiverDataConfig) -> int:
@@ -144,6 +153,56 @@ def _persist_symbol_batch_plan(plan: SymbolBatchPlan, *, job_mode: str) -> None:
     )
 
 
+def _safe_positive_int(value: object, default: int = 1) -> int:
+    try:
+        parsed = int(value or default)
+    except Exception:
+        return int(default)
+    return max(1, parsed)
+
+
+def _load_paginated_cursors(config: QuiverDataConfig) -> dict[str, Any]:
+    if config.job_mode != "incremental":
+        return {}
+    items = load_watermarks(_paginated_cursor_watermark_key(config.job_mode))
+    return dict(items) if isinstance(items, dict) else {}
+
+
+def _paginated_cursor_start_page(cursor_items: dict[str, Any], source_dataset: str) -> int:
+    raw_item = cursor_items.get(source_dataset)
+    if isinstance(raw_item, dict):
+        return _safe_positive_int(raw_item.get("next_page") or raw_item.get("nextPage"), default=1)
+    return _safe_positive_int(raw_item, default=1)
+
+
+def _build_paginated_cursor_update(
+    request: QuiverSourceRequest,
+    metadata: dict[str, Any],
+    *,
+    run_id: str,
+    job_mode: str,
+) -> tuple[str, dict[str, Any]] | None:
+    if not request.cursor_key:
+        return None
+    next_page = _safe_positive_int(metadata.get("nextPage"), default=1)
+    return (
+        request.cursor_key,
+        {
+            "source_dataset": request.source_dataset,
+            "job_mode": job_mode,
+            "run_id": run_id,
+            "next_page": next_page,
+            "start_page": _safe_positive_int(metadata.get("startPage"), default=request.start_page),
+            "last_page_fetched": metadata.get("lastPageFetched"),
+            "pages_fetched": metadata.get("pagesFetched"),
+            "rows_fetched": metadata.get("rowsFetched"),
+            "stop_reason": metadata.get("stopReason"),
+            "cap_hit": bool(metadata.get("capHit")),
+            "updated_at": computed_at_iso(),
+        },
+    )
+
+
 def _payload_rows(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, list):
         return []
@@ -157,6 +216,8 @@ def _request_metadata(
     rows_fetched: int,
     stop_reason: str,
     cap_hit: bool = False,
+    last_page_fetched: int | None = None,
+    next_page: int | None = None,
     failed_page: int | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
@@ -173,6 +234,12 @@ def _request_metadata(
         "stopReason": stop_reason,
         "capHit": bool(cap_hit),
     }
+    if request.paginated:
+        metadata["startPage"] = _safe_positive_int(request.start_page)
+        metadata["lastPageFetched"] = int(last_page_fetched) if last_page_fetched is not None else None
+        metadata["nextPage"] = int(next_page) if next_page is not None else None
+        metadata["cursorKey"] = request.cursor_key
+        metadata["partialOnPageCap"] = bool(request.allow_partial_on_page_cap)
     if failed_page is not None:
         metadata["failedPage"] = int(failed_page)
     if error_type:
@@ -190,6 +257,8 @@ def _request_metadata_with_config(
     rows_fetched: int,
     stop_reason: str,
     cap_hit: bool = False,
+    last_page_fetched: int | None = None,
+    next_page: int | None = None,
     failed_page: int | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
@@ -200,6 +269,8 @@ def _request_metadata_with_config(
         rows_fetched=rows_fetched,
         stop_reason=stop_reason,
         cap_hit=cap_hit,
+        last_page_fetched=last_page_fetched,
+        next_page=next_page,
         failed_page=failed_page,
         error_type=error_type,
         error_message=error_message,
@@ -238,8 +309,8 @@ def _fetch_paginated_request(
 ) -> RequestFetchResult:
     rows: list[dict[str, Any]] = []
     pages_fetched = 0
-    page = 1
-    cap_hit = False
+    page = _safe_positive_int(request.start_page)
+    last_page_fetched: int | None = None
     while True:
         try:
             payload = page_callback(page)
@@ -250,6 +321,7 @@ def _fetch_paginated_request(
                 pages_fetched=pages_fetched,
                 rows_fetched=len(rows),
                 stop_reason="failed",
+                last_page_fetched=last_page_fetched,
                 failed_page=page,
                 error_type=type(exc).__name__,
                 error_message=str(exc),
@@ -259,19 +331,49 @@ def _fetch_paginated_request(
         page_rows = _payload_rows(payload)
         rows.extend(page_rows)
         pages_fetched += 1
+        last_page_fetched = page
+
+        if pages_fetched == 1 or pages_fetched % 100 == 0:
+            mdc.write_line(
+                "Quiver pagination progress: "
+                f"source_dataset={request.source_dataset} "
+                f"requested_symbol={request.requested_symbol or 'all'} "
+                f"start_page={request.start_page} "
+                f"current_page={page} "
+                f"pages_fetched={pages_fetched} "
+                f"rows_fetched={len(rows)}"
+            )
 
         if not isinstance(payload, list):
             stop_reason = "non_list_payload"
+            next_page = 1
             break
         if not page_rows:
             stop_reason = "empty_page"
+            next_page = 1
             break
         if len(page_rows) < config.page_size:
             stop_reason = "short_page"
+            next_page = 1
             break
-        if config.max_pages_per_request > 0 and page >= config.max_pages_per_request:
+        if config.max_pages_per_request > 0 and pages_fetched >= config.max_pages_per_request:
             stop_reason = "max_pages_reached"
-            cap_hit = True
+            next_page = page + 1
+            metadata = _request_metadata_with_config(
+                request,
+                config,
+                pages_fetched=pages_fetched,
+                rows_fetched=len(rows),
+                stop_reason=stop_reason,
+                cap_hit=True,
+                last_page_fetched=last_page_fetched,
+                next_page=next_page,
+            )
+            if not request.allow_partial_on_page_cap:
+                raise PaginationLimitExceeded(
+                    f"{request.source_dataset} reached max_pages_per_request={config.max_pages_per_request} at page {page}.",
+                    metadata=metadata,
+                )
             break
         page += 1
 
@@ -281,7 +383,9 @@ def _fetch_paginated_request(
         pages_fetched=pages_fetched,
         rows_fetched=len(rows),
         stop_reason=stop_reason,
-        cap_hit=cap_hit,
+        cap_hit=stop_reason == "max_pages_reached",
+        last_page_fetched=last_page_fetched,
+        next_page=next_page,
     )
     return RequestFetchResult(rows=rows, metadata=metadata)
 
@@ -311,6 +415,10 @@ def _paginated_request(
     requested_symbol: str | None,
     config: QuiverDataConfig,
     page_callback: Callable[[int], Any],
+    *,
+    start_page: int = 1,
+    allow_partial_on_page_cap: bool = False,
+    cursor_key: str | None = None,
 ) -> QuiverSourceRequest:
     def fetch() -> RequestFetchResult:
         return _fetch_paginated_request(request, config, page_callback)
@@ -321,6 +429,9 @@ def _paginated_request(
         requested_symbol=requested_symbol,
         paginated=True,
         fetch=fetch,
+        start_page=_safe_positive_int(start_page),
+        allow_partial_on_page_cap=allow_partial_on_page_cap,
+        cursor_key=cursor_key,
     )
     return request
 
@@ -334,25 +445,39 @@ def _log_request_fetch(metadata: dict[str, Any]) -> None:
         f"requested_symbol={metadata.get('requestedSymbol') or 'all'} "
         f"page_size={metadata.get('pageSize')} "
         f"max_pages={metadata.get('maxPages')} "
+        f"start_page={metadata.get('startPage')} "
+        f"last_page_fetched={metadata.get('lastPageFetched')} "
+        f"next_page={metadata.get('nextPage')} "
         f"pages_fetched={metadata.get('pagesFetched')} "
         f"rows_fetched={metadata.get('rowsFetched')} "
         f"stop_reason={metadata.get('stopReason')} "
-        f"cap_hit={str(metadata.get('capHit')).lower()}"
+        f"cap_hit={str(metadata.get('capHit')).lower()} "
+        f"cursor_key={metadata.get('cursorKey') or ''}"
     )
 
 
-def _build_incremental_live_requests(client: Any, config: QuiverDataConfig) -> list[QuiverSourceRequest]:
+def _build_incremental_live_requests(
+    client: Any,
+    config: QuiverDataConfig,
+    *,
+    paginated_cursors: dict[str, Any] | None = None,
+) -> list[QuiverSourceRequest]:
+    cursor_items = paginated_cursors or {}
+    government_contracts_all_start_page = _paginated_cursor_start_page(cursor_items, _GOV_CONTRACTS_ALL_LIVE_DATASET)
     return [
         _single_request("congress_trading_live", "political_trading", None, lambda: client.get_live_congress_trading()),
         _single_request("senate_trading_live", "political_trading", None, lambda: client.get_live_senate_trading()),
         _single_request("house_trading_live", "political_trading", None, lambda: client.get_live_house_trading()),
         _single_request("government_contracts_live", "government_contracts", None, lambda: client.get_live_gov_contracts()),
         _paginated_request(
-            "government_contracts_all_live",
+            _GOV_CONTRACTS_ALL_LIVE_DATASET,
             "government_contracts_all",
             None,
             config,
             lambda page: client.get_live_gov_contracts_all(page=page, page_size=config.page_size),
+            start_page=government_contracts_all_start_page,
+            allow_partial_on_page_cap=True,
+            cursor_key=_GOV_CONTRACTS_ALL_LIVE_DATASET,
         ),
         _paginated_request(
             "lobbying_live",
@@ -495,11 +620,16 @@ def _build_requests(
     config: QuiverDataConfig,
     *,
     selected_symbols: tuple[str, ...] | None = None,
+    paginated_cursors: dict[str, Any] | None = None,
 ) -> list[QuiverSourceRequest]:
     symbols = tuple(selected_symbols or ())
     if config.job_mode == "historical_backfill":
         return _build_historical_backfill_requests(client, selected_symbols=symbols, config=config)
-    return _build_incremental_live_requests(client, config) + _build_incremental_ticker_requests(client, config, selected_symbols=symbols)
+    return _build_incremental_live_requests(
+        client,
+        config,
+        paginated_cursors=paginated_cursors,
+    ) + _build_incremental_ticker_requests(client, config, selected_symbols=symbols)
 
 
 def main(config: QuiverDataConfig | None = None) -> int:
@@ -517,6 +647,8 @@ def main(config: QuiverDataConfig | None = None) -> int:
     run_id = _run_id()
     job_name = _runtime_job_name(constants.BRONZE_JOB_NAME)
     symbol_batch_plan = _load_symbol_batch_plan(config)
+    paginated_cursors = _load_paginated_cursors(config)
+    paginated_cursor_updates: dict[str, dict[str, Any]] = {}
     batch_paths: list[str] = []
     request_fetches: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -531,12 +663,24 @@ def main(config: QuiverDataConfig | None = None) -> int:
             gateway_client,
             config,
             selected_symbols=symbol_batch_plan.selected_symbols,
+            paginated_cursors=paginated_cursors,
         ):
             provider_requests_attempted += 1
             try:
                 result = request.fetch()
                 request_fetches.append(result.metadata)
                 _log_request_fetch(result.metadata)
+                if result.metadata.get("capHit"):
+                    message = (
+                        f"{request.source_dataset} ({request.requested_symbol or 'all'}) page budget reached: "
+                        f"start_page={result.metadata.get('startPage')} "
+                        f"last_page_fetched={result.metadata.get('lastPageFetched')} "
+                        f"next_page={result.metadata.get('nextPage')} "
+                        f"pages_fetched={result.metadata.get('pagesFetched')} "
+                        f"rows_fetched={result.metadata.get('rowsFetched')}"
+                    )
+                    mdc.write_warning(message)
+                    warnings.append(message)
             except QuiverRequestFetchError as exc:
                 provider_request_failures += 1
                 request_fetches.append(dict(exc.metadata))
@@ -578,6 +722,15 @@ def main(config: QuiverDataConfig | None = None) -> int:
                     path = constants.bronze_raw_path(run_id, request.source_dataset, bucket)
                     mdc.save_json_content(batch, path, client=bronze_client)
                     batch_paths.append(path)
+                cursor_update = _build_paginated_cursor_update(
+                    request,
+                    result.metadata,
+                    run_id=run_id,
+                    job_mode=config.job_mode,
+                )
+                if cursor_update is not None:
+                    key, payload = cursor_update
+                    paginated_cursor_updates[key] = payload
             except Exception as exc:
                 fatal_failures += 1
                 message = (
@@ -629,6 +782,11 @@ def main(config: QuiverDataConfig | None = None) -> int:
         tables={},
         extra_metadata=manifest,
     )
+
+    if exit_code == 0 and paginated_cursor_updates:
+        updated_cursors = dict(paginated_cursors)
+        updated_cursors.update(paginated_cursor_updates)
+        save_watermarks(_paginated_cursor_watermark_key(config.job_mode), updated_cursors)
 
     if exit_code == 0 and not failed_requested_symbols:
         _persist_symbol_batch_plan(symbol_batch_plan, job_mode=config.job_mode)

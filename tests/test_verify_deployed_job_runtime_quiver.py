@@ -41,7 +41,7 @@ def test_quiver_runtime_invariants_accept_expected_chain() -> None:
             cron="0 * * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
-                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "100",
+                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
                 "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
             },
         ),
@@ -71,7 +71,7 @@ def test_quiver_runtime_invariants_reject_uncapped_bronze_pagination() -> None:
 
     errors = _manifest_runtime_invariant_errors(rendered_jobs)
 
-    assert "bronze-quiver-job: env QUIVER_DATA_MAX_PAGES_PER_REQUEST invariant mismatch: expected 100, found 0" in errors
+    assert "bronze-quiver-job: env QUIVER_DATA_MAX_PAGES_PER_REQUEST invariant mismatch: expected 500, found 0" in errors
 
 
 def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
@@ -82,7 +82,7 @@ def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
             cron="0 * * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
-                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "100",
+                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
                 "TRIGGER_NEXT_JOB_NAME": "bronze-quiver-data-job",
             },
         ),

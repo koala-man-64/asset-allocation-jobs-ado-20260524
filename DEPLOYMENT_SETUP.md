@@ -116,10 +116,12 @@ Quiver-specific deploy vars:
 - `QUIVER_DATA_HISTORICAL_BATCH_SIZE=20`
 - `QUIVER_DATA_SYMBOL_LIMIT=500`
 - `QUIVER_DATA_PAGE_SIZE=100`
-- `QUIVER_DATA_MAX_PAGES_PER_REQUEST=100`
+- `QUIVER_DATA_MAX_PAGES_PER_REQUEST=500`
 - `QUIVER_DATA_SEC13F_TODAY_ONLY=true`
 
 Quiver bronze requires `POSTGRES_DSN` because the symbol universe is resolved directly from `core.symbols`, not from `/api/data/symbols`.
+For `government_contracts_all_live`, this page limit is a per-run budget with a saved page cursor. Do not tune `QUIVER_DATA_SYMBOL_LIMIT`
+or ticker batch size for global gov-contracts-all timeouts; use the page budget and cursor logs to control catch-up rate.
 
 Gold regime deploy vars:
 

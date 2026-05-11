@@ -26,7 +26,7 @@ _REQUIRED_QUIVER_RUNTIME = {
         "cronExpression": "0 * * * 1-5",
         "env": {
             "QUIVER_DATA_JOB_MODE": "incremental",
-            "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "100",
+            "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
             "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
         },
     },

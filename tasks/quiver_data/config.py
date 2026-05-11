@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-_INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT = 100
+_INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT = 500
 _HISTORICAL_MAX_PAGES_PER_REQUEST_DEFAULT = 0
 
 
@@ -64,6 +64,10 @@ class QuiverDataConfig:
         if job_mode not in {"incremental", "historical_backfill"}:
             raise ValueError("QUIVER_DATA_JOB_MODE must be one of: incremental, historical_backfill.")
 
+        max_pages_per_request = _env_int("QUIVER_DATA_MAX_PAGES_PER_REQUEST", _max_pages_default(job_mode))
+        if job_mode == "incremental" and max_pages_per_request <= 0:
+            raise ValueError("QUIVER_DATA_MAX_PAGES_PER_REQUEST must be greater than 0 for incremental mode.")
+
         return QuiverDataConfig(
             bronze_container=_env_text("AZURE_CONTAINER_BRONZE", "bronze"),
             silver_container=_env_text("AZURE_CONTAINER_SILVER", "silver"),
@@ -73,7 +77,7 @@ class QuiverDataConfig:
             historical_batch_size=max(1, _env_int("QUIVER_DATA_HISTORICAL_BATCH_SIZE", 20)),
             symbol_limit=max(0, _env_int("QUIVER_DATA_SYMBOL_LIMIT", 500)),
             page_size=max(1, min(500, _env_int("QUIVER_DATA_PAGE_SIZE", 100))),
-            max_pages_per_request=max(0, _env_int("QUIVER_DATA_MAX_PAGES_PER_REQUEST", _max_pages_default(job_mode))),
+            max_pages_per_request=max(0, max_pages_per_request),
             sec13f_today_only=_env_bool("QUIVER_DATA_SEC13F_TODAY_ONLY", True),
             postgres_dsn=_env_text("POSTGRES_DSN") or None,
         )

@@ -10,7 +10,8 @@ This runbook covers the Bronze deployment controls added after the April 2026 li
 - Safe Bronze defaults keep cadence and bounds explicit without disabling configured sources:
   - `ECONOMIC_CATALYST_GENERAL_POLL_MINUTES=30`
   - `QUIVER_DATA_JOB_MODE=incremental`
-  - `QUIVER_DATA_MAX_PAGES_PER_REQUEST=100`
+  - `QUIVER_DATA_MAX_PAGES_PER_REQUEST=500`
+  - `government_contracts_all_live` uses this value as a per-run page budget and advances by a saved page cursor.
   - Manual `bronze-quiver` historical backfill starts override `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0` so replay can exhaust pages.
 
 Manual drift audit:

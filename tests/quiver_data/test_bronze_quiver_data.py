@@ -5,6 +5,7 @@ import pytest
 from tasks.quiver_data import bronze_quiver_data as bronze
 from tasks.quiver_data import constants
 from tasks.quiver_data.bronze_quiver_data import (
+    PaginationLimitExceeded,
     QuiverRequestFetchError,
     QuiverSourceRequest,
     RequestFetchResult,
@@ -197,7 +198,7 @@ def test_non_paginated_request_is_called_once() -> None:
     assert result.metadata["stopReason"] == "single_request"
 
 
-def test_paginated_request_returns_fetched_rows_when_page_cap_is_full() -> None:
+def test_non_cursor_paginated_request_raises_when_page_cap_is_full() -> None:
     client = _FakeClient()
     client.pages["get_live_sec13f"] = {
         1: [{"Ticker": "AAPL", "id": 1}],
@@ -210,14 +211,72 @@ def test_paginated_request_returns_fetched_rows_when_page_cap_is_full() -> None:
         "AAPL",
     )
 
-    result = request.fetch()
+    with pytest.raises(PaginationLimitExceeded) as exc_info:
+        request.fetch()
 
     assert [call[1]["page"] for call in client.calls if call[0] == "get_live_sec13f"] == [1, 2]
-    assert [row["id"] for row in result.rows] == [1, 2]
+    assert exc_info.value.metadata["pagesFetched"] == 2
+    assert exc_info.value.metadata["rowsFetched"] == 2
+    assert exc_info.value.metadata["stopReason"] == "max_pages_reached"
+    assert exc_info.value.metadata["capHit"] is True
+    assert exc_info.value.metadata["nextPage"] == 3
+
+
+def test_cursor_paginated_request_persists_partial_rows_when_page_cap_is_full() -> None:
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        3: [{"Ticker": "AAPL", "id": 3}],
+        4: [{"Ticker": "MSFT", "id": 4}],
+        5: [{"Ticker": "GOOG", "id": 5}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=1, max_pages_per_request=2),
+            selected_symbols=(),
+            paginated_cursors={"government_contracts_all_live": {"next_page": 3}},
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [3, 4]
+    assert [row["id"] for row in result.rows] == [3, 4]
+    assert result.metadata["startPage"] == 3
+    assert result.metadata["lastPageFetched"] == 4
+    assert result.metadata["nextPage"] == 5
     assert result.metadata["pagesFetched"] == 2
     assert result.metadata["rowsFetched"] == 2
     assert result.metadata["stopReason"] == "max_pages_reached"
     assert result.metadata["capHit"] is True
+    assert result.metadata["cursorKey"] == "government_contracts_all_live"
+
+
+def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> None:
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        7: [{"Ticker": "AAPL", "id": 7}, {"Ticker": "MSFT", "id": 8}],
+        8: [{"Ticker": "GOOG", "id": 9}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=2, max_pages_per_request=5),
+            selected_symbols=(),
+            paginated_cursors={"government_contracts_all_live": {"next_page": 7}},
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [7, 8]
+    assert result.metadata["stopReason"] == "short_page"
+    assert result.metadata["capHit"] is False
+    assert result.metadata["nextPage"] == 1
 
 
 def test_wall_street_bets_global_and_ticker_sources_use_distinct_raw_paths() -> None:
@@ -263,6 +322,7 @@ def test_bronze_watermark_keys_remain_mode_specific() -> None:
     assert bronze._last_success_key("historical_backfill") == "bronze_quiver_data_historical_backfill"
     assert bronze._cursor_watermark_key("incremental") == "quiver_bronze_cursor_incremental"
     assert bronze._cursor_watermark_key("historical_backfill") == "quiver_bronze_cursor_historical_backfill"
+    assert bronze._paginated_cursor_watermark_key("incremental") == "quiver_bronze_paginated_cursor_incremental"
 
 
 def test_main_fails_when_quiver_gateway_client_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,6 +365,37 @@ def _success_request(dataset: str, symbol: str | None = None) -> QuiverSourceReq
     )
 
 
+def _cursor_success_request(*, next_page: int = 501) -> QuiverSourceRequest:
+    return QuiverSourceRequest(
+        source_dataset="government_contracts_all_live",
+        dataset_family="government_contracts_all",
+        requested_symbol=None,
+        paginated=True,
+        fetch=lambda: RequestFetchResult(
+            rows=[{"Ticker": "AAPL", "value": 1}],
+            metadata={
+                "sourceDataset": "government_contracts_all_live",
+                "datasetFamily": "government_contracts_all",
+                "requestedSymbol": None,
+                "paginated": True,
+                "pagesFetched": 500,
+                "rowsFetched": 50000,
+                "pageSize": 100,
+                "maxPages": 500,
+                "stopReason": "max_pages_reached",
+                "capHit": True,
+                "startPage": 1,
+                "lastPageFetched": 500,
+                "nextPage": next_page,
+                "cursorKey": "government_contracts_all_live",
+            },
+        ),
+        start_page=1,
+        allow_partial_on_page_cap=True,
+        cursor_key="government_contracts_all_live",
+    )
+
+
 def _failure_request(dataset: str, symbol: str | None = None) -> QuiverSourceRequest:
     def fetch() -> RequestFetchResult:
         raise QuiverRequestFetchError("provider failed", metadata=_request_metadata(dataset, symbol, failed=True))
@@ -323,6 +414,7 @@ def _run_quiver_main_with_requests(
     requests: list[QuiverSourceRequest],
     *,
     domain_artifact_error: BaseException | None = None,
+    raw_persist_error: BaseException | None = None,
 ) -> dict[str, object]:
     saved_json: list[tuple[object, str]] = []
     saved_success: list[dict[str, object]] = []
@@ -340,6 +432,8 @@ def _run_quiver_main_with_requests(
     )
 
     def save_json(payload: object, path: str, **_kwargs: object) -> None:
+        if raw_persist_error is not None and "/raw/" in path:
+            raise raw_persist_error
         saved_json.append((payload, path))
 
     def save_success(_key: str, *, metadata: dict[str, object]) -> None:
@@ -356,6 +450,7 @@ def _run_quiver_main_with_requests(
     monkeypatch.setattr(bronze.mdc, "get_storage_client", lambda _container: object())
     monkeypatch.setattr(bronze, "QuiverGatewayClient", _FakeGateway)
     monkeypatch.setattr(bronze, "_load_symbol_batch_plan", lambda _config: plan)
+    monkeypatch.setattr(bronze, "_load_paginated_cursors", lambda _config: {})
     monkeypatch.setattr(bronze, "_build_requests", lambda *_args, **_kwargs: requests)
     monkeypatch.setattr(bronze, "_run_id", lambda: "run-1")
     monkeypatch.setattr(bronze, "bucket_rows", lambda *_args, **_kwargs: {"A": [{"value": 1}]})
@@ -411,6 +506,53 @@ def test_main_ticker_scoped_request_failure_does_not_advance_cursor(monkeypatch:
     assert len(result["saved_success"]) == 1
     assert result["saved_watermarks"] == []
     assert any("symbol cursor not advanced" in message for message in result["warnings"])
+
+
+def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_quiver_main_with_requests(
+        monkeypatch,
+        [_cursor_success_request(next_page=501)],
+    )
+
+    paginated_updates = [
+        payload
+        for key, payload in result["saved_watermarks"]
+        if key == bronze._paginated_cursor_watermark_key("incremental")
+    ]
+    assert result["exit_code"] == 0
+    assert paginated_updates == [
+        {
+            "government_contracts_all_live": {
+                "source_dataset": "government_contracts_all_live",
+                "job_mode": "incremental",
+                "run_id": "run-1",
+                "next_page": 501,
+                "start_page": 1,
+                "last_page_fetched": 500,
+                "pages_fetched": 500,
+                "rows_fetched": 50000,
+                "stop_reason": "max_pages_reached",
+                "cap_hit": True,
+                "updated_at": paginated_updates[0]["government_contracts_all_live"]["updated_at"],
+            }
+        }
+    ]
+    assert any("page budget reached" in message for message in result["warnings"])
+
+
+def test_main_does_not_advance_paginated_cursor_after_raw_persist_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = _run_quiver_main_with_requests(
+        monkeypatch,
+        [_cursor_success_request(next_page=501)],
+        raw_persist_error=RuntimeError("raw persist failed"),
+    )
+
+    assert result["exit_code"] == 1
+    assert [
+        key
+        for key, _payload in result["saved_watermarks"]
+        if key == bronze._paginated_cursor_watermark_key("incremental")
+    ] == []
 
 
 def test_main_domain_artifact_write_failure_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
