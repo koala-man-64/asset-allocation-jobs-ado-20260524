@@ -118,21 +118,23 @@ stages:
                       identity_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
                       identity_client_id="$(az identity show --name "${ACR_PULL_IDENTITY_NAME}" --resource-group "${RESOURCE_GROUP}" --query clientId -o tsv)"
                       environment_id="$(az containerapp env show --name "${CONTAINER_APPS_ENVIRONMENT_NAME}" --resource-group "${RESOURCE_GROUP}" --query id -o tsv)"
+                      rendered_manifests_dir="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/job-rendered-manifests"
+                      mkdir -p "${rendered_manifests_dir}"
                       export JOB_IMAGE="${IMAGE_DIGEST}"
                       export ACR_PULL_IDENTITY_RESOURCE_ID="${identity_id}"
                       export ACR_PULL_IDENTITY_CLIENT_ID="${identity_client_id}"
                       export CONTAINER_APPS_ENVIRONMENT_ID="${environment_id}"
                       python scripts/workflows/render_and_apply_job_manifests.py \
                         --deploy-dir deploy \
-                        --rendered-dir artifacts/rendered \
+                        --rendered-dir "${rendered_manifests_dir}" \
                         --redacted-dir artifacts/deploy-support/redacted-manifests \
                         --resource-group "${RESOURCE_GROUP}"
                       python scripts/workflows/verify_deployed_job_images.py \
-                        --rendered-dir artifacts/rendered \
+                        --rendered-dir "${rendered_manifests_dir}" \
                         --resource-group "${RESOURCE_GROUP}" \
                         --expected-image "${IMAGE_DIGEST}"
                       python scripts/workflows/verify_deployed_job_runtime.py \
-                        --rendered-dir artifacts/rendered \
+                        --rendered-dir "${rendered_manifests_dir}" \
                         --resource-group "${RESOURCE_GROUP}" \
                         --expected-image "${IMAGE_DIGEST}"
                       python scripts/workflows/delete_retired_jobs.py --resource-group "${RESOURCE_GROUP}"
@@ -169,7 +171,7 @@ stages:
 
                 - script: |
                     set -euo pipefail
-                    python scripts/azure-devops/assert_clean_artifacts.py artifacts/deploy-support artifacts/previous-job-images.json
+                    python scripts/azure-devops/assert_clean_artifacts.py artifacts
                   displayName: Verify deployment evidence contains no secrets
 
                 - publish: artifacts

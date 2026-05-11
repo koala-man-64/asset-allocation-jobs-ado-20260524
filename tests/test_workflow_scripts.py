@@ -1536,6 +1536,16 @@ def test_deploy_prod_workflow_uploads_only_redacted_manifests() -> None:
     assert "artifacts/rendered/*" not in upload_step
 
 
+def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_artifacts() -> None:
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
+
+    assert 'rendered_manifests_dir="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/job-rendered-manifests"' in workflow_text
+    assert '--rendered-dir "${rendered_manifests_dir}"' in workflow_text
+    assert "--rendered-dir artifacts/rendered" not in workflow_text
+    assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts" in workflow_text
+    assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts/deploy-support" not in workflow_text
+
+
 def test_deploy_prod_repository_dispatch_requires_release_provenance() -> None:
     workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
 
