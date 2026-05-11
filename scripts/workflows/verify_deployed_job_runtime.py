@@ -20,6 +20,24 @@ _REQUIRED_MARKET_RUNTIME = {
         "cronExpression": "30 2 * * 2-6",
     },
 }
+_REQUIRED_QUIVER_RUNTIME = {
+    "bronze-quiver-job": {
+        "triggerType": "schedule",
+        "cronExpression": "0 * * * 1-5",
+        "env": {
+            "QUIVER_DATA_JOB_MODE": "incremental",
+            "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "100",
+            "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
+        },
+    },
+    "silver-quiver-data-job": {
+        "triggerType": "manual",
+        "env": {
+            "TRIGGER_NEXT_JOB_NAME": "gold-quiver-data-job",
+        },
+    },
+    "gold-quiver-data-job": {"triggerType": "manual"},
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -235,6 +253,33 @@ def _manifest_runtime_invariant_errors(rendered_jobs: dict[str, dict[str, Any]])
             actual_cron = _cron(configuration)
             if actual_cron != expected_cron:
                 errors.append(f"{job_name}: cronExpression invariant mismatch: expected {expected_cron}, found {actual_cron}")
+
+    for job_name, expected in _REQUIRED_QUIVER_RUNTIME.items():
+        rendered = rendered_jobs.get(job_name)
+        if rendered is None:
+            continue
+        configuration = _configuration(rendered)
+        trigger_type = _normalize(configuration.get("triggerType")).lower()
+        expected_trigger = str(expected.get("triggerType") or "").lower()
+        if trigger_type != expected_trigger:
+            errors.append(f"{job_name}: triggerType invariant mismatch: expected {expected_trigger}, found {trigger_type}")
+        expected_cron = expected.get("cronExpression")
+        if expected_cron is not None:
+            actual_cron = _cron(configuration)
+            if actual_cron != expected_cron:
+                errors.append(f"{job_name}: cronExpression invariant mismatch: expected {expected_cron}, found {actual_cron}")
+
+        expected_env = expected.get("env") if isinstance(expected.get("env"), dict) else {}
+        if expected_env:
+            container = _first_container(rendered, source=f"rendered job {job_name}")
+            values, secret_refs = _env_contract(container)
+            for name, expected_value in sorted(expected_env.items()):
+                if name in secret_refs:
+                    errors.append(f"{job_name}: env {name} invariant mismatch: expected literal value but found secretRef")
+                    continue
+                actual = values.get(name)
+                if actual != expected_value:
+                    errors.append(f"{job_name}: env {name} invariant mismatch: expected {expected_value}, found {actual}")
     return errors
 
 

@@ -679,8 +679,13 @@ if __name__ == "__main__":
         ),
         trigger_next_job_from_env,
     )
-    lock_conflict_policy = "fail" if runtime_config.job_mode == "historical_backfill" else "skip_success"
-    with mdc.JobLock(job_name, conflict_policy=lock_conflict_policy):
+    lock_conflict_policy = "fail" if runtime_config.job_mode == "historical_backfill" else "wait_then_fail"
+    lock_wait_timeout_seconds = None if runtime_config.job_mode == "historical_backfill" else 90
+    with mdc.JobLock(
+        job_name,
+        conflict_policy=lock_conflict_policy,
+        wait_timeout_seconds=lock_wait_timeout_seconds,
+    ):
         ensure_api_awake_from_env(required=True)
         raise SystemExit(
             run_logged_job(

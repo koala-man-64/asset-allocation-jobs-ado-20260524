@@ -17,8 +17,11 @@ _ENTRYPOINT_LOCK_CASES: list[tuple[str, list[str]]] = [
     (
         "tasks/quiver_data/bronze_quiver_data.py",
         [
-            'lock_conflict_policy = "fail" if runtime_config.job_mode == "historical_backfill" else "skip_success"',
-            "with mdc.JobLock(job_name, conflict_policy=lock_conflict_policy)",
+            'lock_conflict_policy = "fail" if runtime_config.job_mode == "historical_backfill" else "wait_then_fail"',
+            'lock_wait_timeout_seconds = None if runtime_config.job_mode == "historical_backfill" else 90',
+            "with mdc.JobLock(",
+            "conflict_policy=lock_conflict_policy",
+            "wait_timeout_seconds=lock_wait_timeout_seconds",
         ],
     ),
     (
