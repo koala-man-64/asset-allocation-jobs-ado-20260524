@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -339,6 +340,91 @@ def manifest_exists(*, job_name: str, resource_group: str) -> bool:
     return completed.returncode == 0
 
 
+def _normalize_resource_id(value: str) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
+def user_assigned_identity_ids(payload: dict[str, object]) -> tuple[str, ...]:
+    identity = payload.get("identity") if isinstance(payload.get("identity"), dict) else {}
+    user_assigned = identity.get("userAssignedIdentities") if isinstance(identity, dict) else {}
+    if not isinstance(user_assigned, dict):
+        return ()
+
+    identity_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in user_assigned:
+        identity_id = str(raw_id or "").strip()
+        normalized = _normalize_resource_id(identity_id)
+        if not identity_id or normalized in seen:
+            continue
+        identity_ids.append(identity_id)
+        seen.add(normalized)
+    return tuple(identity_ids)
+
+
+def ensure_job_user_assigned_identities(
+    *,
+    job_name: str,
+    resource_group: str,
+    identity_resource_ids: tuple[str, ...],
+) -> None:
+    if not identity_resource_ids:
+        return
+
+    subprocess.check_call(
+        [
+            "az",
+            "containerapp",
+            "job",
+            "identity",
+            "assign",
+            "--name",
+            job_name,
+            "--resource-group",
+            resource_group,
+            "--user-assigned",
+            *identity_resource_ids,
+            "--only-show-errors",
+        ]
+    )
+    output = subprocess.check_output(
+        [
+            "az",
+            "containerapp",
+            "job",
+            "show",
+            "--name",
+            job_name,
+            "--resource-group",
+            resource_group,
+            "-o",
+            "json",
+        ],
+        text=True,
+    )
+    live = json.loads(output)
+    if not isinstance(live, dict):
+        raise SystemExit(f"Azure returned a non-object payload while verifying identities for {job_name}.")
+
+    live_identity_ids = {
+        _normalize_resource_id(identity_id)
+        for identity_id in user_assigned_identity_ids(live)
+    }
+    missing = [
+        identity_id
+        for identity_id in identity_resource_ids
+        if _normalize_resource_id(identity_id) not in live_identity_ids
+    ]
+    if not missing:
+        return
+
+    missing_text = ", ".join(missing)
+    raise SystemExit(
+        f"{job_name}: missing user-assigned identity after deploy: {missing_text}. "
+        "The job must keep both its ACR pull identity and runtime API identity attached."
+    )
+
+
 def render_and_apply_manifests(
     *,
     deploy_dir: Path,
@@ -366,6 +452,9 @@ def render_and_apply_manifests(
         rendered = render_manifest(template_text, resolved_environment)
         ensure_manifest_fully_rendered(manifest_path=manifest, rendered_text=rendered)
         ensure_manifest_metadata_valid(manifest_path=manifest, rendered_text=rendered)
+        rendered_payload = yaml.safe_load(rendered)
+        if not isinstance(rendered_payload, dict):
+            raise SystemExit(f"Manifest {manifest} did not render to a YAML object.")
         rendered_path = rendered_dir / manifest.name
         rendered_path.write_text(rendered, encoding="utf-8")
         if redacted_dir is not None:
@@ -386,6 +475,11 @@ def render_and_apply_manifests(
                 "--yaml",
                 str(rendered_path),
             ]
+        )
+        ensure_job_user_assigned_identities(
+            job_name=job_name,
+            resource_group=resource_group,
+            identity_resource_ids=user_assigned_identity_ids(rendered_payload),
         )
 
 

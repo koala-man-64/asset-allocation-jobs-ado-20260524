@@ -107,6 +107,25 @@ def _env_contract(container: dict[str, Any]) -> tuple[dict[str, str], dict[str, 
     return values, secret_refs
 
 
+def _normalize_resource_id(value: Any) -> str:
+    return str(value or "").strip().rstrip("/").lower()
+
+
+def _user_assigned_identity_ids(payload: dict[str, Any]) -> dict[str, str]:
+    identity = payload.get("identity") if isinstance(payload.get("identity"), dict) else {}
+    user_assigned = identity.get("userAssignedIdentities") if isinstance(identity, dict) else {}
+    if not isinstance(user_assigned, dict):
+        return {}
+
+    identity_ids: dict[str, str] = {}
+    for raw_id in user_assigned:
+        identity_id = str(raw_id or "").strip()
+        normalized = _normalize_resource_id(identity_id)
+        if normalized:
+            identity_ids[normalized] = identity_id
+    return identity_ids
+
+
 def _secret_names(configuration: dict[str, Any]) -> set[str]:
     names: set[str] = set()
     for item in configuration.get("secrets") or []:
@@ -217,6 +236,12 @@ def _compare_manifest_to_live(
             errors.append(
                 f"{job_name}: env {name} secretRef mismatch: expected {expected_ref}, found {actual_secret_refs[name]}"
             )
+
+    expected_identity_ids = _user_assigned_identity_ids(rendered)
+    actual_identity_ids = _user_assigned_identity_ids(live)
+    for normalized_id, identity_id in sorted(expected_identity_ids.items()):
+        if normalized_id not in actual_identity_ids:
+            errors.append(f"{job_name}: missing user-assigned identity {identity_id}")
 
     return errors
 

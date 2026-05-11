@@ -926,6 +926,128 @@ def test_render_and_apply_manifests_renders_env_and_uses_update_or_create(
     assert commands[1][3] == "create"
 
 
+def test_render_and_apply_manifests_assigns_and_verifies_user_assigned_identities(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    acr_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/"
+        "userAssignedIdentities/acr-pull-mi"
+    )
+    runtime_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/"
+        "userAssignedIdentities/job-control-mi"
+    )
+    (deploy_dir / "job_identity.yaml").write_text(
+        "\n".join(
+            [
+                "name: bronze-market-job",
+                "tags:",
+                "  job-category: data-pipeline",
+                "  job-key: market",
+                "  job-role: load",
+                "  trigger-owner: schedule",
+                "identity:",
+                "  type: UserAssigned",
+                "  userAssignedIdentities:",
+                f'    "{acr_identity_id}": {{}}',
+                f'    "{runtime_identity_id}": {{}}',
+                "image: ${JOB_IMAGE}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: True)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: commands.append(list(command)))
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, text: json.dumps(
+            {
+                "identity": {
+                    "userAssignedIdentities": {
+                        acr_identity_id: {},
+                        runtime_identity_id: {},
+                    }
+                }
+            }
+        ),
+    )
+
+    module.render_and_apply_manifests(
+        deploy_dir=deploy_dir,
+        rendered_dir=rendered_dir,
+        resource_group="rg",
+        environment={"JOB_IMAGE": "registry/image@sha256:1234"},
+    )
+
+    assert commands[0][3] == "update"
+    identity_command = commands[1]
+    assert identity_command[:5] == ["az", "containerapp", "job", "identity", "assign"]
+    assert identity_command[identity_command.index("--user-assigned") + 1 : -1] == [
+        acr_identity_id,
+        runtime_identity_id,
+    ]
+
+
+def test_render_and_apply_manifests_fails_when_live_identity_assignment_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    acr_identity_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    runtime_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/runtime"
+    )
+    (deploy_dir / "job_identity.yaml").write_text(
+        "\n".join(
+            [
+                "name: bronze-market-job",
+                "tags:",
+                "  job-category: data-pipeline",
+                "  job-key: market",
+                "  job-role: load",
+                "  trigger-owner: schedule",
+                "identity:",
+                "  type: UserAssigned",
+                "  userAssignedIdentities:",
+                f'    "{acr_identity_id}": {{}}',
+                f'    "{runtime_identity_id}": {{}}',
+                "image: ${JOB_IMAGE}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: True)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: None)
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, text: json.dumps({"identity": {"userAssignedIdentities": {acr_identity_id: {}}}}),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.render_and_apply_manifests(
+            deploy_dir=deploy_dir,
+            rendered_dir=rendered_dir,
+            resource_group="rg",
+            environment={"JOB_IMAGE": "registry/image@sha256:1234"},
+        )
+
+    assert "bronze-market-job: missing user-assigned identity after deploy" in str(exc_info.value)
+    assert runtime_identity_id in str(exc_info.value)
+
+
 def test_render_and_apply_manifests_supplies_repo_tag_defaults(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1518,6 +1640,47 @@ def test_verify_deployed_job_runtime_accepts_matching_live_job(
         resource_group="rg",
         expected_image="registry/image@sha256:expected",
     )
+
+
+def test_verify_deployed_job_runtime_rejects_missing_user_assigned_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime")
+    rendered_dir = tmp_path / "rendered"
+    rendered_dir.mkdir()
+    acr_identity_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    runtime_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/runtime"
+    )
+    rendered = _runtime_manifest().replace(
+        "type: Microsoft.App/jobs\n",
+        "\n".join(
+            [
+                "type: Microsoft.App/jobs",
+                "identity:",
+                "  type: UserAssigned",
+                "  userAssignedIdentities:",
+                f'    "{acr_identity_id}": {{}}',
+                f'    "{runtime_identity_id}": {{}}',
+                "",
+            ]
+        ),
+    )
+    (rendered_dir / "job_example.yaml").write_text(rendered, encoding="utf-8")
+    live = _matching_live_runtime()
+    live["identity"] = {"userAssignedIdentities": {acr_identity_id: {}}}
+    monkeypatch.setattr(module, "query_job_runtime", lambda **_: live)
+
+    with pytest.raises(SystemExit) as exc_info:
+        module.verify_deployed_job_runtime(
+            rendered_dir=rendered_dir,
+            resource_group="rg",
+            expected_image="registry/image@sha256:expected",
+        )
+
+    message = str(exc_info.value)
+    assert "missing user-assigned identity" in message
+    assert runtime_identity_id in message
 
 
 def test_verify_deployed_job_runtime_treats_boolean_like_env_text_case_insensitively(
