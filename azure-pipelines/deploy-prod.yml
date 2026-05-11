@@ -21,6 +21,7 @@ resources:
   pipelines:
     - pipeline: jobsRelease
       source: asset-allocation-jobs-release
+      branch: main
       trigger:
         branches:
           include:

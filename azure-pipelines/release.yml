@@ -7,12 +7,14 @@ resources:
   pipelines:
     - pipeline: jobsQuality
       source: asset-allocation-jobs-quality
+      branch: main
       trigger:
         branches:
           include:
             - main
     - pipeline: runtimeCommonRelease
       source: asset-allocation-runtime-common-release
+      branch: main
       trigger: none
 
 pool:
