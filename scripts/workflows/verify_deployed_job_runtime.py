@@ -11,10 +11,6 @@ import yaml
 
 _BOOLEAN_TEXT = {"true": "true", "false": "false"}
 _REQUIRED_REPLICA_RETRY_LIMIT = 3
-_REQUIRED_IDENTITY_SETTINGS = {
-    "${ACR_PULL_IDENTITY_RESOURCE_ID}": "none",
-    "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": "main",
-}
 _REQUIRED_MARKET_RUNTIME = {
     "bronze-market-job": {"triggerType": "schedule", "cronExpression": "0 22 * * 1-5"},
     "silver-market-job": {"triggerType": "manual"},
@@ -145,6 +141,19 @@ def _identity_settings(configuration: dict[str, Any]) -> dict[str, tuple[str, st
         if normalized:
             identity_settings[normalized] = (identity_id, _normalize_lifecycle(item.get("lifecycle")))
     return identity_settings
+
+
+def _registry_identity_ids(configuration: dict[str, Any]) -> dict[str, str]:
+    registries = configuration.get("registries") if isinstance(configuration.get("registries"), list) else []
+    registry_identity_ids: dict[str, str] = {}
+    for item in registries:
+        if not isinstance(item, dict):
+            continue
+        identity_id = str(item.get("identity") or "").strip()
+        normalized = _normalize_resource_id(identity_id)
+        if normalized:
+            registry_identity_ids[normalized] = identity_id
+    return registry_identity_ids
 
 
 def _secret_names(configuration: dict[str, Any]) -> set[str]:
@@ -303,8 +312,9 @@ def _manifest_runtime_invariant_errors(rendered_jobs: dict[str, dict[str, Any]])
             )
 
         identity_settings = _identity_settings(configuration)
-        for identity_id, expected_lifecycle in sorted(_REQUIRED_IDENTITY_SETTINGS.items()):
-            normalized_id = _normalize_resource_id(identity_id)
+        registry_identity_ids = _registry_identity_ids(configuration)
+        for normalized_id, identity_id in sorted(_user_assigned_identity_ids(rendered).items()):
+            expected_lifecycle = "none" if normalized_id in registry_identity_ids else "main"
             actual = identity_settings.get(normalized_id)
             if actual is None:
                 errors.append(f"{job_name}: identitySettings invariant missing {identity_id}")

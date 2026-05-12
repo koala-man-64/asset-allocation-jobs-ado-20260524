@@ -11,20 +11,30 @@ def _job(
     trigger_type: str = "Manual",
     cron: str | None = None,
     env: dict[str, str] | None = None,
+    acr_identity: str = "${ACR_PULL_IDENTITY_RESOURCE_ID}",
+    runtime_identity: str = "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}",
 ) -> dict:
     configuration: dict[str, object] = {
         "triggerType": trigger_type,
         "replicaRetryLimit": 3,
         "replicaTimeout": 14400,
         "identitySettings": [
-            {"identity": "${ACR_PULL_IDENTITY_RESOURCE_ID}", "lifecycle": "None"},
-            {"identity": "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}", "lifecycle": "Main"},
+            {"identity": acr_identity, "lifecycle": "None"},
+            {"identity": runtime_identity, "lifecycle": "Main"},
         ],
+        "registries": [{"server": "example.azurecr.io", "identity": acr_identity}],
     }
     if cron is not None:
         configuration["scheduleTriggerConfig"] = {"cronExpression": cron}
     return {
         "name": name,
+        "identity": {
+            "type": "UserAssigned",
+            "userAssignedIdentities": {
+                acr_identity: {},
+                runtime_identity: {},
+            },
+        },
         "properties": {
             "configuration": configuration,
             "template": {
@@ -56,6 +66,28 @@ def test_quiver_runtime_invariants_accept_expected_chain() -> None:
             env={"TRIGGER_NEXT_JOB_NAME": "gold-quiver-data-job"},
         ),
         "gold-quiver-data-job": _job("gold-quiver-data-job"),
+    }
+
+    assert _manifest_runtime_invariant_errors(rendered_jobs) == []
+
+
+def test_runtime_invariants_accept_rendered_identity_resource_ids() -> None:
+    rendered_jobs = {
+        "bronze-quiver-job": _job(
+            "bronze-quiver-job",
+            trigger_type="Schedule",
+            cron="0 * * * 1-5",
+            env={
+                "QUIVER_DATA_JOB_MODE": "incremental",
+                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
+                "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
+            },
+            acr_identity="/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr",
+            runtime_identity=(
+                "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/"
+                "userAssignedIdentities/runtime"
+            ),
+        ),
     }
 
     assert _manifest_runtime_invariant_errors(rendered_jobs) == []
