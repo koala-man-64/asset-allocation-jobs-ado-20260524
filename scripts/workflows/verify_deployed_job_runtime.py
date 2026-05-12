@@ -11,6 +11,10 @@ import yaml
 
 _BOOLEAN_TEXT = {"true": "true", "false": "false"}
 _REQUIRED_REPLICA_RETRY_LIMIT = 3
+_REQUIRED_IDENTITY_SETTINGS = {
+    "${ACR_PULL_IDENTITY_RESOURCE_ID}": "none",
+    "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": "main",
+}
 _REQUIRED_MARKET_RUNTIME = {
     "bronze-market-job": {"triggerType": "schedule", "cronExpression": "0 22 * * 1-5"},
     "silver-market-job": {"triggerType": "manual"},
@@ -111,6 +115,10 @@ def _normalize_resource_id(value: Any) -> str:
     return str(value or "").strip().rstrip("/").lower()
 
 
+def _normalize_lifecycle(value: Any) -> str:
+    return _normalize(value).strip().lower()
+
+
 def _user_assigned_identity_ids(payload: dict[str, Any]) -> dict[str, str]:
     identity = payload.get("identity") if isinstance(payload.get("identity"), dict) else {}
     user_assigned = identity.get("userAssignedIdentities") if isinstance(identity, dict) else {}
@@ -124,6 +132,19 @@ def _user_assigned_identity_ids(payload: dict[str, Any]) -> dict[str, str]:
         if normalized:
             identity_ids[normalized] = identity_id
     return identity_ids
+
+
+def _identity_settings(configuration: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    settings = configuration.get("identitySettings") if isinstance(configuration.get("identitySettings"), list) else []
+    identity_settings: dict[str, tuple[str, str]] = {}
+    for item in settings:
+        if not isinstance(item, dict):
+            continue
+        identity_id = str(item.get("identity") or "").strip()
+        normalized = _normalize_resource_id(identity_id)
+        if normalized:
+            identity_settings[normalized] = (identity_id, _normalize_lifecycle(item.get("lifecycle")))
+    return identity_settings
 
 
 def _secret_names(configuration: dict[str, Any]) -> set[str]:
@@ -243,6 +264,23 @@ def _compare_manifest_to_live(
         if normalized_id not in actual_identity_ids:
             errors.append(f"{job_name}: missing user-assigned identity {identity_id}")
 
+    expected_identity_settings = _identity_settings(expected_configuration)
+    actual_identity_settings = _identity_settings(live_configuration)
+    for normalized_id, (identity_id, expected_lifecycle) in sorted(expected_identity_settings.items()):
+        actual = actual_identity_settings.get(normalized_id)
+        if actual is None:
+            errors.append(f"{job_name}: missing identitySettings entry {identity_id}")
+            continue
+        _actual_identity_id, actual_lifecycle = actual
+        if actual_lifecycle != expected_lifecycle:
+            errors.append(
+                f"{job_name}: identitySettings lifecycle mismatch for {identity_id}: "
+                f"expected {expected_lifecycle}, found {actual_lifecycle}"
+            )
+    for normalized_id, (identity_id, _actual_lifecycle) in sorted(actual_identity_settings.items()):
+        if normalized_id not in expected_identity_settings:
+            errors.append(f"{job_name}: unexpected identitySettings entry {identity_id}")
+
     return errors
 
 
@@ -263,6 +301,20 @@ def _manifest_runtime_invariant_errors(rendered_jobs: dict[str, dict[str, Any]])
                 f"{job_name}: replicaRetryLimit invariant mismatch: "
                 f"expected {_REQUIRED_REPLICA_RETRY_LIMIT}, found {actual_retry}"
             )
+
+        identity_settings = _identity_settings(configuration)
+        for identity_id, expected_lifecycle in sorted(_REQUIRED_IDENTITY_SETTINGS.items()):
+            normalized_id = _normalize_resource_id(identity_id)
+            actual = identity_settings.get(normalized_id)
+            if actual is None:
+                errors.append(f"{job_name}: identitySettings invariant missing {identity_id}")
+                continue
+            _actual_identity_id, actual_lifecycle = actual
+            if actual_lifecycle != expected_lifecycle:
+                errors.append(
+                    f"{job_name}: identitySettings lifecycle invariant mismatch for {identity_id}: "
+                    f"expected {expected_lifecycle}, found {actual_lifecycle}"
+                )
 
     for job_name, expected in _REQUIRED_MARKET_RUNTIME.items():
         rendered = rendered_jobs.get(job_name)

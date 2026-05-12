@@ -215,6 +215,9 @@ def test_job_manifests_split_registry_pull_and_runtime_api_identities() -> None:
         assert '"${ACR_PULL_IDENTITY_RESOURCE_ID}": {}' in text, manifest.name
         assert '"${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}' in text, manifest.name
         assert 'identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"' in text, manifest.name
+        assert "identitySettings:" in text, manifest.name
+        assert 'identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"\n      lifecycle: None' in text, manifest.name
+        assert 'identity: "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}"\n      lifecycle: Main' in text, manifest.name
         assert "name: AZURE_CLIENT_ID" in text, manifest.name
         assert "value: ${JOB_RUNTIME_IDENTITY_CLIENT_ID}" in text, manifest.name
         assert "value: ${ACR_PULL_IDENTITY_CLIENT_ID}" not in text, manifest.name
@@ -226,6 +229,15 @@ def test_jobs_deploy_workflow_resolves_dedicated_job_runtime_identity() -> None:
     assert 'az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}"' in text
     assert "JOB_RUNTIME_IDENTITY_RESOURCE_ID: ${{ steps.azure.outputs.job_runtime_identity_id }}" in text
     assert "JOB_RUNTIME_IDENTITY_CLIENT_ID: ${{ steps.azure.outputs.job_runtime_identity_client_id }}" in text
+
+
+def test_azure_jobs_deploy_pipeline_resolves_dedicated_job_runtime_identity() -> None:
+    text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
+    assert ': "${JOB_RUNTIME_IDENTITY_NAME:=asset-allocation-job-control-mi}"' in text
+    assert 'job_runtime_identity_id="$(az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}"' in text
+    assert 'job_runtime_identity_client_id="$(az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}"' in text
+    assert 'export JOB_RUNTIME_IDENTITY_RESOURCE_ID="${job_runtime_identity_id}"' in text
+    assert 'export JOB_RUNTIME_IDENTITY_CLIENT_ID="${job_runtime_identity_client_id}"' in text
 
 
 def test_strategy_compute_target_jobs_have_required_classifications() -> None:
@@ -467,6 +479,8 @@ def test_quiver_bronze_manifests_define_mode_and_runtime_envs() -> None:
         assert f"name: {required_name}" in text, f"{manifest_name} missing {required_name}"
     assert 'name: ASSET_ALLOCATION_API_TIMEOUT_SECONDS' in text, manifest_name
     assert 'value: "120"' in text, manifest_name
+    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    assert "QUIVER_DATA_MAX_PAGES_PER_REQUEST: ${{ vars.QUIVER_DATA_MAX_PAGES_PER_REQUEST || '500' }}" in workflow_text
 
 
 def test_deployed_jobs_do_not_define_data_source_enable_gates() -> None:

@@ -1587,6 +1587,11 @@ properties:
     scheduleTriggerConfig:
       cronExpression: "*/30 * * * 1-5"
     replicaRetryLimit: 3
+    identitySettings:
+    - identity: "${{ACR_PULL_IDENTITY_RESOURCE_ID}}"
+      lifecycle: None
+    - identity: "${{JOB_RUNTIME_IDENTITY_RESOURCE_ID}}"
+      lifecycle: Main
     replicaTimeout: 1800
     secrets:
     - name: pg-dsn
@@ -1615,6 +1620,10 @@ def _matching_live_runtime() -> dict:
                 "triggerType": "Schedule",
                 "scheduleTriggerConfig": {"cronExpression": "*/30 * * * 1-5"},
                 "replicaRetryLimit": 3,
+                "identitySettings": [
+                    {"identity": "${ACR_PULL_IDENTITY_RESOURCE_ID}", "lifecycle": "None"},
+                    {"identity": "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}", "lifecycle": "Main"},
+                ],
                 "replicaTimeout": 1800,
                 "secrets": [{"name": "pg-dsn"}],
             },

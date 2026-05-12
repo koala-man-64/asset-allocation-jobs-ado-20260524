@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from scripts.workflows.verify_deployed_job_runtime import _manifest_runtime_invariant_errors
+from pathlib import Path
+
+from scripts.workflows.verify_deployed_job_runtime import _compare_manifest_to_live, _manifest_runtime_invariant_errors
 
 
 def _job(
@@ -14,6 +16,10 @@ def _job(
         "triggerType": trigger_type,
         "replicaRetryLimit": 3,
         "replicaTimeout": 14400,
+        "identitySettings": [
+            {"identity": "${ACR_PULL_IDENTITY_RESOURCE_ID}", "lifecycle": "None"},
+            {"identity": "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}", "lifecycle": "Main"},
+        ],
     }
     if cron is not None:
         configuration["scheduleTriggerConfig"] = {"cronExpression": cron}
@@ -93,4 +99,47 @@ def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
     assert (
         "bronze-quiver-job: env TRIGGER_NEXT_JOB_NAME invariant mismatch: "
         "expected silver-quiver-data-job, found bronze-quiver-data-job"
+    ) in errors
+
+
+def test_runtime_invariants_reject_missing_runtime_identity_lifecycle() -> None:
+    rendered_jobs = {
+        "bronze-quiver-job": _job(
+            "bronze-quiver-job",
+            trigger_type="Schedule",
+            cron="0 * * * 1-5",
+            env={
+                "QUIVER_DATA_JOB_MODE": "incremental",
+                "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
+                "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
+            },
+        ),
+    }
+    rendered_jobs["bronze-quiver-job"]["properties"]["configuration"]["identitySettings"] = [
+        {"identity": "${ACR_PULL_IDENTITY_RESOURCE_ID}", "lifecycle": "None"},
+    ]
+
+    errors = _manifest_runtime_invariant_errors(rendered_jobs)
+
+    assert "bronze-quiver-job: identitySettings invariant missing ${JOB_RUNTIME_IDENTITY_RESOURCE_ID}" in errors
+
+
+def test_live_runtime_comparison_rejects_identity_lifecycle_drift() -> None:
+    rendered = _job("bronze-quiver-job")
+    live = _job("bronze-quiver-job")
+    live["properties"]["configuration"]["identitySettings"] = [
+        {"identity": "${ACR_PULL_IDENTITY_RESOURCE_ID}", "lifecycle": "Main"},
+        {"identity": "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}", "lifecycle": "Main"},
+    ]
+
+    errors = _compare_manifest_to_live(
+        manifest_path=Path("job_bronze_quiver.yaml"),
+        rendered=rendered,
+        live=live,
+        expected_image="example.azurecr.io/jobs@sha256:abc",
+    )
+
+    assert (
+        "bronze-quiver-job: identitySettings lifecycle mismatch for ${ACR_PULL_IDENTITY_RESOURCE_ID}: "
+        "expected none, found main"
     ) in errors
