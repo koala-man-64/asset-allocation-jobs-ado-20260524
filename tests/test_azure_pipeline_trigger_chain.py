@@ -38,6 +38,13 @@ def test_runtime_common_release_resource_is_not_a_trigger() -> None:
     assert "      trigger: none" in runtime_common
 
 
+def test_release_manifest_uses_current_definition_id_variable_only() -> None:
+    release = read("azure-pipelines/release.yml")
+
+    assert 'os.environ.get("SYSTEM_DEFINITIONID")' in release
+    assert "BUILD_DEFINITIONID" not in release
+
+
 def test_deploy_is_triggered_by_jobs_release_only() -> None:
     deploy = read("azure-pipelines/deploy-prod.yml")
 

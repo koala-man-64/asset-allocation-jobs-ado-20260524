@@ -138,11 +138,9 @@ stages:
                         f"{os.environ['SYSTEM_COLLECTIONURI']}{os.environ['SYSTEM_TEAMPROJECT']}"
                         f"/_build/results?buildId={os.environ['BUILD_BUILDID']}&view=artifacts&type=publishedArtifacts"
                     )
-                    pipeline_definition_id = os.environ.get("SYSTEM_DEFINITIONID") or os.environ.get("BUILD_DEFINITIONID")
+                    pipeline_definition_id = os.environ.get("SYSTEM_DEFINITIONID")
                     if not pipeline_definition_id:
-                        raise SystemExit(
-                            "Missing Azure Pipelines definition id; expected SYSTEM_DEFINITIONID or BUILD_DEFINITIONID."
-                        )
+                        raise SystemExit("SYSTEM_DEFINITIONID is required to write the release manifest.")
                     manifest = {
                         "schema_version": 1,
                         "ci_provider": "azure-devops",
