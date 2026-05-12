@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -31,6 +32,7 @@ JOB_CONFIG = {
 }
 
 QUIVER_JOB_MODES = frozenset({"incremental", "historical_backfill"})
+AZURE_CLI_EXECUTABLE_ENV = "AZURE_CLI_EXECUTABLE"
 
 
 def parse_args() -> argparse.Namespace:
@@ -58,7 +60,7 @@ def resolve_job_name(job_key: str, environment: dict[str, str]) -> str:
 def _load_job_template(*, job_name: str, resource_group: str) -> dict:
     raw = subprocess.check_output(
         [
-            "az",
+            _az_cli(),
             "containerapp",
             "job",
             "show",
@@ -104,7 +106,7 @@ def _override_quiver_job_mode(template: dict, *, mode: str) -> dict:
 
 def _start_job(*, job_name: str, resource_group: str, yaml_path: str | None = None) -> None:
     command = [
-        "az",
+        _az_cli(),
         "containerapp",
         "job",
         "start",
@@ -116,6 +118,13 @@ def _start_job(*, job_name: str, resource_group: str, yaml_path: str | None = No
     if yaml_path:
         command.extend(["--yaml", yaml_path])
     subprocess.run(command, check=True)
+
+
+def _az_cli() -> str:
+    explicit = os.environ.get(AZURE_CLI_EXECUTABLE_ENV)
+    if explicit:
+        return explicit
+    return shutil.which("az") or "az"
 
 
 def _start_quiver_backfill(*, job_name: str, resource_group: str) -> None:

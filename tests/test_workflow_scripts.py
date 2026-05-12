@@ -1889,6 +1889,7 @@ def test_run_security_governance_fails_only_on_high_or_critical_vulnerabilities(
 
 def test_trigger_job_uses_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     monkeypatch.setattr(
         module.subprocess,
@@ -1917,8 +1918,21 @@ def test_trigger_job_uses_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None
     ]
 
 
+def test_trigger_job_resolves_azure_cli_executable(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("scripts/ops/trigger_job.py", "trigger_job_resolves_az")
+    monkeypatch.delenv(module.AZURE_CLI_EXECUTABLE_ENV, raising=False)
+    monkeypatch.setattr(module.shutil, "which", lambda executable: "C:/AzureCLI/az.cmd" if executable == "az" else None)
+
+    assert module._az_cli() == "C:/AzureCLI/az.cmd"
+
+    monkeypatch.setenv(module.AZURE_CLI_EXECUTABLE_ENV, "D:/tools/az.cmd")
+
+    assert module._az_cli() == "D:/tools/az.cmd"
+
+
 def test_trigger_job_supports_backtest_reconcile_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_reconcile")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     monkeypatch.setattr(
         module.subprocess,
@@ -1949,6 +1963,7 @@ def test_trigger_job_supports_backtest_reconcile_alias(monkeypatch: pytest.Monke
 
 def test_trigger_job_supports_results_reconcile_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_results_reconcile")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     monkeypatch.setattr(
         module.subprocess,
@@ -1979,6 +1994,7 @@ def test_trigger_job_supports_results_reconcile_alias(monkeypatch: pytest.Monkey
 
 def test_trigger_job_supports_symbol_cleanup_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_symbol_cleanup")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     monkeypatch.setattr(
         module.subprocess,
@@ -2009,6 +2025,7 @@ def test_trigger_job_supports_symbol_cleanup_alias(monkeypatch: pytest.MonkeyPat
 
 def test_trigger_job_supports_bronze_quiver_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_bronze_quiver")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     monkeypatch.setattr(
         module.subprocess,
@@ -2039,6 +2056,7 @@ def test_trigger_job_supports_bronze_quiver_alias(monkeypatch: pytest.MonkeyPatc
 
 def test_trigger_job_supports_quiver_historical_template_override(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_quiver_backfill")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
     commands: list[list[str]] = []
     rendered_templates: list[dict] = []
     yaml_paths: list[Path] = []
