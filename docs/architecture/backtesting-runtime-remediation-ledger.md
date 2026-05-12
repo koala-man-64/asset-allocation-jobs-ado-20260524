@@ -206,7 +206,7 @@ Work: add migration `0034_backtest_results_postgres_cutover.sql` with nullable `
 Exit criteria: migration tests pass and historical data remains queryable.
 - A-007 CI and release Status: Implemented locally
 Owner: jobs
-Work: add `test-backtesting-runtime` to `scripts/run_quality_gate.py` and `.github/workflows/quality.yml`; keep `test-fast` lean.
+Work: add `test-backtesting-runtime` to `scripts/run_quality_gate.py` and `azure-pipelines/quality.yml`; keep `test-fast` lean.
 Exit criteria: runtime gate remains green in CI.
 - A-008 Research-safe vNext Status: Implemented locally
 Owner: contracts/runtime-common/control-plane/jobs

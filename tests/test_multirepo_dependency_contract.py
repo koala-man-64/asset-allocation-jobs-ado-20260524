@@ -128,18 +128,18 @@ def test_jobs_dockerfile_shared_package_defaults_match_repo_pins() -> None:
 
 def test_quality_and_release_workflows_do_not_checkout_sibling_repos() -> None:
     for name in ("quality.yml", "release.yml"):
-        text = (repo_root() / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        text = (repo_root() / "azure-pipelines" / name).read_text(encoding="utf-8")
         assert "Checkout contracts repository" not in text
         assert "Checkout runtime-common repository" not in text
 
-    quality = (repo_root() / ".github" / "workflows" / "quality.yml").read_text(encoding="utf-8")
-    release = (repo_root() / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    quality = (repo_root() / "azure-pipelines" / "quality.yml").read_text(encoding="utf-8")
+    release = (repo_root() / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
     for text in (quality, release):
-        assert "scripts/workflows/resolve_shared_versions.py" in text
-        assert "setup-python-jobs" in text
-        assert '${{ steps.shared.outputs.contracts_version }}' in text
-        assert '${{ steps.shared.outputs.runtime_common_version }}' in text
-    assert "scripts/workflows/validate_shared_dependency_compatibility.py --repo-root ." in quality
+        assert "scripts/workflows/install_jobs_dependencies.py" in text
+    assert "python scripts/workflows/validate_shared_dependency_compatibility.py" in quality
+    assert "scripts/workflows/resolve_shared_versions.py" in release
+    assert "CONTRACTS_VERSION: $(contracts_version)" in release
+    assert "RUNTIME_COMMON_VERSION: $(runtime_common_version)" in release
 
 
 def test_azure_pipeline_docker_builds_use_authenticated_pip_feed_secret() -> None:
@@ -148,24 +148,23 @@ def test_azure_pipeline_docker_builds_use_authenticated_pip_feed_secret() -> Non
 
     for text in (quality, release):
         assert "PipAuthenticate did not configure a pip index for the Docker build." in text
-        assert 'printf \'extra-index-url = %s\\n\' "${PIP_EXTRA_INDEX_URL}"' in text
+        assert "printf 'extra-index-url = %s\\n' \"${PIP_EXTRA_INDEX_URL}\"" in text
         assert '--secret "id=pipconfig,src=${pip_config}"' in text
 
 
-def test_release_workflow_runs_from_successful_mainline_quality_or_manual_dispatch() -> None:
-    release = (repo_root() / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    assert "\n  workflow_run:\n" in release
-    assert "\n      - Jobs Quality\n" in release
-    assert "github.event.workflow_run.conclusion == 'success'" in release
-    assert "github.event.workflow_run.event == 'push'" in release
-    assert "github.event.workflow_run.head_branch == github.event.repository.default_branch" in release
-    assert "github.event.workflow_run.head_sha" in release
-    assert "steps.source.outputs.release_git_sha" in release
-    assert "\n  push:\n" not in release
+def test_release_pipeline_runs_from_mainline_quality_resource() -> None:
+    release = (repo_root() / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
+    assert "trigger: none" in release
+    assert "pr: none" in release
+    assert "pipeline: jobsQuality" in release
+    assert "source: asset-allocation-jobs-quality" in release
+    assert "pipeline: runtimeCommonRelease" in release
+    assert "source: asset-allocation-runtime-common-release" in release
+    assert "condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')" in release
 
 
 def test_integration_workflow_has_been_retired() -> None:
-    workflow_dir = repo_root() / ".github" / "workflows"
+    workflow_dir = repo_root() / "azure-pipelines"
     assert not (workflow_dir / "integration.yml").exists()
     for workflow in workflow_dir.glob("*.yml"):
         text = workflow.read_text(encoding="utf-8")

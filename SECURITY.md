@@ -39,8 +39,8 @@ If GitHub Security Advisories are not available for this repo, report the issue 
 - `core/api_gateway_auth.py`
 - `core/control_plane_transport.py`
 - `deploy/job_backtests.yaml`
-- `.github/workflows/quality.yml`
-- `.github/workflows/deploy-prod.yml`
+- `azure-pipelines/quality.yml`
+- `azure-pipelines/deploy-prod.yml`
 - `docs/ops/deploy-secret-rotation-2026-05.md`
 - `scripts/dependency_governance.py`
 - `tests/test_env_contract.py`

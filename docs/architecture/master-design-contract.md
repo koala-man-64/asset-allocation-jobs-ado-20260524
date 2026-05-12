@@ -33,7 +33,7 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 - `alpaca/`, `alpha_vantage/`, `massive_provider/`: provider integration surfaces used by job flows.
 - `monitoring/`: job-relevant readiness, resource health, control-plane wake-up, and system-health support modules used by runtime operations.
 - `deploy/job_*.yaml`: Azure Container Apps Jobs resources owned and deployed by this repo.
-- `.github/workflows/`: CI, release, and deploy workflows for the jobs runtime.
+- `azure-pipelines/`: CI, release, and deploy workflows for the jobs runtime.
 - `docs/ops/env-contract.*`: authoritative runtime configuration contract for repo variables and secrets.
 
 ### Out of scope
@@ -148,7 +148,7 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 - `tasks/common/job_trigger.py`
 - `tasks/backtesting/worker.py`
 - `tasks/ranking/platinum_rankings.py`
-- `.github/workflows/quality.yml`
+- `azure-pipelines/quality.yml`
 
 ### Unverified / Needs confirmation
 
@@ -277,9 +277,9 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 - `tasks/common/job_entrypoint.py`
 - `tasks/common/job_trigger.py`
 - `deploy/job_*.yaml`
-- `.github/workflows/quality.yml`
-- `.github/workflows/release.yml`
-- `.github/workflows/deploy-prod.yml`
+- `azure-pipelines/quality.yml`
+- `azure-pipelines/release.yml`
+- `azure-pipelines/deploy-prod.yml`
 - `scripts/ops/trigger_job.py`
 
 ### Unverified / Needs confirmation
@@ -319,9 +319,9 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 - `README.md`
 - `DEPLOYMENT_SETUP.md`
 - `Dockerfile`
-- `.github/workflows/quality.yml`
-- `.github/workflows/release.yml`
-- `.github/workflows/deploy-prod.yml`
+- `azure-pipelines/quality.yml`
+- `azure-pipelines/release.yml`
+- `azure-pipelines/deploy-prod.yml`
 - `scripts/ops/trigger_job.py`
 - `tasks/monitoring/check_readiness.py`
 
@@ -343,7 +343,7 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 
 #### Required CI gate
 
-- `.github/workflows/quality.yml` is the canonical validation path for PRs and `main`.
+- `azure-pipelines/quality.yml` is the canonical validation path for PRs and `main`.
 - Backtesting runtime v2 changes add a dedicated runtime quality gate (`test-backtesting-runtime`) so simulation correctness checks do not hide inside the generic fast gate.
 
 #### Environment and deploy contract
@@ -380,7 +380,7 @@ These encode design intent around runtime-surface boundaries and compatibility f
 
 ### Evidence
 
-- `.github/workflows/quality.yml`
+- `azure-pipelines/quality.yml`
 - `tests/test_env_contract.py`
 - `tests/test_workflow_runtime_ownership.py`
 - `tests/test_azure_provisioning_scripts.py`
@@ -434,7 +434,7 @@ Update this document in the same PR whenever any of the following change materia
 - `tasks/` job entrypoints, sequencing, or medallion flow.
 - `core/` ownership boundaries or cross-repo client behavior.
 - `deploy/job_*.yaml` or deployment ownership assumptions.
-- `.github/workflows/*` that change validation, release, or deploy behavior.
+- `azure-pipelines/*` that change validation, release, or deploy behavior.
 - `scripts/ops/trigger_job.py` when the approved manual job-start path changes.
 - `docs/ops/env-contract.*` or the secrets/vars split.
 - provider integration behavior that changes runtime or data-flow expectations.
@@ -460,7 +460,7 @@ Update this document in the same PR whenever any of the following change materia
 - `README.md`
 - `DEPLOYMENT_SETUP.md`
 - `docs/ops/env-contract.csv`
-- `.github/workflows/`
+- `azure-pipelines/`
 - `tests/`
 - `docs/architecture/`
 

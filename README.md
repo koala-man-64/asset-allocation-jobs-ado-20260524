@@ -62,7 +62,7 @@ Key Quiver envs:
 
 ## Operations
 
-Canonical workflows live under `.github/workflows/`.
+Canonical workflows live under `azure-pipelines/`.
 
 - `quality.yml` is the required validation path for PRs and `main`, and it also runs scheduled dependency audits and governance checks.
 - `release.yml` builds the jobs image and writes `release-manifest.json` after successful `quality.yml` runs on `main`, with manual dispatch retained for operator-approved rebuilds.

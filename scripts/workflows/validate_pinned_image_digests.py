@@ -17,7 +17,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "paths",
         nargs="*",
-        default=["Dockerfile", ".github/workflows"],
+        default=["Dockerfile", "azure-pipelines"],
         help="Files or directories to scan.",
     )
     return parser.parse_args()

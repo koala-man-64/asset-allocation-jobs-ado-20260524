@@ -121,7 +121,7 @@ def test_validate_repo_shared_dependency_compatibility_uses_pyproject_pins(
             [
                 "[project]",
                 (
-                    'dependencies = ['
+                    "dependencies = ["
                     f'"asset-allocation-contracts=={CURRENT_CONTRACTS_VERSION}", '
                     f'"asset-allocation-runtime-common=={CURRENT_RUNTIME_COMMON_VERSION}"'
                     "]"
@@ -487,8 +487,7 @@ def test_acr_docker_login_resolves_default_and_explicit_login_servers() -> None:
     module = load_module("scripts/workflows/acr_docker_login.py", "acr_docker_login")
 
     assert (
-        module.resolve_login_server(acr_name="assetallocationacr", login_server="")
-        == "assetallocationacr.azurecr.io"
+        module.resolve_login_server(acr_name="assetallocationacr", login_server="") == "assetallocationacr.azurecr.io"
     )
     assert (
         module.resolve_login_server(acr_name="", login_server="https://AssetAllocationAcr.azurecr.io/")
@@ -856,21 +855,27 @@ def test_acr_docker_login_surfaces_missing_push_permission(
     assert "Grant the GitHub OIDC principal configured by AZURE_CLIENT_ID (client-id) the AcrPush role" in stderr
 
 
-def test_release_workflow_uses_acr_oauth_login_without_registry_control_plane_read() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+def test_release_workflow_uses_azure_cli_acr_push() -> None:
+    workflow_text = (repo_root() / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
 
-    assert "python asset-allocation-jobs/scripts/workflows/acr_docker_login.py \\" in workflow_text
-    assert "--push-repository asset-allocation-jobs" in workflow_text
-    assert 'registry="${ACR_LOGIN_SERVER:-${ACR_NAME}.azurecr.io}"' in workflow_text
-    assert "az acr login" not in workflow_text
-    assert "az acr show" not in workflow_text
+    assert "azureSubscription: sc-asset-allocation-prod-acr-push" in workflow_text
+    assert 'registry="$(az acr show --name "${ACR_NAME}" --query loginServer -o tsv)"' in workflow_text
+    assert 'az acr login --name "${ACR_NAME}"' in workflow_text
+    assert '--tag "${image_ref}"' in workflow_text
 
 
 def test_quality_and_release_workflows_build_with_repo_local_docker_context() -> None:
     root = repo_root()
-    for relative_path in (".github/workflows/quality.yml", ".github/workflows/release.yml"):
-        text = (root / relative_path).read_text(encoding="utf-8")
-        assert "--context\n            asset-allocation-jobs" in text, relative_path
+    quality_text = (root / "azure-pipelines" / "quality.yml").read_text(encoding="utf-8")
+    assert "docker buildx build --progress=plain --pull" in quality_text
+    assert "--output=type=cacheonly" in quality_text
+    assert "--file Dockerfile" in quality_text
+    assert "\n                ." in quality_text
+
+    release_text = (root / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
+    assert "docker build --pull" in release_text
+    assert "--file Dockerfile" in release_text
+    assert "\n                        ." in release_text
 
 
 def test_capture_current_job_images_uses_manifest_names(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1341,8 +1346,7 @@ def test_render_and_apply_manifests_allows_short_control_plane_name_in_same_envi
 ) -> None:
     module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
     job_environment_id = (
-        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/"
-        "managedEnvironments/asset-allocation-env"
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/asset-allocation-env"
     )
     commands: list[list[str]] = []
     monkeypatch.setattr(module.shutil, "which", lambda _name: None)
@@ -1383,12 +1387,10 @@ def test_render_and_apply_manifests_blocks_short_control_plane_name_in_different
 ) -> None:
     module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
     api_environment_id = (
-        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/"
-        "managedEnvironments/asset-allocation-env"
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/asset-allocation-env"
     )
     job_environment_id = (
-        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/"
-        "managedEnvironments/asset-allocation-env-vnet"
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/asset-allocation-env-vnet"
     )
 
     monkeypatch.setattr(module.shutil, "which", lambda _name: None)
@@ -1454,7 +1456,7 @@ def test_render_and_apply_manifests_blocks_short_control_plane_validation_withou
 
 
 def test_deploy_prod_workflow_does_not_define_ranking_override_env_vars() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
     assert "RANKING_STRATEGY_NAME" not in workflow_text
     assert "RANKING_START_DATE" not in workflow_text
@@ -1462,22 +1464,22 @@ def test_deploy_prod_workflow_does_not_define_ranking_override_env_vars() -> Non
 
 
 def test_deploy_prod_workflow_exports_subscription_id_for_manifest_rendering() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}" in workflow_text
+    assert "vg-aa-prod-shared" in workflow_text
 
 
-def test_deploy_prod_workflow_validates_acr_digest_without_registry_control_plane_read() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+def test_deploy_prod_workflow_resolves_release_manifest_digest() -> None:
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "ACR_LOGIN_SERVER: ${{ vars.ACR_LOGIN_SERVER }}" in workflow_text
-    assert 'registry="${ACR_LOGIN_SERVER:-${ACR_NAME}.azurecr.io}"' in workflow_text
-    assert 'expected_prefix="${registry}/asset-allocation-jobs@sha256:"' in workflow_text
-    assert "az acr show" not in workflow_text
+    assert "download: jobsRelease" in workflow_text
+    assert "release-manifest.json" in workflow_text
+    assert 'if "@sha256:" not in digest:' in workflow_text
+    assert "##vso[task.setvariable variable=IMAGE_DIGEST]" in workflow_text
 
 
 def test_deploy_prod_workflow_resolves_container_apps_environment_from_azure() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
     expected_command = (
         'az containerapp env show --name "${CONTAINER_APPS_ENVIRONMENT_NAME}" '
         '--resource-group "${RESOURCE_GROUP}" --query id -o tsv'
@@ -1488,37 +1490,35 @@ def test_deploy_prod_workflow_resolves_container_apps_environment_from_azure() -
 
 
 def test_deploy_prod_workflow_defaults_to_internal_api_var_not_public_secret() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / ".env.template").read_text(encoding="utf-8")
 
-    assert "ASSET_ALLOCATION_API_BASE_URL: ${{ vars.ASSET_ALLOCATION_API_BASE_URL || 'http://asset-allocation-api' }}" in workflow_text
-    assert "ASSET_ALLOCATION_API_BASE_URL: ${{ secrets.ASSET_ALLOCATION_API_BASE_URL }}" not in workflow_text
-    assert "JOB_STARTUP_API_CONTAINER_APPS: ${{ vars.JOB_STARTUP_API_CONTAINER_APPS || 'asset-allocation-api' }}" in workflow_text
+    assert "ASSET_ALLOCATION_API_BASE_URL=http://asset-allocation-api" in workflow_text
+    assert "JOB_STARTUP_API_CONTAINER_APPS=asset-allocation-api" in workflow_text
 
 
 def test_deploy_prod_workflow_exports_economic_catalyst_secret_vars() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "FRED_API_KEY: ${{ secrets.FRED_API_KEY }}" in workflow_text
-    assert "MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}" in workflow_text
-    assert "ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}" in workflow_text
-    assert "ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}" in workflow_text
-    assert "ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}" in workflow_text
+    assert "FRED_API_KEY: $(FRED-API-KEY)" in workflow_text
+    assert "MASSIVE_API_KEY: $(MASSIVE-API-KEY)" in workflow_text
+    assert "ALPHA_VANTAGE_API_KEY: $(ALPHA-VANTAGE-API-KEY)" in workflow_text
+    assert "ALPACA_KEY_ID: $(ALPACA-KEY-ID)" in workflow_text
+    assert "ALPACA_SECRET_KEY: $(ALPACA-SECRET-KEY)" in workflow_text
 
 
 def test_deploy_prod_workflow_exports_bronze_runtime_cadence_vars() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "deploy" / "job_bronze_economic_catalyst_data.yaml").read_text(encoding="utf-8")
+    deploy_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "ECONOMIC_CATALYST_GENERAL_POLL_MINUTES: ${{ vars.ECONOMIC_CATALYST_GENERAL_POLL_MINUTES || '30' }}" in workflow_text
-    assert "uses: ./.github/actions/setup-python-jobs" in workflow_text
-    assert "python scripts/workflows/install_jobs_dependencies.py \\" in workflow_text
-    assert "--requirements requirements.lock.txt \\" in workflow_text
-    assert "--editable-no-deps . \\" in workflow_text
-    assert "python scripts/workflows/verify_deployed_job_runtime.py" in workflow_text
-
+    assert "value: ${ECONOMIC_CATALYST_GENERAL_POLL_MINUTES}" in workflow_text
+    assert "python scripts/workflows/install_jobs_dependencies.py \\" in deploy_text
+    assert "--requirements requirements.lock.txt \\" in deploy_text
+    assert "--editable-no-deps . \\" in deploy_text
+    assert "python scripts/workflows/verify_deployed_job_runtime.py" in deploy_text
 
 
 def test_deploy_prod_workflow_deletes_retired_quiver_jobs_after_runtime_verify() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
     verify_index = workflow_text.index("python scripts/workflows/verify_deployed_job_runtime.py")
     cleanup_index = workflow_text.index("python scripts/workflows/delete_retired_jobs.py")
@@ -1527,13 +1527,12 @@ def test_deploy_prod_workflow_deletes_retired_quiver_jobs_after_runtime_verify()
 
 
 def test_deploy_prod_workflow_uploads_only_redacted_manifests() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
     assert "--redacted-dir artifacts/deploy-support/redacted-manifests" in workflow_text
-    upload_step = workflow_text[workflow_text.index("- name: Upload deploy support data") :]
-    assert "artifacts/deploy-support/redacted-manifests/*" in upload_step
-    assert "artifacts/deploy-support/deploy-provenance.json" in upload_step
-    assert "artifacts/rendered/*" not in upload_step
+    publish_step = workflow_text[workflow_text.index("- publish: artifacts") :]
+    assert "artifact: jobs-deploy-evidence" in publish_step
+    assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts" in workflow_text
 
 
 def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_artifacts() -> None:
@@ -1546,18 +1545,14 @@ def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_ar
     assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts/deploy-support" not in workflow_text
 
 
-def test_deploy_prod_repository_dispatch_requires_release_provenance() -> None:
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+def test_deploy_prod_manual_digest_requires_release_provenance() -> None:
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "DISPATCH_RELEASE_RUN_ID" in workflow_text
-    assert "DISPATCH_RELEASE_GIT_SHA" in workflow_text
-    assert "DISPATCH_ROLLBACK_REASON" in workflow_text
-    assert "--run-id \"${DISPATCH_RELEASE_RUN_ID}\"" in workflow_text
-    assert "--expected-digest \"${DISPATCH_IMAGE_DIGEST}\"" in workflow_text
-    assert "--expected-git-sha \"${DISPATCH_RELEASE_GIT_SHA}\"" in workflow_text
-    assert 'if [ -n "${DISPATCH_ROLLBACK_REASON}" ]; then' in workflow_text
-    assert "resolver_args+=(--allow-rollback --max-age-days 14)" in workflow_text
-    assert "image_source=repository_dispatch" not in workflow_text
+    assert "MANUAL_IMAGE_DIGEST" in workflow_text
+    assert "MANUAL_RELEASE_SOURCE_SHA" in workflow_text
+    assert "releaseSourceSha is required when imageDigest is supplied." in workflow_text
+    assert "Manual imageDigest must be an immutable image@sha256 digest." in workflow_text
+    assert "DEPLOY_SOURCE]manual-digest" in workflow_text
 
 
 def test_verify_deployed_job_images_detects_mismatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1645,9 +1640,7 @@ def _matching_live_runtime() -> dict:
     }
 
 
-def test_verify_deployed_job_runtime_accepts_matching_live_job(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_verify_deployed_job_runtime_accepts_matching_live_job(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime")
     rendered_dir = tmp_path / "rendered"
     rendered_dir.mkdir()
@@ -1816,29 +1809,26 @@ def test_run_security_governance_invokes_expected_commands(monkeypatch: pytest.M
     monkeypatch.setattr(
         module,
         "run",
-        lambda command, allow_failure=False: commands.append(list(command))
-        or subprocess.CompletedProcess(command, 0),
+        lambda command, allow_failure=False: commands.append(list(command)) or subprocess.CompletedProcess(command, 0),
     )
     monkeypatch.setattr(
         module,
         "install_pip_audit",
-        lambda python_exe, artifacts_dir: commands.append(
-            [python_exe, "install_pip_audit", str(artifacts_dir)]
-        ),
+        lambda python_exe, artifacts_dir: commands.append([python_exe, "install_pip_audit", str(artifacts_dir)]),
     )
     monkeypatch.setattr(
         module,
         "run_pip_audit",
-        lambda source, requirements_path, output_path, ignore_vulns=(): audits.append(
-            (source, str(requirements_path), tuple(ignore_vulns))
-        )
-        or module.AuditResult(
-            source=source,
-            report_path=str(output_path),
-            finding_count=0,
-            unknown_severity_count=0,
-            max_severity=None,
-            failing_findings=[],
+        lambda source, requirements_path, output_path, ignore_vulns=(): (
+            audits.append((source, str(requirements_path), tuple(ignore_vulns)))
+            or module.AuditResult(
+                source=source,
+                report_path=str(output_path),
+                finding_count=0,
+                unknown_severity_count=0,
+                max_severity=None,
+                failing_findings=[],
+            )
         ),
     )
 
@@ -1875,7 +1865,9 @@ def test_run_security_governance_fails_only_on_high_or_critical_vulnerabilities(
             "dependencies": [
                 {
                     "name": "example-high",
-                    "vulns": [{"id": "HIGH-1", "severity": [{"score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}],
+                    "vulns": [
+                        {"id": "HIGH-1", "severity": [{"score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]}
+                    ],
                 }
             ]
         },

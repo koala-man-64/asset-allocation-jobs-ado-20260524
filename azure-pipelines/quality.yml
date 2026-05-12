@@ -91,6 +91,7 @@ stages:
 
           - script: |
               set -euo pipefail
+              python scripts/workflows/validate_pinned_image_digests.py
               if [ -z "${PIP_INDEX_URL:-}" ] && [ -z "${PIP_EXTRA_INDEX_URL:-}" ]; then
                 echo "PipAuthenticate did not configure a pip index for the Docker build." >&2
                 exit 1

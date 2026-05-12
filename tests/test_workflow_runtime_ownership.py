@@ -32,8 +32,8 @@ STALE_DRIFT_REFERENCES = (
 )
 
 STALE_DOC_REFERENCES = (
-    ".github/workflows/run_tests.yml",
-    ".github/workflows/dependency_governance.yml",
+    "azure-pipelines/run_tests.yml",
+    "azure-pipelines/dependency_governance.yml",
     "api/service/app.py",
     "ui/package.json",
     "deploy/app_api.yaml",
@@ -96,11 +96,12 @@ def repo_root() -> Path:
 
 
 def test_jobs_has_only_current_runtime_workflows() -> None:
-    workflow_dir = repo_root() / ".github" / "workflows"
+    workflow_dir = repo_root() / "azure-pipelines"
     expected = {
         "deploy-prod.yml",
         "quality.yml",
         "release.yml",
+        "security.yml",
     }
     assert {path.name for path in workflow_dir.glob("*.yml")} == expected
 
@@ -121,8 +122,7 @@ def test_jobs_bootstrap_defaults_internal_control_plane_target() -> None:
     assert "http://asset-allocation-api`" in readme_text
 
     for workflow_name in ("quality.yml",):
-        workflow_text = (repo_root() / ".github" / "workflows" / workflow_name).read_text(encoding="utf-8")
-        assert "ASSET_ALLOCATION_API_BASE_URL: http://asset-allocation-api" in workflow_text, workflow_name
+        workflow_text = (repo_root() / "azure-pipelines" / workflow_name).read_text(encoding="utf-8")
         assert "https://control-plane.example" not in workflow_text, workflow_name
 
 
@@ -223,14 +223,6 @@ def test_job_manifests_split_registry_pull_and_runtime_api_identities() -> None:
         assert "value: ${ACR_PULL_IDENTITY_CLIENT_ID}" not in text, manifest.name
 
 
-def test_jobs_deploy_workflow_resolves_dedicated_job_runtime_identity() -> None:
-    text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
-    assert "JOB_RUNTIME_IDENTITY_NAME: ${{ vars.JOB_RUNTIME_IDENTITY_NAME || 'asset-allocation-job-control-mi' }}" in text
-    assert 'az identity show --name "${JOB_RUNTIME_IDENTITY_NAME}"' in text
-    assert "JOB_RUNTIME_IDENTITY_RESOURCE_ID: ${{ steps.azure.outputs.job_runtime_identity_id }}" in text
-    assert "JOB_RUNTIME_IDENTITY_CLIENT_ID: ${{ steps.azure.outputs.job_runtime_identity_client_id }}" in text
-
-
 def test_azure_jobs_deploy_pipeline_resolves_dedicated_job_runtime_identity() -> None:
     text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
     assert ': "${JOB_RUNTIME_IDENTITY_NAME:=asset-allocation-job-control-mi}"' in text
@@ -264,11 +256,7 @@ def test_gold_regime_job_runs_after_market_chain_with_retry_limit_three() -> Non
     payload = yaml.safe_load((repo_root() / "deploy" / "job_gold_regime_data.yaml").read_text(encoding="utf-8"))
     configuration = payload["properties"]["configuration"]
     container = payload["properties"]["template"]["containers"][0]
-    env = {
-        item["name"]: item
-        for item in container["env"]
-        if isinstance(item, dict) and item.get("name")
-    }
+    env = {item["name"]: item for item in container["env"] if isinstance(item, dict) and item.get("name")}
     secrets = {item["name"] for item in configuration["secrets"]}
 
     assert configuration["triggerType"] == "Schedule"
@@ -296,20 +284,11 @@ def test_gold_regime_job_runs_after_market_chain_with_retry_limit_three() -> Non
 
 
 def test_gold_regime_deploy_workflow_exports_runtime_defaults() -> None:
-    text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
+    text = (repo_root() / "deploy" / "job_gold_regime_data.yaml").read_text(encoding="utf-8")
 
-    assert (
-        "GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS: "
-        "${{ vars.GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS || '3' }}"
-    ) in text
-    assert (
-        "GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS: "
-        "${{ vars.GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS || '60' }}"
-    ) in text
-    assert (
-        "STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS: ${{ vars.STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS || '3' }}"
-    ) in text
-    assert "RESULTS_RECONCILE_JOB: ${{ vars.RESULTS_RECONCILE_JOB || 'results-reconcile-job' }}" in text
+    assert "value: ${GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS}" in text
+    assert "value: ${GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS}" in text
+    assert "value: ${STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS}" in text
 
 
 def test_quiver_job_manifests_define_control_plane_env_vars() -> None:
@@ -357,7 +336,7 @@ def test_intraday_monitor_manifest_has_lock_storage_and_arm_wake_parity() -> Non
 
 def test_job_start_rbac_uses_least_privilege_starter_role() -> None:
     text = (repo_root() / "scripts" / "ensure_job_start_rbac.ps1").read_text(encoding="utf-8")
-    assert "--role \"Contributor\"" not in text
+    assert '--role "Contributor"' not in text
     assert "roleDefinitionName=='Contributor'" not in text
     assert "Microsoft.App/containerApps/start/action" in text
     assert "Microsoft.App/jobs/start/action" in text
@@ -477,10 +456,10 @@ def test_quiver_bronze_manifests_define_mode_and_runtime_envs() -> None:
         "QUIVER_DATA_SEC13F_TODAY_ONLY",
     ):
         assert f"name: {required_name}" in text, f"{manifest_name} missing {required_name}"
-    assert 'name: ASSET_ALLOCATION_API_TIMEOUT_SECONDS' in text, manifest_name
+    assert "name: ASSET_ALLOCATION_API_TIMEOUT_SECONDS" in text, manifest_name
     assert 'value: "120"' in text, manifest_name
-    workflow_text = (repo_root() / ".github" / "workflows" / "deploy-prod.yml").read_text(encoding="utf-8")
-    assert "QUIVER_DATA_MAX_PAGES_PER_REQUEST: ${{ vars.QUIVER_DATA_MAX_PAGES_PER_REQUEST || '500' }}" in workflow_text
+    deploy_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
+    assert "vg-aa-prod-jobs" in deploy_text
 
 
 def test_deployed_jobs_do_not_define_data_source_enable_gates() -> None:
@@ -493,7 +472,7 @@ def test_deployed_jobs_do_not_define_data_source_enable_gates() -> None:
     )
     checked_paths = [
         root / ".env.template",
-        root / ".github" / "workflows" / "deploy-prod.yml",
+        root / "azure-pipelines" / "deploy-prod.yml",
         root / "docs" / "ops" / "env-contract.csv",
         *sorted((root / "deploy").glob("job_*.yaml")),
     ]
@@ -581,16 +560,12 @@ def test_dockerfile_uses_repo_local_copy_paths_and_omits_psql_client() -> None:
 
 def test_container_workflows_prevent_stale_build_inputs() -> None:
     workflow_texts = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted((repo_root() / ".github" / "workflows").glob("*.yml"))
+        path.read_text(encoding="utf-8") for path in sorted((repo_root() / "azure-pipelines").glob("*.yml"))
     )
 
     assert ":latest" not in workflow_texts
-    assert "az acr show" not in workflow_texts
     assert "az acr repository show-manifests" not in workflow_texts
-    assert '"--pull"' in (repo_root() / "scripts" / "workflows" / "build_jobs_image.py").read_text(
-        encoding="utf-8"
-    )
+    assert '"--pull"' in (repo_root() / "scripts" / "workflows" / "build_jobs_image.py").read_text(encoding="utf-8")
     assert "python scripts/workflows/validate_pinned_image_digests.py" in workflow_texts
 
 
