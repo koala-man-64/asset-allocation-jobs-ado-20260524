@@ -6,7 +6,7 @@ WORKDIR /app
 RUN addgroup --system app && adduser --system --ingroup app app
 
 ARG CONTRACTS_VERSION=3.24.0
-ARG RUNTIME_COMMON_VERSION=3.8.4
+ARG RUNTIME_COMMON_VERSION=3.9.0
 
 COPY requirements.lock.txt ./
 RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \

@@ -11,7 +11,7 @@ Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
 python -m pip install asset-allocation-contracts==3.24.0
-python -m pip install asset-allocation-runtime-common==3.8.4
+python -m pip install asset-allocation-runtime-common==3.9.0
 python scripts/run_quality_gate.py check-fast
 ```
 
