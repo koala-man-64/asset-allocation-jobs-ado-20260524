@@ -2054,6 +2054,37 @@ def test_trigger_job_supports_bronze_quiver_alias(monkeypatch: pytest.MonkeyPatc
     ]
 
 
+def test_trigger_job_supports_bronze_economic_catalyst_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("scripts/ops/trigger_job.py", "trigger_job_bronze_economic_catalyst")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda command, check: commands.append(list(command)) or subprocess.CompletedProcess(command, 0),
+    )
+
+    resolved = module.start_job(
+        job_key="bronze_economic_catalyst",
+        resource_group="rg",
+        environment={"BRONZE_ECONOMIC_CATALYST_JOB": "custom-bronze-economic-catalyst-job"},
+    )
+
+    assert resolved == "custom-bronze-economic-catalyst-job"
+    assert commands == [
+        [
+            "az",
+            "containerapp",
+            "job",
+            "start",
+            "--name",
+            "custom-bronze-economic-catalyst-job",
+            "--resource-group",
+            "rg",
+        ]
+    ]
+
+
 def test_trigger_job_supports_quiver_historical_template_override(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/ops/trigger_job.py", "trigger_job_quiver_backfill")
     monkeypatch.setattr(module, "_az_cli", lambda: "az")

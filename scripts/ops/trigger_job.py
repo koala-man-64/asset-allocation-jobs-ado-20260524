@@ -14,6 +14,7 @@ JOB_CONFIG = {
     "bronze_finance": ("BRONZE_FINANCE_JOB", "bronze-finance-job"),
     "bronze_price_target": ("BRONZE_PRICE_TARGET_JOB", "bronze-price-target-job"),
     "bronze_earnings": ("BRONZE_EARNINGS_JOB", "bronze-earnings-job"),
+    "bronze_economic_catalyst": ("BRONZE_ECONOMIC_CATALYST_JOB", "bronze-economic-catalyst-job"),
     "bronze-quiver": ("BRONZE_QUIVER_JOB", "bronze-quiver-job"),
     "silver_market": ("SILVER_MARKET_JOB", "silver-market-job"),
     "silver_finance": ("SILVER_FINANCE_JOB", "silver-finance-job"),
