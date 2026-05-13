@@ -11,8 +11,10 @@ This runbook covers the Bronze deployment controls added after the April 2026 li
   - `ECONOMIC_CATALYST_GENERAL_POLL_MINUTES=30`
   - `QUIVER_DATA_JOB_MODE=incremental`
   - `QUIVER_DATA_MAX_PAGES_PER_REQUEST=500`
-  - `government_contracts_all_live` uses this value as a per-run page budget and advances by a saved page cursor.
-  - Manual `bronze-quiver` historical backfill starts override `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0` so replay can exhaust pages.
+  - `QUIVER_DATA_MIN_EVENT_DATE=2020-01-01`
+  - `QUIVER_DATA_SEC13F_TODAY_ONLY=false`
+  - Paginated Quiver feeds use the event-date target as the completion condition and advance by saved page cursors only when the page guard is reached first.
+  - Manual `bronze-quiver` historical backfill starts override `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0` and clear `QUIVER_DATA_MIN_EVENT_DATE` so replay can exhaust pages.
 
 Manual drift audit:
 

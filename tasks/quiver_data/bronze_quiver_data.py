@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable
 
 from asset_allocation_runtime_common.market_data import core as mdc
@@ -53,6 +53,7 @@ class QuiverSourceRequest:
     start_page: int = 1
     allow_partial_on_page_cap: bool = False
     cursor_key: str | None = None
+    date_stop_field: str | None = None
 
 
 class QuiverRequestFetchError(RuntimeError):
@@ -175,6 +176,23 @@ def _paginated_cursor_start_page(cursor_items: dict[str, Any], source_dataset: s
     return _safe_positive_int(raw_item, default=1)
 
 
+def _paginated_cursor_key(source_dataset: str, requested_symbol: str | None = None) -> str:
+    clean_dataset = str(source_dataset or "").strip()
+    clean_symbol = str(requested_symbol or "").strip().upper()
+    if not clean_symbol:
+        return clean_dataset
+    return f"{clean_dataset}:{clean_symbol}"
+
+
+def _event_date_field(dataset_family: str) -> str | None:
+    family = constants.normalize_quiver_dataset(dataset_family)
+    field = str(constants.QUIVER_EVENT_TIME_FIELDS.get(family) or "").strip()
+    if field:
+        return field
+    field = str(constants.QUIVER_PUBLIC_AVAILABILITY_FIELDS.get(family) or "").strip()
+    return field or None
+
+
 def _build_paginated_cursor_update(
     request: QuiverSourceRequest,
     metadata: dict[str, Any],
@@ -198,6 +216,11 @@ def _build_paginated_cursor_update(
             "rows_fetched": metadata.get("rowsFetched"),
             "stop_reason": metadata.get("stopReason"),
             "cap_hit": bool(metadata.get("capHit")),
+            "min_event_date": metadata.get("minEventDate"),
+            "oldest_event_date": metadata.get("oldestEventDate"),
+            "date_target_hit": bool(metadata.get("dateTargetHit")),
+            "date_stop_field": metadata.get("dateStopField"),
+            "dated_rows_fetched": metadata.get("datedRowsFetched"),
             "updated_at": computed_at_iso(),
         },
     )
@@ -207,6 +230,67 @@ def _payload_rows(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(payload, list):
         return []
     return [dict(item) for item in payload if isinstance(item, dict)]
+
+
+def _row_field_value(row: dict[str, Any], field: str) -> Any:
+    if field in row:
+        return row.get(field)
+    normalized_field = field.replace("_", "").replace("-", "").lower()
+    for key, value in row.items():
+        normalized_key = str(key).replace("_", "").replace("-", "").lower()
+        if normalized_key == normalized_field:
+            return value
+    return None
+
+
+def _coerce_event_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            timestamp = float(value)
+            if timestamp > 10_000_000_000:
+                timestamp = timestamp / 1000
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
+        except Exception:
+            return None
+
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "nan", "nat"}:
+        return None
+    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            return date.fromisoformat(text[:10])
+        except Exception:
+            pass
+
+    normalized = text.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(normalized).date()
+    except Exception:
+        pass
+
+    for fmt in ("%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+def _page_event_date_stats(request: QuiverSourceRequest, rows: list[dict[str, Any]]) -> tuple[date | None, int]:
+    field = request.date_stop_field
+    if not field:
+        return None, 0
+    dates = [_coerce_event_date(_row_field_value(row, field)) for row in rows]
+    valid_dates = [item for item in dates if item is not None]
+    if not valid_dates:
+        return None, 0
+    return min(valid_dates), len(valid_dates)
 
 
 def _request_metadata(
@@ -221,6 +305,9 @@ def _request_metadata(
     failed_page: int | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
+    oldest_event_date: date | None = None,
+    dated_rows_fetched: int = 0,
+    date_target_hit: bool = False,
 ) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         "sourceDataset": request.source_dataset,
@@ -233,6 +320,9 @@ def _request_metadata(
         "maxPages": None,
         "stopReason": stop_reason,
         "capHit": bool(cap_hit),
+        "oldestEventDate": oldest_event_date.isoformat() if oldest_event_date is not None else None,
+        "datedRowsFetched": int(dated_rows_fetched),
+        "dateTargetHit": bool(date_target_hit),
     }
     if request.paginated:
         metadata["startPage"] = _safe_positive_int(request.start_page)
@@ -240,6 +330,7 @@ def _request_metadata(
         metadata["nextPage"] = int(next_page) if next_page is not None else None
         metadata["cursorKey"] = request.cursor_key
         metadata["partialOnPageCap"] = bool(request.allow_partial_on_page_cap)
+        metadata["dateStopField"] = request.date_stop_field
     if failed_page is not None:
         metadata["failedPage"] = int(failed_page)
     if error_type:
@@ -262,6 +353,9 @@ def _request_metadata_with_config(
     failed_page: int | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
+    oldest_event_date: date | None = None,
+    dated_rows_fetched: int = 0,
+    date_target_hit: bool = False,
 ) -> dict[str, Any]:
     metadata = _request_metadata(
         request,
@@ -274,9 +368,13 @@ def _request_metadata_with_config(
         failed_page=failed_page,
         error_type=error_type,
         error_message=error_message,
+        oldest_event_date=oldest_event_date,
+        dated_rows_fetched=dated_rows_fetched,
+        date_target_hit=date_target_hit,
     )
     metadata["pageSize"] = config.page_size if request.paginated else None
     metadata["maxPages"] = config.max_pages_per_request if request.paginated else None
+    metadata["minEventDate"] = config.min_event_date.isoformat() if request.paginated and config.min_event_date else None
     return metadata
 
 
@@ -311,6 +409,9 @@ def _fetch_paginated_request(
     pages_fetched = 0
     page = _safe_positive_int(request.start_page)
     last_page_fetched: int | None = None
+    oldest_event_date: date | None = None
+    dated_rows_fetched = 0
+    date_target_hit = False
     while True:
         try:
             payload = page_callback(page)
@@ -325,6 +426,9 @@ def _fetch_paginated_request(
                 failed_page=page,
                 error_type=type(exc).__name__,
                 error_message=str(exc),
+                oldest_event_date=oldest_event_date,
+                dated_rows_fetched=dated_rows_fetched,
+                date_target_hit=date_target_hit,
             )
             raise QuiverRequestFetchError(f"{request.source_dataset} page {page} failed: {type(exc).__name__}: {exc}", metadata=metadata) from exc
 
@@ -332,6 +436,14 @@ def _fetch_paginated_request(
         rows.extend(page_rows)
         pages_fetched += 1
         last_page_fetched = page
+        page_oldest_event_date, page_dated_rows = _page_event_date_stats(request, page_rows)
+        dated_rows_fetched += page_dated_rows
+        if page_oldest_event_date is not None and (
+            oldest_event_date is None or page_oldest_event_date < oldest_event_date
+        ):
+            oldest_event_date = page_oldest_event_date
+        if config.min_event_date and page_oldest_event_date is not None:
+            date_target_hit = page_oldest_event_date <= config.min_event_date
 
         if pages_fetched == 1 or pages_fetched % 100 == 0:
             mdc.write_line(
@@ -341,7 +453,11 @@ def _fetch_paginated_request(
                 f"start_page={request.start_page} "
                 f"current_page={page} "
                 f"pages_fetched={pages_fetched} "
-                f"rows_fetched={len(rows)}"
+                f"rows_fetched={len(rows)} "
+                f"date_stop_field={request.date_stop_field or ''} "
+                f"min_event_date={config.min_event_date.isoformat() if config.min_event_date else ''} "
+                f"oldest_event_date={oldest_event_date.isoformat() if oldest_event_date else ''} "
+                f"date_target_hit={str(date_target_hit).lower()}"
             )
 
         if not isinstance(payload, list):
@@ -350,6 +466,10 @@ def _fetch_paginated_request(
             break
         if not page_rows:
             stop_reason = "empty_page"
+            next_page = 1
+            break
+        if date_target_hit:
+            stop_reason = "date_target_reached"
             next_page = 1
             break
         if len(page_rows) < config.page_size:
@@ -368,6 +488,9 @@ def _fetch_paginated_request(
                 cap_hit=True,
                 last_page_fetched=last_page_fetched,
                 next_page=next_page,
+                oldest_event_date=oldest_event_date,
+                dated_rows_fetched=dated_rows_fetched,
+                date_target_hit=date_target_hit,
             )
             if not request.allow_partial_on_page_cap:
                 raise PaginationLimitExceeded(
@@ -386,6 +509,9 @@ def _fetch_paginated_request(
         cap_hit=stop_reason == "max_pages_reached",
         last_page_fetched=last_page_fetched,
         next_page=next_page,
+        oldest_event_date=oldest_event_date,
+        dated_rows_fetched=dated_rows_fetched,
+        date_target_hit=date_target_hit,
     )
     return RequestFetchResult(rows=rows, metadata=metadata)
 
@@ -419,6 +545,7 @@ def _paginated_request(
     start_page: int = 1,
     allow_partial_on_page_cap: bool = False,
     cursor_key: str | None = None,
+    date_stop_field: str | None = None,
 ) -> QuiverSourceRequest:
     def fetch() -> RequestFetchResult:
         return _fetch_paginated_request(request, config, page_callback)
@@ -432,6 +559,7 @@ def _paginated_request(
         start_page=_safe_positive_int(start_page),
         allow_partial_on_page_cap=allow_partial_on_page_cap,
         cursor_key=cursor_key,
+        date_stop_field=date_stop_field or _event_date_field(dataset_family),
     )
     return request
 
@@ -450,6 +578,10 @@ def _log_request_fetch(metadata: dict[str, Any]) -> None:
         f"next_page={metadata.get('nextPage')} "
         f"pages_fetched={metadata.get('pagesFetched')} "
         f"rows_fetched={metadata.get('rowsFetched')} "
+        f"date_stop_field={metadata.get('dateStopField') or ''} "
+        f"min_event_date={metadata.get('minEventDate') or ''} "
+        f"oldest_event_date={metadata.get('oldestEventDate') or ''} "
+        f"date_target_hit={str(metadata.get('dateTargetHit')).lower()} "
         f"stop_reason={metadata.get('stopReason')} "
         f"cap_hit={str(metadata.get('capHit')).lower()} "
         f"cursor_key={metadata.get('cursorKey') or ''}"
@@ -463,7 +595,6 @@ def _build_incremental_live_requests(
     paginated_cursors: dict[str, Any] | None = None,
 ) -> list[QuiverSourceRequest]:
     cursor_items = paginated_cursors or {}
-    government_contracts_all_start_page = _paginated_cursor_start_page(cursor_items, _GOV_CONTRACTS_ALL_LIVE_DATASET)
     return [
         _single_request("congress_trading_live", "political_trading", None, lambda: client.get_live_congress_trading()),
         _single_request("senate_trading_live", "political_trading", None, lambda: client.get_live_senate_trading()),
@@ -475,9 +606,12 @@ def _build_incremental_live_requests(
             None,
             config,
             lambda page: client.get_live_gov_contracts_all(page=page, page_size=config.page_size),
-            start_page=government_contracts_all_start_page,
+            start_page=_paginated_cursor_start_page(
+                cursor_items,
+                _paginated_cursor_key(_GOV_CONTRACTS_ALL_LIVE_DATASET),
+            ),
             allow_partial_on_page_cap=True,
-            cursor_key=_GOV_CONTRACTS_ALL_LIVE_DATASET,
+            cursor_key=_paginated_cursor_key(_GOV_CONTRACTS_ALL_LIVE_DATASET),
         ),
         _paginated_request(
             "lobbying_live",
@@ -485,6 +619,9 @@ def _build_incremental_live_requests(
             None,
             config,
             lambda page: client.get_live_lobbying(page=page, page_size=config.page_size),
+            start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("lobbying_live")),
+            allow_partial_on_page_cap=True,
+            cursor_key=_paginated_cursor_key("lobbying_live"),
         ),
         _single_request("congress_holdings_live", "congress_holdings", None, lambda: client.get_live_congress_holdings()),
         _paginated_request(
@@ -493,6 +630,9 @@ def _build_incremental_live_requests(
             None,
             config,
             lambda page: client.get_live_insiders(page=page, page_size=config.page_size),
+            start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("insiders_live_all")),
+            allow_partial_on_page_cap=True,
+            cursor_key=_paginated_cursor_key("insiders_live_all"),
         ),
         _single_request("wall_street_bets_live", "wall_street_bets", None, lambda: client.get_live_wall_street_bets()),
         _single_request("patents_live", "patents", None, lambda: client.get_live_patents()),
@@ -504,8 +644,10 @@ def _build_incremental_ticker_requests(
     config: QuiverDataConfig,
     *,
     selected_symbols: tuple[str, ...],
+    paginated_cursors: dict[str, Any] | None = None,
 ) -> list[QuiverSourceRequest]:
     requests: list[QuiverSourceRequest] = []
+    cursor_items = paginated_cursors or {}
     for ticker in selected_symbols:
         requests.extend(
             [
@@ -519,6 +661,9 @@ def _build_incremental_ticker_requests(
                         page=page,
                         page_size=config.page_size,
                     ),
+                    start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("insiders_live", ticker)),
+                    allow_partial_on_page_cap=True,
+                    cursor_key=_paginated_cursor_key("insiders_live", ticker),
                 ),
                 _paginated_request(
                     "sec13f_live",
@@ -531,6 +676,9 @@ def _build_incremental_ticker_requests(
                         page=page,
                         page_size=config.page_size,
                     ),
+                    start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("sec13f_live", ticker)),
+                    allow_partial_on_page_cap=True,
+                    cursor_key=_paginated_cursor_key("sec13f_live", ticker),
                 ),
                 _paginated_request(
                     "sec13fchanges_live",
@@ -543,6 +691,9 @@ def _build_incremental_ticker_requests(
                         page=page,
                         page_size=config.page_size,
                     ),
+                    start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("sec13fchanges_live", ticker)),
+                    allow_partial_on_page_cap=True,
+                    cursor_key=_paginated_cursor_key("sec13fchanges_live", ticker),
                 ),
                 _single_request("etf_holdings_live", "etf_holdings", ticker, lambda ticker=ticker: client.get_live_etf_holdings(ticker=ticker)),
             ]
@@ -629,7 +780,12 @@ def _build_requests(
         client,
         config,
         paginated_cursors=paginated_cursors,
-    ) + _build_incremental_ticker_requests(client, config, selected_symbols=symbols)
+    ) + _build_incremental_ticker_requests(
+        client,
+        config,
+        selected_symbols=symbols,
+        paginated_cursors=paginated_cursors,
+    )
 
 
 def main(config: QuiverDataConfig | None = None) -> int:

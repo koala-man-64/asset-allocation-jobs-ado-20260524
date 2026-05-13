@@ -36,6 +36,10 @@ variables:
   - group: vg-aa-prod-secrets-runtime
   - name: PYTHON_VERSION
     value: "3.14"
+  - name: QUIVER_DATA_MIN_EVENT_DATE
+    value: "2020-01-01"
+  - name: QUIVER_DATA_SEC13F_TODAY_ONLY
+    value: "false"
 
 stages:
   - stage: DeployProd

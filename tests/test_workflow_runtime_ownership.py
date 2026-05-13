@@ -453,6 +453,7 @@ def test_quiver_bronze_manifests_define_mode_and_runtime_envs() -> None:
         "QUIVER_DATA_SYMBOL_LIMIT",
         "QUIVER_DATA_PAGE_SIZE",
         "QUIVER_DATA_MAX_PAGES_PER_REQUEST",
+        "QUIVER_DATA_MIN_EVENT_DATE",
         "QUIVER_DATA_SEC13F_TODAY_ONLY",
     ):
         assert f"name: {required_name}" in text, f"{manifest_name} missing {required_name}"
@@ -460,6 +461,10 @@ def test_quiver_bronze_manifests_define_mode_and_runtime_envs() -> None:
     assert 'value: "120"' in text, manifest_name
     deploy_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
     assert "vg-aa-prod-jobs" in deploy_text
+    assert "name: QUIVER_DATA_MIN_EVENT_DATE" in deploy_text
+    assert 'value: "2020-01-01"' in deploy_text
+    assert "name: QUIVER_DATA_SEC13F_TODAY_ONLY" in deploy_text
+    assert 'value: "false"' in deploy_text
 
 
 def test_deployed_jobs_do_not_define_data_source_enable_gates() -> None:

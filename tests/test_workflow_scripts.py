@@ -2094,6 +2094,8 @@ containers:
     value: incremental
   - name: QUIVER_DATA_MAX_PAGES_PER_REQUEST
     value: "100"
+  - name: QUIVER_DATA_MIN_EVENT_DATE
+    value: "2020-01-01"
   - name: POSTGRES_DSN
     secretRef: pg-dsn
 """
@@ -2135,6 +2137,10 @@ containers:
         "value": "0",
     }
     assert rendered_templates[0]["containers"][0]["env"][2] == {
+        "name": "QUIVER_DATA_MIN_EVENT_DATE",
+        "value": "",
+    }
+    assert rendered_templates[0]["containers"][0]["env"][3] == {
         "name": "POSTGRES_DSN",
         "secretRef": "pg-dsn",
     }

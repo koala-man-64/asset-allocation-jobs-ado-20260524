@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from tasks.quiver_data import bronze_quiver_data as bronze
@@ -105,7 +107,8 @@ def _config(**overrides) -> QuiverDataConfig:
         "symbol_limit": 500,
         "page_size": 100,
         "max_pages_per_request": 0,
-        "sec13f_today_only": True,
+        "min_event_date": None,
+        "sec13f_today_only": False,
         "postgres_dsn": None,
     }
     base.update(overrides)
@@ -205,10 +208,13 @@ def test_non_cursor_paginated_request_raises_when_page_cap_is_full() -> None:
         2: [{"Ticker": "AAPL", "id": 2}],
         3: [{"Ticker": "AAPL", "id": 3}],
     }
-    request = _request_by_id(
-        _build_requests(client, _config(page_size=1, max_pages_per_request=2), selected_symbols=("AAPL",)),
+    config = _config(page_size=1, max_pages_per_request=2)
+    request = bronze._paginated_request(
         "sec13f_live",
+        "institutional_holdings",
         "AAPL",
+        config,
+        lambda page: client.get_live_sec13f(ticker="AAPL", today=config.sec13f_today_only, page=page, page_size=config.page_size),
     )
 
     with pytest.raises(PaginationLimitExceeded) as exc_info:
@@ -222,17 +228,17 @@ def test_non_cursor_paginated_request_raises_when_page_cap_is_full() -> None:
     assert exc_info.value.metadata["nextPage"] == 3
 
 
-def test_cursor_paginated_request_persists_partial_rows_when_page_cap_is_full() -> None:
+def test_cursor_paginated_request_persists_partial_rows_when_page_cap_guard_is_hit() -> None:
     client = _FakeClient()
     client.pages["get_live_gov_contracts_all"] = {
-        3: [{"Ticker": "AAPL", "id": 3}],
-        4: [{"Ticker": "MSFT", "id": 4}],
-        5: [{"Ticker": "GOOG", "id": 5}],
+        3: [{"Ticker": "AAPL", "id": 3, "action_date": "2026-01-03"}],
+        4: [{"Ticker": "MSFT", "id": 4, "action_date": "2026-01-02"}],
+        5: [{"Ticker": "GOOG", "id": 5, "action_date": "2026-01-01"}],
     }
     request = _request_by_id(
         _build_requests(
             client,
-            _config(page_size=1, max_pages_per_request=2),
+            _config(page_size=1, max_pages_per_request=2, min_event_date=date(2020, 1, 1)),
             selected_symbols=(),
             paginated_cursors={"government_contracts_all_live": {"next_page": 3}},
         ),
@@ -252,6 +258,10 @@ def test_cursor_paginated_request_persists_partial_rows_when_page_cap_is_full() 
     assert result.metadata["stopReason"] == "max_pages_reached"
     assert result.metadata["capHit"] is True
     assert result.metadata["cursorKey"] == "government_contracts_all_live"
+    assert result.metadata["dateStopField"] == "action_date"
+    assert result.metadata["minEventDate"] == "2020-01-01"
+    assert result.metadata["oldestEventDate"] == "2026-01-02"
+    assert result.metadata["dateTargetHit"] is False
 
 
 def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> None:
@@ -277,6 +287,60 @@ def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> No
     assert result.metadata["stopReason"] == "short_page"
     assert result.metadata["capHit"] is False
     assert result.metadata["nextPage"] == 1
+
+
+def test_cursor_paginated_request_resets_cursor_when_min_event_date_is_reached() -> None:
+    client = _FakeClient()
+    client.pages["get_live_lobbying"] = {
+        7: [{"Ticker": "AAPL", "id": 7, "Date": "2020-01-02"}],
+        8: [{"Ticker": "MSFT", "id": 8, "Date": "2020-01-01"}],
+        9: [{"Ticker": "GOOG", "id": 9, "Date": "2019-12-31"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=1, max_pages_per_request=5, min_event_date=date(2020, 1, 1)),
+            selected_symbols=(),
+            paginated_cursors={"lobbying_live": {"next_page": 7}},
+        ),
+        "lobbying_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_lobbying"] == [7, 8]
+    assert [row["id"] for row in result.rows] == [7, 8]
+    assert result.metadata["stopReason"] == "date_target_reached"
+    assert result.metadata["capHit"] is False
+    assert result.metadata["nextPage"] == 1
+    assert result.metadata["oldestEventDate"] == "2020-01-01"
+    assert result.metadata["dateTargetHit"] is True
+
+
+def test_ticker_paginated_request_resumes_from_symbol_cursor() -> None:
+    client = _FakeClient()
+    client.pages["get_live_insiders"] = {
+        4: [{"Ticker": "AAPL", "id": 4, "Date": "2026-01-01"}],
+        5: [{"Ticker": "AAPL", "id": 5, "Date": "2025-12-31"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=1, max_pages_per_request=2, min_event_date=date(2020, 1, 1)),
+            selected_symbols=("AAPL",),
+            paginated_cursors={"insiders_live:AAPL": {"next_page": 4}},
+        ),
+        "insiders_live",
+        "AAPL",
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders"] == [4, 5]
+    assert result.metadata["cursorKey"] == "insiders_live:AAPL"
+    assert result.metadata["nextPage"] == 6
+    assert result.metadata["stopReason"] == "max_pages_reached"
 
 
 def test_wall_street_bets_global_and_ticker_sources_use_distinct_raw_paths() -> None:
@@ -388,11 +452,17 @@ def _cursor_success_request(*, next_page: int = 501) -> QuiverSourceRequest:
                 "lastPageFetched": 500,
                 "nextPage": next_page,
                 "cursorKey": "government_contracts_all_live",
+                "minEventDate": "2020-01-01",
+                "oldestEventDate": "2025-05-16",
+                "dateTargetHit": False,
+                "dateStopField": "action_date",
+                "datedRowsFetched": 50000,
             },
         ),
         start_page=1,
         allow_partial_on_page_cap=True,
         cursor_key="government_contracts_all_live",
+        date_stop_field="action_date",
     )
 
 
@@ -533,6 +603,11 @@ def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: 
                 "rows_fetched": 50000,
                 "stop_reason": "max_pages_reached",
                 "cap_hit": True,
+                "min_event_date": "2020-01-01",
+                "oldest_event_date": "2025-05-16",
+                "date_target_hit": False,
+                "date_stop_field": "action_date",
+                "dated_rows_fetched": 50000,
                 "updated_at": paginated_updates[0]["government_contracts_all_live"]["updated_at"],
             }
         }

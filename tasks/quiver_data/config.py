@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import date
 
 _INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT = 500
 _HISTORICAL_MAX_PAGES_PER_REQUEST_DEFAULT = 0
+_INCREMENTAL_MIN_EVENT_DATE_DEFAULT = "2020-01-01"
 
 
 def _strip(value: object) -> str:
@@ -26,6 +28,17 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"{name} must be an integer.") from exc
 
 
+def _env_date(name: str, default: str = "") -> date | None:
+    raw = _strip(os.environ.get(name))
+    text = raw or _strip(default)
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except Exception as exc:
+        raise ValueError(f"{name} must be a YYYY-MM-DD date.") from exc
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = _strip(os.environ.get(name))
     if not raw:
@@ -39,6 +52,12 @@ def _max_pages_default(job_mode: str) -> int:
     return _INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT
 
 
+def _min_event_date_default(job_mode: str) -> str:
+    if job_mode == "historical_backfill":
+        return ""
+    return _INCREMENTAL_MIN_EVENT_DATE_DEFAULT
+
+
 @dataclass(frozen=True)
 class QuiverDataConfig:
     bronze_container: str
@@ -50,6 +69,7 @@ class QuiverDataConfig:
     symbol_limit: int
     page_size: int
     max_pages_per_request: int
+    min_event_date: date | None
     sec13f_today_only: bool
     postgres_dsn: str | None
 
@@ -78,6 +98,7 @@ class QuiverDataConfig:
             symbol_limit=max(0, _env_int("QUIVER_DATA_SYMBOL_LIMIT", 500)),
             page_size=max(1, min(500, _env_int("QUIVER_DATA_PAGE_SIZE", 100))),
             max_pages_per_request=max(0, max_pages_per_request),
-            sec13f_today_only=_env_bool("QUIVER_DATA_SEC13F_TODAY_ONLY", True),
+            min_event_date=_env_date("QUIVER_DATA_MIN_EVENT_DATE", _min_event_date_default(job_mode)),
+            sec13f_today_only=_env_bool("QUIVER_DATA_SEC13F_TODAY_ONLY", False),
             postgres_dsn=_env_text("POSTGRES_DSN") or None,
         )
