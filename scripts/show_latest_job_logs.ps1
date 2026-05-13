@@ -270,23 +270,37 @@ if ([string]::IsNullOrWhiteSpace($executionName)) {
 Write-Host "Latest execution: $executionName"
 
 try {
-  Write-Log "Fetching execution logs (primary flag)."
+  Write-Log "Fetching execution logs (current Container Apps CLI command)."
   $logOutput = Invoke-AzCli @(
-    "containerapp", "job", "execution", "logs", "show",
+    "containerapp", "job", "logs", "show",
     "--name", $jobName,
     "--resource-group", $ResourceGroup,
+    "--container", $jobName,
     "--execution", $executionName,
+    "--tail", "300",
+    "--format", "text",
     "--only-show-errors"
   )
 } catch {
-  Write-Log "Primary logs command failed. Retrying with alternate flag." "WARN"
-  $logOutput = Invoke-AzCli @(
-    "containerapp", "job", "execution", "logs", "show",
-    "--name", $jobName,
-    "--resource-group", $ResourceGroup,
-    "--execution-name", $executionName,
-    "--only-show-errors"
-  )
+  Write-Log "Current logs command failed. Retrying with legacy execution logs command." "WARN"
+  try {
+    $logOutput = Invoke-AzCli @(
+      "containerapp", "job", "execution", "logs", "show",
+      "--name", $jobName,
+      "--resource-group", $ResourceGroup,
+      "--execution", $executionName,
+      "--only-show-errors"
+    )
+  } catch {
+    Write-Log "Legacy logs command failed. Retrying with alternate legacy flag." "WARN"
+    $logOutput = Invoke-AzCli @(
+      "containerapp", "job", "execution", "logs", "show",
+      "--name", $jobName,
+      "--resource-group", $ResourceGroup,
+      "--execution-name", $executionName,
+      "--only-show-errors"
+    )
+  }
 }
 
 ($logOutput -split "\r?\n") | ForEach-Object { Write-Host $_ }

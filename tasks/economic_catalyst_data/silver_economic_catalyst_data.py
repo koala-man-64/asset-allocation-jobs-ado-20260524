@@ -144,6 +144,37 @@ def _candidate_bytes(blob_infos: Sequence[dict[str, Any]]) -> int:
     return sum(_blob_size_bytes(blob) for blob in blob_infos)
 
 
+def _candidate_source_name(blob: dict[str, Any]) -> str:
+    name = _blob_name(blob).replace("\\", "/")
+    marker = "/raw/"
+    if marker in name:
+        tail = name.split(marker, 1)[1]
+        source_name = tail.split("/", 1)[0].strip()
+        if source_name:
+            return source_name
+    return "unknown"
+
+
+def _candidate_source_counts(blob_infos: Sequence[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for blob in blob_infos:
+        source_name = _candidate_source_name(blob)
+        counts[source_name] = counts.get(source_name, 0) + 1
+    return counts
+
+
+def _candidate_source_bytes(blob_infos: Sequence[dict[str, Any]]) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for blob in blob_infos:
+        source_name = _candidate_source_name(blob)
+        sizes[source_name] = sizes.get(source_name, 0) + _blob_size_bytes(blob)
+    return sizes
+
+
+def _format_count_map(items: dict[str, int]) -> str:
+    return ",".join(f"{key}={items[key]}" for key in sorted(items)) or "none"
+
+
 def _iter_chunks(items: Sequence[dict[str, Any]], chunk_size: int) -> Iterator[list[dict[str, Any]]]:
     size = max(1, int(chunk_size))
     for index in range(0, len(items), size):
@@ -225,16 +256,22 @@ def _enforce_candidate_limits(
     *,
     candidate_blobs: Sequence[dict[str, Any]],
     force_full_rebuild: bool,
+    candidate_bytes: int | None = None,
+    max_blobs: int | None = None,
+    max_bytes: int | None = None,
+    candidate_source_counts: dict[str, int] | None = None,
 ) -> tuple[int, int, int]:
-    candidate_bytes = _candidate_bytes(candidate_blobs)
-    max_blobs = _max_candidate_blobs()
-    max_bytes = _max_candidate_bytes()
+    candidate_bytes = _candidate_bytes(candidate_blobs) if candidate_bytes is None else candidate_bytes
+    max_blobs = _max_candidate_blobs() if max_blobs is None else max_blobs
+    max_bytes = _max_candidate_bytes() if max_bytes is None else max_bytes
     if force_full_rebuild:
         return candidate_bytes, max_blobs, max_bytes
     if len(candidate_blobs) > max_blobs or candidate_bytes > max_bytes:
+        candidate_source_counts = candidate_source_counts or _candidate_source_counts(candidate_blobs)
         raise RuntimeError(
             "silver_economic_catalyst_candidate_limit_exceeded: "
             f"candidate_blobs={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+            f"candidate_sources={_format_count_map(candidate_source_counts)} "
             f"max_candidate_blobs={max_blobs} max_candidate_bytes={max_bytes} "
             "set SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD=true for an explicit full rebuild"
         )
@@ -261,9 +298,7 @@ def _processed_state_record_for_batch(*, batch: dict[str, Any], output_paths: Se
         entity_key=entity_key,
         sub_domain=dataset_name,
         processor_version=_PROCESSED_STATE_PROCESSOR_VERSION,
-        source_frame=pd.DataFrame(
-            [{"payload_json": json.dumps(payload, sort_keys=True, default=str)}]
-        ),
+        source_frame=pd.DataFrame([{"payload_json": json.dumps(payload, sort_keys=True, default=str)}]),
         source_blob={"name": source_blob_name},
         output_paths=output_paths,
     )
@@ -286,13 +321,33 @@ def main() -> int:
         last_success=last_success,
         force_full_rebuild=force_full_rebuild,
     )
+    candidate_bytes = _candidate_bytes(candidate_blobs)
+    max_candidate_blobs = _max_candidate_blobs()
+    max_candidate_bytes = _max_candidate_bytes()
+    candidate_source_counts = _candidate_source_counts(candidate_blobs)
+    candidate_source_bytes = _candidate_source_bytes(candidate_blobs)
+    mdc.write_line(
+        "silver_economic_catalyst_candidate_precheck "
+        f"candidate_blob_count={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+        f"candidate_sources={_format_count_map(candidate_source_counts)} "
+        f"candidate_source_bytes={_format_count_map(candidate_source_bytes)} "
+        f"bootstrap_mode={bootstrap_mode} skipped_checkpoint={skipped} watermark_count={len(watermarks)} "
+        f"last_success_present={str(last_success is not None).lower()} "
+        f"max_candidate_blobs={max_candidate_blobs} max_candidate_bytes={max_candidate_bytes} "
+        f"force_full_rebuild={str(force_full_rebuild).lower()}"
+    )
     candidate_bytes, max_candidate_blobs, max_candidate_bytes = _enforce_candidate_limits(
         candidate_blobs=candidate_blobs,
         force_full_rebuild=force_full_rebuild,
+        candidate_bytes=candidate_bytes,
+        max_blobs=max_candidate_blobs,
+        max_bytes=max_candidate_bytes,
+        candidate_source_counts=candidate_source_counts,
     )
     mdc.write_line(
         "silver_economic_catalyst_candidates "
         f"candidate_blob_count={len(candidate_blobs)} candidate_bytes={candidate_bytes} "
+        f"candidate_sources={_format_count_map(candidate_source_counts)} "
         f"bootstrap_mode={bootstrap_mode} skipped_checkpoint={skipped} "
         f"max_candidate_blobs={max_candidate_blobs} max_candidate_bytes={max_candidate_bytes} "
         f"force_full_rebuild={str(force_full_rebuild).lower()}"
@@ -307,6 +362,13 @@ def main() -> int:
     processed_state_updates: list[dict] = []
     processed_state_stats = new_processed_state_stats()
     force_processed_state = processed_state_force_rebuild() or force_full_rebuild
+    mdc.write_line(
+        "silver_economic_catalyst_replay_guard "
+        f"processed_state_active={str(processed_state_active).lower()} "
+        f"processed_state_loaded={str(processed_state is not None).lower()} "
+        f"force_processed_state={str(force_processed_state).lower()} "
+        f"force_full_rebuild={str(force_full_rebuild).lower()}"
+    )
 
     output_paths = [
         constants.silver_state_table_path("source_events_raw"),
@@ -414,6 +476,8 @@ def main() -> int:
                 "status": status,
                 "candidate_blob_count": len(candidate_blobs),
                 "candidate_bytes": candidate_bytes,
+                "candidate_sources": dict(candidate_source_counts),
+                "candidate_source_bytes": dict(candidate_source_bytes),
                 "bootstrap_mode": bootstrap_mode,
                 "chunk_count": chunk_count,
                 "chunk_size": chunk_size,
@@ -476,6 +540,8 @@ def main() -> int:
         extra_metadata={
             "candidateBlobCount": len(candidate_blobs),
             "candidateBytes": candidate_bytes,
+            "candidateSources": dict(candidate_source_counts),
+            "candidateSourceBytes": dict(candidate_source_bytes),
             "bootstrapMode": bootstrap_mode,
             "chunkCount": chunk_count,
             "chunkSize": chunk_size,
@@ -507,6 +573,8 @@ def main() -> int:
             "status": status,
             "candidate_blob_count": len(candidate_blobs),
             "candidate_bytes": candidate_bytes,
+            "candidate_sources": dict(candidate_source_counts),
+            "candidate_source_bytes": dict(candidate_source_bytes),
             "bootstrap_mode": bootstrap_mode,
             "chunk_count": chunk_count,
             "chunk_size": chunk_size,

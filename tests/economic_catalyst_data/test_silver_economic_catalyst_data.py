@@ -49,11 +49,7 @@ class _FakeBronzeClient:
 
     def list_blob_infos(self, name_starts_with: str | None = None) -> list[dict[str, object]]:
         prefix = str(name_starts_with or "").strip("/")
-        return [
-            dict(blob)
-            for blob in self._blobs
-            if not prefix or str(blob.get("name") or "").startswith(prefix)
-        ]
+        return [dict(blob) for blob in self._blobs if not prefix or str(blob.get("name") or "").startswith(prefix)]
 
 
 def test_silver_economic_catalyst_imports_streaming_storage_reader() -> None:
@@ -94,14 +90,17 @@ def test_candidate_limits_fail_fast_without_force_rebuild(monkeypatch) -> None:
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BLOBS", "1")
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES", "10")
 
-    with pytest.raises(RuntimeError, match="silver_economic_catalyst_candidate_limit_exceeded"):
+    with pytest.raises(RuntimeError, match="silver_economic_catalyst_candidate_limit_exceeded") as exc_info:
         silver._enforce_candidate_limits(
             candidate_blobs=[
-                {"name": "one.json", "size": 8},
-                {"name": "two.json", "size": 8},
+                {"name": "economic-catalyst/runs/new/raw/fred_releases/one.json", "size": 8},
+                {"name": "economic-catalyst/runs/new/raw/massive_news/two.json", "size": 8},
             ],
             force_full_rebuild=False,
         )
+
+    message = str(exc_info.value)
+    assert "candidate_sources=fred_releases=1,massive_news=1" in message
 
     total_bytes, max_blobs, max_bytes = silver._enforce_candidate_limits(
         candidate_blobs=[
@@ -111,6 +110,39 @@ def test_candidate_limits_fail_fast_without_force_rebuild(monkeypatch) -> None:
         force_full_rebuild=True,
     )
     assert (total_bytes, max_blobs, max_bytes) == (16, 1, 10)
+
+
+def test_force_full_rebuild_selects_all_raw_blobs(monkeypatch) -> None:
+    blobs = [
+        {"name": "economic-catalyst/runs/new/raw/fred_releases/one.json", "size": 8},
+        {"name": "economic-catalyst/runs/new/raw/massive_news/two.json", "size": 8},
+        {"name": "economic-catalyst/runs/new/manifest.json", "size": 2},
+    ]
+
+    candidates, skipped, mode = silver._candidate_blob_infos(
+        client=_FakeBronzeClient(blobs),
+        watermarks={},
+        last_success=None,
+        force_full_rebuild=True,
+    )
+
+    assert [blob["name"] for blob in candidates] == [
+        "economic-catalyst/runs/new/raw/fred_releases/one.json",
+        "economic-catalyst/runs/new/raw/massive_news/two.json",
+    ]
+    assert skipped == 0
+    assert mode == "force_full_rebuild"
+
+
+def test_candidate_source_counts_group_by_bronze_raw_source() -> None:
+    blobs = [
+        {"name": "economic-catalyst/runs/run-1/raw/fred_releases/release_dates.json", "size": 10},
+        {"name": "economic-catalyst/runs/run-1/raw/fred_releases/release_dates_2.json", "size": 20},
+        {"name": "economic-catalyst/runs/run-1/raw/nasdaq_tables/macro.json", "size": 30},
+    ]
+
+    assert silver._candidate_source_counts(blobs) == {"fred_releases": 2, "nasdaq_tables": 1}
+    assert silver._candidate_source_bytes(blobs) == {"fred_releases": 30, "nasdaq_tables": 30}
 
 
 def test_iter_json_batches_yields_valid_payloads_and_logs_failures(monkeypatch) -> None:
@@ -264,4 +296,10 @@ def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
     monkeypatch.setattr(silver, "_candidate_blob_infos", lambda **_kwargs: ([], 3, "watermark"))
 
     assert silver.main() == 0
+    assert any(
+        "silver_economic_catalyst_candidate_precheck" in message
+        and "candidate_blob_count=0" in message
+        and "force_full_rebuild=false" in message
+        for message in logs
+    )
     assert any("no changed bronze raw blobs" in message for message in logs)

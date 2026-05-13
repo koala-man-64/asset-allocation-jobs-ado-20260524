@@ -25,6 +25,10 @@ def _source_commit(*frames: pd.DataFrame) -> str:
     return digest.hexdigest()
 
 
+def _format_counts(counts: dict[str, int]) -> str:
+    return ",".join(f"{key}={counts[key]}" for key in sorted(counts)) or "none"
+
+
 def main() -> int:
     mdc.log_environment_diagnostics()
     config = EconomicCatalystConfig.from_env()
@@ -33,7 +37,9 @@ def main() -> int:
     if silver_client is None or gold_client is None:
         raise RuntimeError("Economic catalyst gold requires both silver and gold storage clients.")
 
-    events = load_parquet_snapshot(client=silver_client, path=constants.silver_table_path("events"), columns=constants.EVENT_COLUMNS)
+    events = load_parquet_snapshot(
+        client=silver_client, path=constants.silver_table_path("events"), columns=constants.EVENT_COLUMNS
+    )
     event_versions = load_parquet_snapshot(
         client=silver_client,
         path=constants.silver_table_path("event_versions"),
@@ -55,6 +61,20 @@ def main() -> int:
         columns=constants.MENTION_COLUMNS,
     )
     entity_daily = build_entity_daily(events=events, headlines=headlines, mentions=mentions)
+    input_counts = {
+        "events": int(len(events)),
+        "event_versions": int(len(event_versions)),
+        "headlines": int(len(headlines)),
+        "headline_versions": int(len(headline_versions)),
+        "mentions": int(len(mentions)),
+    }
+    output_counts = dict(input_counts)
+    output_counts["entity_daily"] = int(len(entity_daily))
+    mdc.write_line(
+        "gold_economic_catalyst_inputs "
+        f"silver_container={config.silver_container} gold_container={config.gold_container} "
+        f"rows={_format_counts(input_counts)}"
+    )
 
     for table_name, frame in (
         ("events", events),
@@ -65,6 +85,12 @@ def main() -> int:
         ("entity_daily", entity_daily),
     ):
         write_parquet_snapshot(client=gold_client, path=constants.gold_table_path(table_name), frame=frame)
+    mdc.write_line(
+        "gold_economic_catalyst_outputs "
+        f"tables={_format_counts(output_counts)} "
+        "paths="
+        + ",".join(f"{table_name}={constants.gold_table_path(table_name)}" for table_name in sorted(output_counts))
+    )
 
     source_commit = _source_commit(events, event_versions, headlines, headline_versions, mentions, entity_daily)
     write_domain_artifact(
@@ -85,6 +111,10 @@ def main() -> int:
 
     dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
     if dsn:
+        mdc.write_line(
+            "gold_economic_catalyst_postgres_apply "
+            f"status=started tables={_format_counts(output_counts)} total_rows={sum(output_counts.values())}"
+        )
         replace_postgres_tables(
             dsn,
             events=events,
@@ -94,6 +124,7 @@ def main() -> int:
             mentions=mentions,
             entity_daily=entity_daily,
         )
+        source_state_upserts = 0
         for dataset_name, frame in (
             ("events", events),
             ("event_versions", event_versions),
@@ -124,6 +155,14 @@ def main() -> int:
                 last_ingested_at=datetime.now(timezone.utc),
                 metadata={"rowCount": int(len(frame))},
             )
+            source_state_upserts += 1
+        mdc.write_line(
+            "gold_economic_catalyst_postgres_apply "
+            f"status=complete tables={_format_counts(output_counts)} total_rows={sum(output_counts.values())} "
+            f"source_state_upserts={source_state_upserts}"
+        )
+    else:
+        mdc.write_warning("gold_economic_catalyst_postgres_apply status=skipped reason=POSTGRES_DSN_not_configured")
 
     save_last_success(
         "gold_economic_catalyst_data",

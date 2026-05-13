@@ -182,6 +182,31 @@ def test_job_manifests_define_retry_limit_three() -> None:
         assert configuration["replicaRetryLimit"] == 3, manifest.name
 
 
+def test_pg_dsn_secret_is_always_bound_to_postgres_env() -> None:
+    for manifest in sorted((repo_root() / "deploy").glob("job_*.yaml")):
+        payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        configuration = payload["properties"]["configuration"]
+        secrets = {item.get("name") for item in configuration.get("secrets") or [] if isinstance(item, dict)}
+        if "pg-dsn" not in secrets:
+            continue
+
+        container = payload["properties"]["template"]["containers"][0]
+        env = {item["name"]: item for item in container.get("env") or [] if isinstance(item, dict) and item.get("name")}
+        assert env.get("POSTGRES_DSN", {}).get("secretRef") == "pg-dsn", manifest.name
+
+
+def test_silver_economic_catalyst_force_full_rebuild_is_never_persisted() -> None:
+    variable_name = "SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD"
+    checked_paths = [
+        repo_root() / ".env.template",
+        *sorted((repo_root() / "deploy").glob("job_*.yaml")),
+    ]
+
+    for path in checked_paths:
+        text = path.read_text(encoding="utf-8")
+        assert variable_name not in text, path.name
+
+
 def test_silver_economic_catalyst_manifest_has_common_container_env() -> None:
     manifest = repo_root() / "deploy" / "job_silver_economic_catalyst_data.yaml"
     payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))

@@ -76,6 +76,8 @@ properties:
         value: ${AZURE_STORAGE_ACCOUNT_NAME}
       - name: AZURE_STORAGE_CONNECTION_STRING
         secretRef: azure-storage-connection-string
+      - name: POSTGRES_DSN
+        secretRef: pg-dsn
       - name: AZURE_CONTAINER_BRONZE
         value: ${AZURE_CONTAINER_BRONZE}
       - name: AZURE_CONTAINER_SILVER

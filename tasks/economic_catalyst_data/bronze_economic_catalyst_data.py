@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
 from asset_allocation_runtime_common.market_data import core as mdc
 
@@ -11,7 +11,7 @@ from tasks.common.watermarks import save_last_success
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
 from tasks.economic_catalyst_data.postgres_sync import upsert_source_state
-from tasks.economic_catalyst_data.sources import fetch_requested_sources
+from tasks.economic_catalyst_data.sources import RawSourceBatch, fetch_requested_sources, summarize_source_batches
 from tasks.economic_catalyst_data.storage import computed_at_iso, write_domain_artifact
 
 
@@ -79,6 +79,25 @@ def _failure_source_name(message: str) -> str:
     return str(message or "").split(":", 1)[0].strip()
 
 
+def _format_csv(values: Sequence[str]) -> str:
+    cleaned = [str(value or "").strip() for value in values if str(value or "").strip()]
+    return ",".join(cleaned) or "none"
+
+
+def _batch_summary_by_source(batches: Sequence[RawSourceBatch]) -> str:
+    by_source: dict[str, list[RawSourceBatch]] = {}
+    for batch in batches:
+        by_source.setdefault(batch.source_name, []).append(batch)
+    parts: list[str] = []
+    for source_name in sorted(by_source):
+        source_batches = by_source[source_name]
+        record_count, payload_bytes, _datasets, _formats = summarize_source_batches(source_batches)
+        parts.append(
+            f"{source_name}:batches={len(source_batches)},records={record_count},payload_bytes={payload_bytes}"
+        )
+    return ";".join(parts) or "none"
+
+
 def _source_failure_decision(
     *,
     selected_sources: tuple[str, ...],
@@ -108,8 +127,20 @@ def main() -> int:
 
     run_id = _run_id()
     now = datetime.now(timezone.utc)
+    configured_sources = config.configured_sources()
     poll_mode, selected_sources = _selected_sources(config, now=now)
+    mdc.write_line(
+        "bronze_economic_catalyst_selection "
+        f"run_id={run_id} poll_mode={poll_mode} configured_sources={_format_csv(configured_sources)} "
+        f"selected_sources={_format_csv(selected_sources)}"
+    )
     batches, warnings, source_failures = fetch_requested_sources(config, now=now, source_names=selected_sources)
+    total_records, total_payload_bytes, _datasets, _formats = summarize_source_batches(batches)
+    mdc.write_line(
+        "bronze_economic_catalyst_batches "
+        f"run_id={run_id} batch_count={len(batches)} total_records={total_records} "
+        f"total_payload_bytes={total_payload_bytes} source_stats={_batch_summary_by_source(batches)}"
+    )
     hard_source_failure, failure_reason, failed_sources, succeeded_sources = _source_failure_decision(
         selected_sources=selected_sources,
         failures=source_failures,
@@ -122,7 +153,7 @@ def main() -> int:
         failures.append(f"source_run: {failure_reason}")
         mdc.write_error(
             "Economic catalyst source failure threshold reached: "
-            f"reason={failure_reason} selected_sources={','.join(selected_sources) or 'none'} "
+            f"reason={failure_reason} selected_sources={_format_csv(selected_sources)} "
             f"failed_sources={','.join(sorted(failed_sources)) or 'none'} "
             f"succeeded_sources={','.join(sorted(succeeded_sources)) or 'none'}"
         )
@@ -136,6 +167,11 @@ def main() -> int:
         selected_sources=selected_sources,
         poll_mode=poll_mode,
     )
+    mdc.write_line(
+        "bronze_economic_catalyst_manifest "
+        f"run_id={run_id} manifest_path={constants.bronze_manifest_path(run_id)} "
+        f"batch_path_count={len(batch_paths)} warnings={len(warnings)} failures={len(failures)}"
+    )
     write_domain_artifact(
         client=bronze_client,
         layer="bronze",
@@ -147,8 +183,12 @@ def main() -> int:
     )
 
     dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
+    source_state_attempted = 0
+    source_state_succeeded = 0
+    source_state_failed = 0
     if dsn:
         for batch in batches:
+            source_state_attempted += 1
             try:
                 upsert_source_state(
                     dsn,
@@ -159,8 +199,22 @@ def main() -> int:
                     last_ingested_at=datetime.now(timezone.utc),
                     metadata={"requestUrl": batch.request_url, "payloadFormat": batch.payload_format},
                 )
+                source_state_succeeded += 1
             except Exception as exc:
+                source_state_failed += 1
                 mdc.write_warning(f"Failed to update economic catalyst source_state for {batch.source_name}: {exc}")
+    else:
+        mdc.write_warning(
+            "bronze_economic_catalyst_source_state status=skipped "
+            "reason=POSTGRES_DSN_not_configured "
+            f"batch_count={len(batches)}"
+        )
+    source_state_status = "skipped" if not dsn else "complete" if source_state_failed == 0 else "partial"
+    mdc.write_line(
+        "bronze_economic_catalyst_source_state "
+        f"status={source_state_status} attempted={source_state_attempted} "
+        f"succeeded={source_state_succeeded} failed={source_state_failed}"
+    )
 
     status, exit_code = resolve_job_run_status(failed_count=len(failures), warning_count=len(warnings))
     if exit_code == 0:

@@ -109,12 +109,15 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
     )
     manifest_payloads: list[dict[str, object]] = []
     saved_success: list[dict[str, object]] = []
+    logs: list[str] = []
+    warnings: list[str] = []
 
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
     monkeypatch.setattr(bronze.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(bronze.mdc, "get_storage_client", lambda _container: object())
     monkeypatch.setattr(bronze.mdc, "write_error", lambda _message: None)
-    monkeypatch.setattr(bronze.mdc, "write_warning", lambda _message: None)
-    monkeypatch.setattr(bronze.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
+    monkeypatch.setattr(bronze.mdc, "write_line", lambda message: logs.append(str(message)))
     monkeypatch.setattr(bronze.EconomicCatalystConfig, "from_env", staticmethod(lambda: config))
     monkeypatch.setattr(
         bronze,
@@ -135,6 +138,16 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
     assert manifest_payloads[0]["failures"] == []
     assert "optional_source_outage: nasdaq_tables: RuntimeError: entitlement denied" in manifest_payloads[0]["warnings"]
     assert saved_success and saved_success[0]["status"] == "succeededWithWarnings"
+    assert any("bronze_economic_catalyst_selection" in message for message in logs)
+    assert any(
+        "bronze_economic_catalyst_batches" in message
+        and "batch_count=1" in message
+        and "source_stats=massive_news:batches=1" in message
+        for message in logs
+    )
+    assert any("bronze_economic_catalyst_manifest" in message and "batch_path_count=1" in message for message in logs)
+    assert any("bronze_economic_catalyst_source_state status=skipped" in message for message in logs)
+    assert any("reason=POSTGRES_DSN_not_configured" in message for message in warnings)
 
 
 def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypatch) -> None:
@@ -156,6 +169,7 @@ def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypa
     )
     saved_success: list[dict[str, object]] = []
 
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
     monkeypatch.setattr(bronze.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(bronze.mdc, "get_storage_client", lambda _container: object())
     monkeypatch.setattr(bronze.mdc, "write_error", lambda _message: None)

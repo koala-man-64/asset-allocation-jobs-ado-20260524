@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import xml.etree.ElementTree as ET
+import json
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
@@ -108,6 +109,43 @@ def _source_failure_message(source_name: str, exc: BaseException) -> str:
     return f"{source_name}: {type(exc).__name__}"
 
 
+def _payload_size_bytes(payload: Any) -> int:
+    if isinstance(payload, bytes):
+        return len(payload)
+    if isinstance(payload, str):
+        return len(payload.encode("utf-8"))
+    try:
+        return len(json.dumps(payload, default=str, separators=(",", ":")).encode("utf-8"))
+    except Exception:
+        return len(str(payload).encode("utf-8"))
+
+
+def _record_count(payload: Any, *, payload_format: str) -> int:
+    if isinstance(payload, list):
+        return len(payload)
+    if isinstance(payload, dict):
+        rows = payload.get("rows")
+        if isinstance(rows, list):
+            return len(rows)
+        for key in ("release_dates", "results", "news", "feed", "data", "events"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return len(value)
+    if isinstance(payload, str):
+        if payload_format == "ics":
+            return payload.count("BEGIN:VEVENT")
+        return 1 if payload.strip() else 0
+    return 0
+
+
+def summarize_source_batches(batches: Sequence[RawSourceBatch]) -> tuple[int, int, str, str]:
+    record_count = sum(_record_count(batch.payload, payload_format=batch.payload_format) for batch in batches)
+    payload_bytes = sum(_payload_size_bytes(batch.payload) for batch in batches)
+    datasets = ",".join(sorted({batch.dataset_name for batch in batches})) or "none"
+    formats = ",".join(sorted({batch.payload_format for batch in batches})) or "none"
+    return record_count, payload_bytes, datasets, formats
+
+
 def _utc_now(now: datetime | None = None) -> datetime:
     return now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
 
@@ -210,7 +248,9 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
             "sort_order": "asc",
         },
     )
-    return [_json_batch(source_name="fred_releases", dataset_name="release_dates", url=url, payload=payload, fetched_at=now)]
+    return [
+        _json_batch(source_name="fred_releases", dataset_name="release_dates", url=url, payload=payload, fetched_at=now)
+    ]
 
 
 def _bls_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
@@ -398,7 +438,9 @@ def _massive_news_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
             "sort": "published.desc",
         },
     )
-    return [_json_batch(source_name="massive_news", dataset_name="benzinga_news", url=url, payload=payload, fetched_at=now)]
+    return [
+        _json_batch(source_name="massive_news", dataset_name="benzinga_news", url=url, payload=payload, fetched_at=now)
+    ]
 
 
 def _alpaca_news_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
@@ -419,7 +461,9 @@ def _alpaca_news_batches(config: EconomicCatalystConfig, *, now: datetime) -> li
             "limit": 1000,
         },
     )
-    return [_json_batch(source_name="alpaca_news", dataset_name="historical_news", url=url, payload=payload, fetched_at=now)]
+    return [
+        _json_batch(source_name="alpaca_news", dataset_name="historical_news", url=url, payload=payload, fetched_at=now)
+    ]
 
 
 def _nasdaq_table_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
@@ -503,7 +547,9 @@ def fetch_requested_sources(
     requested_sources = tuple(
         dict.fromkeys(str(source_name or "").strip() for source_name in (source_names or config.configured_sources()))
     )
-    invalid_sources = tuple(source_name for source_name in requested_sources if source_name not in constants.ALL_SOURCES)
+    invalid_sources = tuple(
+        source_name for source_name in requested_sources if source_name not in constants.ALL_SOURCES
+    )
     if invalid_sources:
         raise ValueError(f"Unknown economic catalyst source(s): {', '.join(invalid_sources)}")
     configuration_errors = config.source_configuration_errors(requested_sources)
@@ -518,8 +564,12 @@ def fetch_requested_sources(
         try:
             source_batches = fetcher(config, anchor)
             batches.extend(source_batches)
+            record_count, payload_bytes, datasets, formats = summarize_source_batches(source_batches)
             mdc.write_line(
-                f"economic_catalyst_source_fetch source={source_name} status=ok batches={len(source_batches)}"
+                "economic_catalyst_source_fetch "
+                f"source={source_name} status=ok batches={len(source_batches)} "
+                f"records={record_count} payload_bytes={payload_bytes} "
+                f"datasets={datasets} formats={formats}"
             )
         except Exception as exc:
             message = _source_failure_message(source_name, exc)

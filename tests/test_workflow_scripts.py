@@ -939,12 +939,10 @@ def test_render_and_apply_manifests_assigns_and_verifies_user_assigned_identitie
     deploy_dir.mkdir()
     rendered_dir = tmp_path / "rendered"
     acr_identity_id = (
-        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/"
-        "userAssignedIdentities/acr-pull-mi"
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr-pull-mi"
     )
     runtime_identity_id = (
-        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/"
-        "userAssignedIdentities/job-control-mi"
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/job-control-mi"
     )
     (deploy_dir / "job_identity.yaml").write_text(
         "\n".join(
@@ -1008,7 +1006,9 @@ def test_render_and_apply_manifests_fails_when_live_identity_assignment_is_missi
     deploy_dir = tmp_path / "deploy"
     deploy_dir.mkdir()
     rendered_dir = tmp_path / "rendered"
-    acr_identity_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    acr_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    )
     runtime_identity_id = (
         "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/runtime"
     )
@@ -1053,9 +1053,7 @@ def test_render_and_apply_manifests_fails_when_live_identity_assignment_is_missi
     assert runtime_identity_id in str(exc_info.value)
 
 
-def test_render_and_apply_manifests_supplies_repo_tag_defaults(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_render_and_apply_manifests_supplies_repo_tag_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
     deploy_dir = tmp_path / "deploy"
     deploy_dir.mkdir()
@@ -1660,7 +1658,9 @@ def test_verify_deployed_job_runtime_rejects_missing_user_assigned_identity(
     module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime")
     rendered_dir = tmp_path / "rendered"
     rendered_dir.mkdir()
-    acr_identity_id = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    acr_identity_id = (
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/acr"
+    )
     runtime_identity_id = (
         "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/runtime"
     )
@@ -2071,6 +2071,68 @@ def test_trigger_job_supports_bronze_economic_catalyst_alias(monkeypatch: pytest
             "start",
             "--name",
             "custom-bronze-economic-catalyst-job",
+            "--resource-group",
+            "rg",
+        ]
+    ]
+
+
+def test_trigger_job_supports_silver_economic_catalyst_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("scripts/ops/trigger_job.py", "trigger_job_silver_economic_catalyst")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda command, check: commands.append(list(command)) or subprocess.CompletedProcess(command, 0),
+    )
+
+    resolved = module.start_job(
+        job_key="silver_economic_catalyst",
+        resource_group="rg",
+        environment={"SILVER_ECONOMIC_CATALYST_JOB": "custom-silver-economic-catalyst-job"},
+    )
+
+    assert resolved == "custom-silver-economic-catalyst-job"
+    assert commands == [
+        [
+            "az",
+            "containerapp",
+            "job",
+            "start",
+            "--name",
+            "custom-silver-economic-catalyst-job",
+            "--resource-group",
+            "rg",
+        ]
+    ]
+
+
+def test_trigger_job_supports_gold_economic_catalyst_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("scripts/ops/trigger_job.py", "trigger_job_gold_economic_catalyst")
+    monkeypatch.setattr(module, "_az_cli", lambda: "az")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda command, check: commands.append(list(command)) or subprocess.CompletedProcess(command, 0),
+    )
+
+    resolved = module.start_job(
+        job_key="gold_economic_catalyst",
+        resource_group="rg",
+        environment={"GOLD_ECONOMIC_CATALYST_JOB": "custom-gold-economic-catalyst-job"},
+    )
+
+    assert resolved == "custom-gold-economic-catalyst-job"
+    assert commands == [
+        [
+            "az",
+            "containerapp",
+            "job",
+            "start",
+            "--name",
+            "custom-gold-economic-catalyst-job",
             "--resource-group",
             "rg",
         ]

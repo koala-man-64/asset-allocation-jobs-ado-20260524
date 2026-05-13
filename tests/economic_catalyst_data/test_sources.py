@@ -88,6 +88,42 @@ def test_fetch_requested_sources_respects_selected_sources(
     assert called == ["massive_news", "nasdaq_tables"]
 
 
+def test_fetch_requested_sources_logs_counts_and_payload_sizes(monkeypatch) -> None:
+    logs: list[str] = []
+
+    def _ok_fetcher(config: EconomicCatalystConfig, now: datetime) -> list[RawSourceBatch]:
+        return [
+            RawSourceBatch(
+                source_name="massive_news",
+                dataset_name="benzinga_news",
+                fetched_at=now.isoformat(),
+                request_url="https://api.massive.com/benzinga/v2/news",
+                payload_format="json",
+                payload={"results": [{"id": 1}, {"id": 2}]},
+                metadata={},
+            )
+        ]
+
+    monkeypatch.setitem(source_module._FETCHERS, "massive_news", _ok_fetcher)
+    monkeypatch.setattr(source_module.mdc, "write_line", lambda message: logs.append(str(message)))
+    monkeypatch.setattr(source_module.mdc, "write_warning", lambda *_args, **_kwargs: None)
+
+    batches, warnings, failures = fetch_requested_sources(
+        _config(),
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+        source_names=("massive_news",),
+    )
+
+    assert len(batches) == 1
+    assert warnings == []
+    assert failures == []
+    assert any(
+        "economic_catalyst_source_fetch source=massive_news status=ok batches=1 records=2 payload_bytes=" in message
+        for message in logs
+    )
+    assert any("datasets=benzinga_news formats=json" in message for message in logs)
+
+
 def test_fetch_requested_sources_rejects_selected_source_missing_config() -> None:
     with pytest.raises(RuntimeError, match="fred_releases: FRED_API_KEY is not configured"):
         fetch_requested_sources(
