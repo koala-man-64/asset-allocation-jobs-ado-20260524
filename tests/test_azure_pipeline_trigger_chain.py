@@ -61,3 +61,38 @@ def test_deploy_maps_key_vault_secret_names_to_runtime_env_names() -> None:
     assert "POSTGRES_DSN: $(POSTGRES-DSN)" in deploy
     assert "ASSET_ALLOCATION_API_SCOPE: $(ASSET-ALLOCATION-API-SCOPE)" in deploy
     assert "ALPHA_VANTAGE_API_KEY: $(ALPHA-VANTAGE-API-KEY)" in deploy
+
+
+def test_shared_package_prerequisite_stages_precede_dependent_workflows() -> None:
+    workflows = {
+        "azure-pipelines/quality.yml": "Quality",
+        "azure-pipelines/security.yml": "Security",
+        "azure-pipelines/release.yml": "Release",
+    }
+
+    for path, dependent_stage in workflows.items():
+        text = read(path)
+        assert "- stage: ContractsPrerequisite" in text
+        assert "- stage: RuntimeCommonPrerequisite" in text
+        assert f"- stage: {dependent_stage}" in text
+        assert "dependsOn: ContractsPrerequisite" in text
+        assert "dependsOn: RuntimeCommonPrerequisite" in text
+        assert "asset-allocation-contracts" in text
+        assert "asset-allocation-runtime-common" in text
+        assert text.index("- stage: ContractsPrerequisite") < text.index("- stage: RuntimeCommonPrerequisite")
+        assert text.index("- stage: RuntimeCommonPrerequisite") < text.index(f"- stage: {dependent_stage}")
+
+
+def test_deploy_prerequisite_stages_preserve_release_artifact_and_manual_digest_paths() -> None:
+    deploy = read("azure-pipelines/deploy-prod.yml")
+
+    assert "- stage: ContractsPrerequisite" in deploy
+    assert "- stage: RuntimeCommonPrerequisite" in deploy
+    assert "- stage: DeployProd" in deploy
+    assert "version_matrix.contracts" in deploy
+    assert "version_matrix.runtime_common" in deploy
+    assert "Manual image digest supplied; release manifest contracts prerequisite verification is not applicable." in deploy
+    assert "Manual image digest supplied; release manifest runtime-common prerequisite verification is not applicable." in deploy
+    assert deploy.index("- stage: ContractsPrerequisite") < deploy.index("- stage: RuntimeCommonPrerequisite")
+    assert deploy.index("- stage: RuntimeCommonPrerequisite") < deploy.index("- stage: DeployProd")
+    assert deploy.index("- stage: DeployProd") < deploy.index("environment: prod-jobs")

@@ -15,6 +15,14 @@ Jobs now use Azure Pipelines for quality, image release, and production deployme
 - Jobs deploy is triggered by jobs release or a manual immutable digest input.
 - Control-plane release no longer dispatches jobs deploy.
 
+## Package Prerequisites
+
+Jobs depends on both `asset-allocation-contracts` and `asset-allocation-runtime-common`. Quality, security, and release now expose `ContractsPrerequisite` followed by `RuntimeCommonPrerequisite` before validation or image publication.
+
+Deploy keeps production approval separate. For normal release-driven deploys, prerequisite stages validate `jobs-release/release-manifest.json` contains `version_matrix.contracts` and `version_matrix.runtime_common` before entering `prod-jobs`. Manual digest deploys skip release-manifest package checks but still require `releaseSourceSha` so rollback provenance remains auditable.
+
+Recovery order for prerequisite failures is upstream-first: publish contracts first, publish runtime-common second, rerun jobs quality/release third, then deploy.
+
 ## Evidence
 
 Release publishes `jobs-release/release-manifest.json`. Deploy publishes `jobs-deploy-evidence` with previous images, redacted rendered manifests, and deploy provenance.

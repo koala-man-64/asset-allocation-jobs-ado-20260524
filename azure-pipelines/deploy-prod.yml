@@ -42,8 +42,88 @@ variables:
     value: "false"
 
 stages:
+  - stage: ContractsPrerequisite
+    displayName: Contracts package prerequisite
+    jobs:
+      - job: VerifyContractsVersion
+        displayName: Verify release manifest contracts version
+        steps:
+          - checkout: self
+
+          - ${{ if eq(parameters.imageDigest, '') }}:
+              - download: jobsRelease
+                artifact: jobs-release
+
+          - script: |
+              set -euo pipefail
+              if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
+                if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
+                  echo "releaseSourceSha is required when imageDigest is supplied." >&2
+                  exit 1
+                fi
+                echo "Manual image digest supplied; release manifest contracts prerequisite verification is not applicable."
+                exit 0
+              fi
+              manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
+              python - <<'PY' "${manifest}"
+              import json
+              import sys
+              from pathlib import Path
+
+              manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              contracts_version = str(manifest.get("version_matrix", {}).get("contracts") or "")
+              if not contracts_version:
+                  raise SystemExit("release-manifest.json is missing version_matrix.contracts.")
+              print(f"Verified contracts release prerequisite version: {contracts_version}")
+              PY
+            displayName: Verify release manifest contracts version
+            env:
+              MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
+              MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
+
+  - stage: RuntimeCommonPrerequisite
+    displayName: Runtime-common package prerequisite
+    dependsOn: ContractsPrerequisite
+    jobs:
+      - job: VerifyRuntimeCommonVersion
+        displayName: Verify release manifest runtime-common version
+        steps:
+          - checkout: self
+
+          - ${{ if eq(parameters.imageDigest, '') }}:
+              - download: jobsRelease
+                artifact: jobs-release
+
+          - script: |
+              set -euo pipefail
+              if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
+                if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
+                  echo "releaseSourceSha is required when imageDigest is supplied." >&2
+                  exit 1
+                fi
+                echo "Manual image digest supplied; release manifest runtime-common prerequisite verification is not applicable."
+                exit 0
+              fi
+              manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
+              python - <<'PY' "${manifest}"
+              import json
+              import sys
+              from pathlib import Path
+
+              manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              runtime_common_version = str(manifest.get("version_matrix", {}).get("runtime_common") or "")
+              if not runtime_common_version:
+                  raise SystemExit("release-manifest.json is missing version_matrix.runtime_common.")
+              print(f"Verified runtime-common release prerequisite version: {runtime_common_version}")
+              PY
+            displayName: Verify release manifest runtime-common version
+            env:
+              MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
+              MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
+
   - stage: DeployProd
     displayName: Deploy jobs production
+    dependsOn: RuntimeCommonPrerequisite
     jobs:
       - deployment: DeployJobs
         displayName: Deploy Container Apps Jobs by digest
