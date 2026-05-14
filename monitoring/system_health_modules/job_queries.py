@@ -16,14 +16,24 @@ INTRADAY_MANAGED_JOB_METRIC_QUERIES = {
     "claim_outcomes": """
 union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
 | extend msg = tostring(column_ifexists('Log_s', column_ifexists('Log', column_ifexists('Message', ''))))
-| where msg has_any ('intraday_monitor_metric', 'intraday_refresh_metric')
+| where msg has_any ('intraday_monitor_metric', 'intraday_on_demand_refresh_metric', 'intraday_refresh_metric')
 | where msg has 'phase=claim'
 | summarize count() by metric=extract(@"(intraday_[a-z_]+_metric)", 1, msg), status=extract(@"status=([^ ]+)", 1, msg), bin(TimeGenerated, 5m)
+""".strip(),
+    "on_demand_enqueue": """
+union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
+| extend msg = tostring(column_ifexists('Log_s', column_ifexists('Log', column_ifexists('Message', ''))))
+| where msg has 'intraday_on_demand_refresh_metric' and msg has 'phase=enqueue'
+| extend enabled_symbol_count = toint(extract(@"enabled_symbol_count=([0-9]+)", 1, msg)),
+         enqueued_symbol_count = toint(extract(@"enqueued_symbol_count=([0-9]+)", 1, msg)),
+         skipped_symbol_count = toint(extract(@"skipped_symbol_count=([0-9]+)", 1, msg)),
+         batch_count = toint(extract(@"batch_count=([0-9]+)", 1, msg))
+| summarize enabled_symbols=max(enabled_symbol_count), enqueued_symbols=sum(enqueued_symbol_count), skipped_symbols=sum(skipped_symbol_count), batches=sum(batch_count) by bin(TimeGenerated, 5m)
 """.strip(),
     "completion_unknown": """
 union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
 | extend msg = tostring(column_ifexists('Log_s', column_ifexists('Log', column_ifexists('Message', ''))))
-| where msg has_any ('intraday_monitor_event', 'intraday_refresh_event')
+| where msg has_any ('intraday_monitor_event', 'intraday_on_demand_refresh_event', 'intraday_refresh_event')
 | where msg has 'phase=completion_unknown'
 | summarize count() by bin(TimeGenerated, 5m)
 """.strip(),
@@ -46,7 +56,7 @@ union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
     "oldest_claim_age": """
 union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
 | extend msg = tostring(column_ifexists('Log_s', column_ifexists('Log', column_ifexists('Message', ''))))
-| where msg has_any ('intraday_monitor_metric', 'intraday_refresh_metric') and msg has 'phase=claim'
+| where msg has_any ('intraday_monitor_metric', 'intraday_on_demand_refresh_metric', 'intraday_refresh_metric') and msg has 'phase=claim'
 | extend queue_age_seconds = todouble(extract(@"queue_age_seconds=([0-9]+)", 1, msg)),
          batch_age_seconds = todouble(extract(@"batch_age_seconds=([0-9]+)", 1, msg))
 | extend age_seconds = coalesce(queue_age_seconds, batch_age_seconds)
@@ -56,7 +66,7 @@ union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
     "payload_p95": """
 union isfuzzy=true ContainerAppConsoleLogs_CL, ContainerAppConsoleLogs
 | extend msg = tostring(column_ifexists('Log_s', column_ifexists('Log', column_ifexists('Message', ''))))
-| where msg has_any ('intraday_monitor_metric', 'intraday_refresh_metric')
+| where msg has_any ('intraday_monitor_metric', 'intraday_on_demand_refresh_metric', 'intraday_refresh_metric')
 | extend payload_bytes = todouble(extract(@"payload_bytes=([0-9]+)", 1, msg))
 | where isnotnull(payload_bytes)
 | summarize p95_payload_bytes=percentile(payload_bytes, 95) by bin(TimeGenerated, 15m)

@@ -135,7 +135,15 @@ def test_trigger_next_job_from_env_logs_multi_job_plan(monkeypatch: pytest.Monke
         ("gold-market-job", True),
     ]
     assert any(
-        "Downstream trigger plan: jobs=silver-market-job,gold-market-job required=true count=2"
-        in message
+        "Downstream trigger plan: jobs=silver-market-job,gold-market-job required=true count=2" in message
         for message in messages
+    )
+
+
+def test_trigger_script_catalogs_intraday_on_demand_job() -> None:
+    from scripts.ops import trigger_job
+
+    assert trigger_job.JOB_CONFIG["intraday-on-demand-refresh"] == (
+        "INTRADAY_ON_DEMAND_REFRESH_JOB",
+        "intraday-on-demand-refresh-job",
     )

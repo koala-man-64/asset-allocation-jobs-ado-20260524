@@ -10,8 +10,8 @@ Runtime-owned jobs repository for:
 Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
-python -m pip install asset-allocation-contracts==3.24.0
-python -m pip install asset-allocation-runtime-common==3.9.0
+python -m pip install asset-allocation-contracts==3.25.0
+python -m pip install asset-allocation-runtime-common==3.10.0
 python scripts/run_quality_gate.py check-fast
 ```
 
@@ -94,6 +94,7 @@ Backtest lifecycle state is owned by `asset-allocation-contracts` plus the contr
 - `deploy/job_backtests.yaml` remains the manual single-run worker job.
 - `deploy/job_backtests_reconcile.yaml` is the scheduled recovery job that asks the control plane to redispatch stranded queued runs and fail stale running runs.
 - `deploy/job_intraday_monitor.yaml` is the scheduled intraday watchlist poller. It claims due runs from the control plane and posts symbol observations plus refresh candidates back to the internal intraday APIs.
+- `deploy/job_intraday_on_demand_refresh.yaml` is the scheduled on-demand flagging job. It runs every weekday minute, asks the control plane to enqueue enabled on-demand symbols, and does not run Bronze/Silver/Gold itself.
 - `deploy/job_intraday_market_refresh.yaml` is the scheduled targeted refresh worker. It drains queued intraday market batches and runs the existing selected-symbol Bronze/Silver/Gold market path in-process without chaining the full downstream job fan-out.
 - `tasks/backtesting/worker.py` now performs fail-fast dependency preflight before looking up a targeted run or claiming queued work.
 - `core/backtest_runtime.py` sends wall-clock heartbeats during long sections and writes Postgres-backed v7 results. Strict research integrity mode is the default: date-only slow data uses the prior session, timestamped slow data must be available by the bar timestamp, held or selected symbols with missing execution/valuation prices fail before result publication, construction leaves residual cash when fewer names qualify than `topN`, and buy sizing reserves simple flat-bps costs. `legacy_replay` is only for reproducing older survivability behavior.

@@ -44,6 +44,7 @@ API_BOOTSTRAP_JOB_MANIFESTS = (
     "job_backtests.yaml",
     "job_backtests_reconcile.yaml",
     "job_intraday_monitor.yaml",
+    "job_intraday_on_demand_refresh.yaml",
     "job_intraday_market_refresh.yaml",
     "job_platinum_rankings.yaml",
     "job_symbol_cleanup.yaml",
@@ -79,6 +80,7 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_gold_regime_data.yaml": "gold-regime-job",
     "job_intraday_market_refresh.yaml": "intraday-market-refresh-job",
     "job_intraday_monitor.yaml": "intraday-monitor-job",
+    "job_intraday_on_demand_refresh.yaml": "intraday-on-demand-refresh-job",
     "job_platinum_rankings.yaml": "platinum-rankings-job",
     "job_results_reconcile.yaml": "results-reconcile-job",
     "job_silver_earnings_data.yaml": "silver-earnings-job",
@@ -326,12 +328,16 @@ def test_quiver_job_manifests_define_control_plane_env_vars() -> None:
         assert "value: ${ASSET_ALLOCATION_API_SCOPE}" in text, manifest_name
 
 
-def test_intraday_job_manifests_run_on_weekday_five_minute_cadence() -> None:
+def test_intraday_job_manifests_run_on_expected_weekday_cadence() -> None:
     deploy_dir = repo_root() / "deploy"
-    for manifest_name in ("job_intraday_monitor.yaml", "job_intraday_market_refresh.yaml"):
+    five_minute_manifests = ("job_intraday_monitor.yaml", "job_intraday_market_refresh.yaml")
+    for manifest_name in five_minute_manifests:
         text = (deploy_dir / manifest_name).read_text(encoding="utf-8")
         assert "triggerType: Schedule" in text, manifest_name
         assert 'cronExpression: "*/5 * * * 1-5"' in text, manifest_name
+    on_demand_text = (deploy_dir / "job_intraday_on_demand_refresh.yaml").read_text(encoding="utf-8")
+    assert "triggerType: Schedule" in on_demand_text
+    assert 'cronExpression: "* * * * 1-5"' in on_demand_text
 
 
 def test_intraday_refresh_manifest_keeps_market_refresh_in_process() -> None:
@@ -340,23 +346,37 @@ def test_intraday_refresh_manifest_keeps_market_refresh_in_process() -> None:
     assert "TRIGGER_NEXT_JOB_NAME" not in text
 
 
-def test_intraday_monitor_manifest_has_lock_storage_and_arm_wake_parity() -> None:
-    text = (repo_root() / "deploy" / "job_intraday_monitor.yaml").read_text(encoding="utf-8")
+def test_intraday_on_demand_manifest_is_flag_only_without_downstream_trigger() -> None:
+    text = (repo_root() / "deploy" / "job_intraday_on_demand_refresh.yaml").read_text(encoding="utf-8")
+    assert 'command: ["python", "-m", "tasks.intraday_monitor.on_demand_worker"]' in text
+    assert "TRIGGER_NEXT_JOB_NAME" not in text
+    assert "MASSIVE_" not in text
+
+
+def test_intraday_monitor_manifests_have_lock_storage_and_arm_wake_parity() -> None:
+    deploy_dir = repo_root() / "deploy"
+    for manifest_name in ("job_intraday_monitor.yaml", "job_intraday_on_demand_refresh.yaml"):
+        text = (deploy_dir / manifest_name).read_text(encoding="utf-8")
+        for required in (
+            "name: AZURE_STORAGE_ACCOUNT_NAME",
+            "value: ${AZURE_STORAGE_ACCOUNT_NAME}",
+            "name: AZURE_CONTAINER_COMMON",
+            "value: ${AZURE_CONTAINER_COMMON}",
+            "name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID",
+            "value: ${AZURE_SUBSCRIPTION_ID}",
+            "name: SYSTEM_HEALTH_ARM_RESOURCE_GROUP",
+            "value: ${RESOURCE_GROUP}",
+        ):
+            assert required in text, manifest_name
+
+    monitor_text = (deploy_dir / "job_intraday_monitor.yaml").read_text(encoding="utf-8")
     for required in (
-        "name: AZURE_STORAGE_ACCOUNT_NAME",
-        "value: ${AZURE_STORAGE_ACCOUNT_NAME}",
-        "name: AZURE_CONTAINER_COMMON",
-        "value: ${AZURE_CONTAINER_COMMON}",
-        "name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID",
-        "value: ${AZURE_SUBSCRIPTION_ID}",
-        "name: SYSTEM_HEALTH_ARM_RESOURCE_GROUP",
-        "value: ${RESOURCE_GROUP}",
         "name: MASSIVE_TIMEOUT_SECONDS",
         'value: "60"',
         "name: INTRADAY_SNAPSHOT_MAX_AGE_SECONDS",
         'value: "900"',
     ):
-        assert required in text
+        assert required in monitor_text
 
 
 def test_job_start_rbac_uses_least_privilege_starter_role() -> None:

@@ -32,6 +32,7 @@ JOB_CONFIG = {
     "results-reconcile": ("RESULTS_RECONCILE_JOB", "results-reconcile-job"),
     "backtests": ("BACKTEST_JOB", "backtests-job"),
     "backtests-reconcile": ("BACKTEST_RECONCILE_JOB", "backtests-reconcile-job"),
+    "intraday-on-demand-refresh": ("INTRADAY_ON_DEMAND_REFRESH_JOB", "intraday-on-demand-refresh-job"),
 }
 
 QUIVER_JOB_MODES = frozenset({"incremental", "historical_backfill"})

@@ -227,6 +227,7 @@ def test_resolve_domain_schedule_defaults_to_manual_trigger_when_metadata_missin
 def test_intraday_managed_job_metric_queries_cover_required_operational_views() -> None:
     expected = {
         "claim_outcomes",
+        "on_demand_enqueue",
         "completion_unknown",
         "refresh_duration_p50_p95",
         "stage_durations",
@@ -238,5 +239,6 @@ def test_intraday_managed_job_metric_queries_cover_required_operational_views() 
     assert expected.issubset(INTRADAY_MANAGED_JOB_METRIC_QUERIES)
     joined = "\n".join(INTRADAY_MANAGED_JOB_METRIC_QUERIES.values())
     assert "intraday_monitor_metric" in joined
+    assert "intraday_on_demand_refresh_metric" in joined
     assert "intraday_refresh_metric" in joined
     assert "completion_unknown" in joined

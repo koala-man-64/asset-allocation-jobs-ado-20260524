@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 import pytest
 
-from tasks.intraday_monitor import refresh_worker, worker
+from tasks.intraday_monitor import on_demand_worker, refresh_worker, worker
 from tasks.common.secret_redaction import redact_text
 from tasks.market_data import gold_market_data as gold
 from tasks.market_data import silver_market_data as silver
@@ -193,15 +193,59 @@ def test_intraday_refresh_worker_scopes_symbols_and_restores_debug_env(
 
     monkeypatch.setattr(refresh_worker, "preflight_dependencies", lambda: None)
     monkeypatch.setattr(refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
-    monkeypatch.setattr(refresh_worker.bronze_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0)
-    monkeypatch.setattr(refresh_worker.silver_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0)
-    monkeypatch.setattr(refresh_worker.gold_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0)
+    monkeypatch.setattr(
+        refresh_worker.bronze_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0
+    )
+    monkeypatch.setattr(
+        refresh_worker.silver_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0
+    )
+    monkeypatch.setattr(
+        refresh_worker.gold_market_data, "main", lambda: debug_values.append(os.environ.get("DEBUG_SYMBOLS")) or 0
+    )
 
     assert refresh_worker.main() == 0
     assert debug_values == ["AAPL,MSFT", "AAPL,MSFT", "AAPL,MSFT"]
     assert os.environ.get("DEBUG_SYMBOLS") == "SPY"
     assert os.environ.get("MARKET_REFRESH_SCOPE_MODE") is None
     assert os.environ.get("MARKET_REFRESH_SCOPE_SYMBOLS") is None
+
+
+def test_intraday_on_demand_worker_enqueues_enabled_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday/on-demand-refresh/enqueue":
+            return {
+                "enabledSymbolCount": 2,
+                "enqueuedSymbolCount": 1,
+                "skippedSymbolCount": 1,
+                "batchCount": 1,
+                "queuedSymbols": ["AAPL"],
+                "skippedSymbols": ["MSFT"],
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "on-demand-exec-1")
+    monkeypatch.setattr(on_demand_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(on_demand_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert on_demand_worker.main() == 0
+    assert requests == [("POST", "/api/internal/intraday/on-demand-refresh/enqueue", None)]
+
+
+def test_intraday_on_demand_worker_reports_api_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        raise TimeoutError("POST /enqueue?api_key=secret-token timed out")
+
+    monkeypatch.setattr(on_demand_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(on_demand_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert on_demand_worker.main() == 1
+    assert requests == [("POST", "/api/internal/intraday/on-demand-refresh/enqueue", None)]
 
 
 def test_intraday_monitor_partial_claim_returns_nonzero_without_fail(
@@ -372,7 +416,10 @@ def test_intraday_refresh_complete_transport_failure_does_not_call_fail(
     ("row", "issue"),
     [
         ({"ticker": "AAPL", "last_trade": {"price": 1.0}}, "missing_or_unparseable_timestamp"),
-        ({"ticker": "AAPL", "last_trade": {"price": 1.0, "timestamp": "not-a-date"}}, "missing_or_unparseable_timestamp"),
+        (
+            {"ticker": "AAPL", "last_trade": {"price": 1.0, "timestamp": "not-a-date"}},
+            "missing_or_unparseable_timestamp",
+        ),
         (
             {
                 "ticker": "AAPL",

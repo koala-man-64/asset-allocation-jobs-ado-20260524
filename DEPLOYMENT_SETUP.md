@@ -34,7 +34,7 @@ Use only these workflow entry points:
 
 `deploy-prod.yml` applies only `deploy/job_*.yaml`.
 
-The intraday workers are normally schedule-driven; if you need to repair them manually, start `intraday-monitor-job` or `intraday-market-refresh-job` directly with Azure CLI.
+The intraday workers are normally schedule-driven; if you need to repair them manually, start `intraday-monitor-job`, `intraday-on-demand-refresh-job`, or `intraday-market-refresh-job` directly with Azure CLI.
 Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc starts, including `results-reconcile` after repair or replay workflows.
 
 ## Operate
@@ -46,7 +46,7 @@ Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAll
 - Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc operator-driven starts after deployment.
 - Treat `gold-regime-job`, `platinum-rankings-job`, and `backtests-job` as `strategy-compute`; see `docs/ops/strategy-compute-jobs.md`.
 - Treat `results-reconcile-job` as an `operational-support` scheduled reconciler. It sweeps durable publication signals every 30 minutes and operators can still start it manually for repair or replay workflows.
-- Treat the intraday pair as queue-driven schedules. `intraday-monitor-job` only claims due watchlists and `intraday-market-refresh-job` only drains queued targeted market refresh batches.
+- Treat the intraday lane as queue-driven schedules. `intraday-monitor-job` only claims due watchlists, `intraday-on-demand-refresh-job` only flags enabled on-demand symbols into queued refresh batches, and `intraday-market-refresh-job` only drains queued targeted market refresh batches.
 - Treat `symbol-cleanup-job` as a queue-driven weekday schedule. It runs at `23:00 UTC` (`0 23 * * 1-5`) after Bronze day-end refreshes and drains queued symbol cleanup work in a bounded serial pass; operators can still start it manually for repair or replay workflows.
 - Treat Quiver as a split Bronze/Silver/Gold pipeline:
   - `bronze-quiver-job` is the weekday hourly incremental run at `0 * * * 1-5`
@@ -158,7 +158,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
    - `python -m pytest tests/core/test_control_plane_transport.py tests/core/test_strategy_repository.py tests/core/test_ranking_repository.py tests/core/test_universe_repository.py tests/core/test_regime_repository.py tests/core/test_backtest_repository.py -q`
 6. Build the jobs image from `Dockerfile`.
 7. Deploy the job manifests you need from `deploy/job_*.yaml`.
-   For intraday monitoring, deploy both `deploy/job_intraday_monitor.yaml` and `deploy/job_intraday_market_refresh.yaml` together.
+   For intraday monitoring, deploy `deploy/job_intraday_monitor.yaml`, `deploy/job_intraday_on_demand_refresh.yaml`, and `deploy/job_intraday_market_refresh.yaml` together.
    For Quiver, deploy `deploy/job_bronze_quiver.yaml`, `deploy/job_silver_quiver_data.yaml`, and `deploy/job_gold_quiver_data.yaml` together so the trigger chain exists before the first bronze run.
    The prod workflow verifies live ACA runtime parity after apply; schedule, retry, timeout, image, env values, and secretRef names must match the rendered manifests.
 8. Verify each job can:
@@ -189,6 +189,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - If `scripts\ops\trigger_job.py` fails, verify the selected job name exists in `AssetAllocationRG`, `RESOURCE_GROUP` is set, and your Azure CLI session can run `az containerapp job start`.
 - If `results-reconcile-job` does not process regime publication signals, verify `job_results_reconcile.yaml` is deployed with the `*/30 * * * *` schedule, check `core.strategy_publication_reconcile_signals` for stale `pending` or `error` rows, and start it manually with `python scripts\ops\trigger_job.py --job results-reconcile --resource-group AssetAllocationRG` for immediate repair.
 - If intraday watchlists stay due but no runs are claimed, verify `job_intraday_monitor.yaml` is deployed, the job schedule is active, and the control plane still allows the `intraday-monitor-job` caller name.
+- If on-demand symbols are enabled but no refresh batches appear, verify `job_intraday_on_demand_refresh.yaml` is deployed, the job schedule is active, the control plane still allows the `intraday-on-demand-refresh-job` caller name, and no queued or claimed on-demand batch already contains the symbol.
 - If intraday refresh batches accumulate, verify `job_intraday_market_refresh.yaml` is deployed and that the manifest does not define `TRIGGER_NEXT_JOB_NAME`; the refresh worker is expected to run Bronze, Silver, and Gold in-process for the targeted symbols.
 - If symbol cleanup work accumulates, verify `job_symbol_cleanup.yaml` is deployed with the expected `0 23 * * 1-5` UTC schedule, and use `python scripts\ops\trigger_job.py --job symbol-cleanup --resource-group AssetAllocationRG` for an immediate repair run.
 - If `symbol-cleanup-job` fails before claiming work, treat it as a dependency readiness failure. Check `POSTGRES_DSN`, `ASSET_ALLOCATION_API_BASE_URL`, `ASSET_ALLOCATION_API_SCOPE`, `ASSET_ALLOCATION_API_TIMEOUT_SECONDS`, token acquisition, the internal control-plane route, and the `core.symbol_profiles` / `core.symbol_profile_overrides` table shape.
@@ -224,8 +225,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - `azure-pipelines/deploy-prod.yml`
 - `deploy/job_backtests.yaml`
 - `deploy/job_intraday_monitor.yaml`
-- `deploy/job_intraday_market_refresh.yaml`
-- `deploy/job_intraday_monitor.yaml`
+- `deploy/job_intraday_on_demand_refresh.yaml`
 - `deploy/job_intraday_market_refresh.yaml`
 - `deploy/job_bronze_market_data.yaml`
 - `deploy/job_gold_regime_data.yaml`

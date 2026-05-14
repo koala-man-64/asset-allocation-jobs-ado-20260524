@@ -17,6 +17,7 @@ try:  # pragma: no cover - exercised after the published contracts package adds 
         IntradayMonitorRunStatus,
         IntradayMonitorRunSummary,
         IntradayMonitorTriggerKind,
+        IntradayOnDemandEnqueueSummary,
         IntradayRefreshBatchStatus,
         IntradayRefreshBatchSummary,
         IntradayRefreshClaimRequest,
@@ -31,7 +32,7 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
     IntradayMarketSession = Literal["us_equities_regular"]
     IntradayMonitorRunStatus = Literal["queued", "claimed", "completed", "failed"]
     IntradayRefreshBatchStatus = Literal["queued", "claimed", "completed", "failed"]
-    IntradayMonitorTriggerKind = Literal["scheduled", "manual"]
+    IntradayMonitorTriggerKind = Literal["scheduled", "manual", "on_demand"]
     IntradayEventSeverity = Literal["info", "warning", "error"]
     IntradaySymbolMonitorStatus = Literal["idle", "observed", "refresh_queued", "refreshed", "failed"]
 
@@ -79,7 +80,6 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
 
         _normalize_symbols_field = field_validator("symbols", mode="before")(_normalize_symbols)
 
-
     class IntradaySymbolStatus(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
@@ -97,7 +97,6 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
         @classmethod
         def _normalize_symbol_field(cls, value: object) -> str:
             return _normalize_symbol(value)
-
 
     class IntradayMonitorRunSummary(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -119,7 +118,6 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
         completedAt: datetime | None = None
         lastError: str | None = Field(default=None, max_length=2_000)
 
-
     class IntradayMonitorEvent(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
@@ -140,12 +138,10 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
                 return None
             return _normalize_symbol(value)
 
-
     class IntradayMonitorClaimRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
         executionName: str | None = Field(default=None, max_length=255)
-
 
     class IntradayMonitorClaimResponse(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -154,7 +150,6 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
         watchlist: IntradayWatchlistDetail | None = None
         currentSymbolStatuses: list[IntradaySymbolStatus] = Field(default_factory=list)
         claimToken: str | None = Field(default=None, min_length=1, max_length=128)
-
 
     class IntradayMonitorCompleteRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -166,13 +161,11 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
 
         _normalize_refresh_symbols = field_validator("refreshSymbols", mode="before")(_normalize_symbols)
 
-
     class IntradayMonitorFailRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
         claimToken: str = Field(min_length=1, max_length=128)
         error: str = Field(min_length=1, max_length=2_000)
-
 
     class IntradayRefreshBatchSummary(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -195,12 +188,10 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
 
         _normalize_symbols_field = field_validator("symbols", mode="before")(_normalize_symbols)
 
-
     class IntradayRefreshClaimRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
         executionName: str | None = Field(default=None, max_length=255)
-
 
     class IntradayRefreshClaimResponse(BaseModel):
         model_config = ConfigDict(extra="forbid")
@@ -208,18 +199,29 @@ except Exception:  # pragma: no cover - default while jobs depends on a publishe
         batch: IntradayRefreshBatchSummary | None = None
         claimToken: str | None = Field(default=None, min_length=1, max_length=128)
 
-
     class IntradayRefreshCompleteRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
         claimToken: str = Field(min_length=1, max_length=128)
-
 
     class IntradayRefreshFailRequest(BaseModel):
         model_config = ConfigDict(extra="forbid")
 
         claimToken: str = Field(min_length=1, max_length=128)
         error: str = Field(min_length=1, max_length=2_000)
+
+    class IntradayOnDemandEnqueueSummary(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        enabledSymbolCount: int = Field(default=0, ge=0)
+        enqueuedSymbolCount: int = Field(default=0, ge=0)
+        skippedSymbolCount: int = Field(default=0, ge=0)
+        batchCount: int = Field(default=0, ge=0)
+        queuedSymbols: list[str] = Field(default_factory=list)
+        skippedSymbols: list[str] = Field(default_factory=list)
+
+        _normalize_queued_symbols = field_validator("queuedSymbols", mode="before")(_normalize_symbols)
+        _normalize_skipped_symbols = field_validator("skippedSymbols", mode="before")(_normalize_symbols)
 
 
 __all__ = [
@@ -233,6 +235,7 @@ __all__ = [
     "IntradayMonitorRunStatus",
     "IntradayMonitorRunSummary",
     "IntradayMonitorTriggerKind",
+    "IntradayOnDemandEnqueueSummary",
     "IntradayRefreshBatchStatus",
     "IntradayRefreshBatchSummary",
     "IntradayRefreshClaimRequest",
