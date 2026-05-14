@@ -289,6 +289,63 @@ def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> No
     assert result.metadata["nextPage"] == 1
 
 
+def test_cursor_paginated_request_resets_out_of_range_saved_cursor_before_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-01-01"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=2, max_pages_per_request=5, min_event_date=date(2020, 1, 1)),
+            selected_symbols=(),
+            paginated_cursors={"government_contracts_all_live": {"next_page": 10001}},
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [1]
+    assert result.metadata["startPage"] == 1
+    assert result.metadata["nextPage"] == 1
+    assert result.metadata["providerMaxPage"] == 10000
+    assert any("saved_next_page=10001" in message for message in warnings)
+
+
+def test_cursor_paginated_request_resets_cursor_at_provider_page_limit() -> None:
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        9999: [{"Ticker": "AAPL", "id": 9999, "action_date": "2026-01-02"}],
+        10000: [{"Ticker": "MSFT", "id": 10000, "action_date": "2026-01-01"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=1, max_pages_per_request=2, min_event_date=date(2020, 1, 1)),
+            selected_symbols=(),
+            paginated_cursors={"government_contracts_all_live": {"next_page": 9999}},
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [9999, 10000]
+    assert [row["id"] for row in result.rows] == [9999, 10000]
+    assert result.metadata["stopReason"] == "provider_page_limit_reached"
+    assert result.metadata["capHit"] is True
+    assert result.metadata["nextPage"] == 1
+    assert result.metadata["lastPageFetched"] == 10000
+    assert result.metadata["providerMaxPage"] == 10000
+
+
 def test_cursor_paginated_request_resets_cursor_when_min_event_date_is_reached() -> None:
     client = _FakeClient()
     client.pages["get_live_lobbying"] = {

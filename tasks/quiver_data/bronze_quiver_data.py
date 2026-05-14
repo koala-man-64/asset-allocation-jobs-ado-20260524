@@ -23,6 +23,7 @@ from tasks.quiver_data.universe import resolve_symbol_universe
 _CURSOR_KEY_PREFIX = "quiver_bronze_cursor"
 _PAGINATED_CURSOR_KEY_PREFIX = "quiver_bronze_paginated_cursor"
 _GOV_CONTRACTS_ALL_LIVE_DATASET = "government_contracts_all_live"
+_QUIVER_PROVIDER_MAX_PAGE = 10_000
 _UNIVERSE_SOURCE = "core_symbols"
 
 
@@ -172,8 +173,19 @@ def _load_paginated_cursors(config: QuiverDataConfig) -> dict[str, Any]:
 def _paginated_cursor_start_page(cursor_items: dict[str, Any], source_dataset: str) -> int:
     raw_item = cursor_items.get(source_dataset)
     if isinstance(raw_item, dict):
-        return _safe_positive_int(raw_item.get("next_page") or raw_item.get("nextPage"), default=1)
-    return _safe_positive_int(raw_item, default=1)
+        start_page = _safe_positive_int(raw_item.get("next_page") or raw_item.get("nextPage"), default=1)
+    else:
+        start_page = _safe_positive_int(raw_item, default=1)
+    if start_page > _QUIVER_PROVIDER_MAX_PAGE:
+        mdc.write_warning(
+            "Quiver paginated cursor reset: "
+            f"cursor_key={source_dataset} "
+            f"saved_next_page={start_page} "
+            f"provider_max_page={_QUIVER_PROVIDER_MAX_PAGE} "
+            "reset_page=1"
+        )
+        return 1
+    return start_page
 
 
 def _paginated_cursor_key(source_dataset: str, requested_symbol: str | None = None) -> str:
@@ -331,6 +343,7 @@ def _request_metadata(
         metadata["cursorKey"] = request.cursor_key
         metadata["partialOnPageCap"] = bool(request.allow_partial_on_page_cap)
         metadata["dateStopField"] = request.date_stop_field
+        metadata["providerMaxPage"] = _QUIVER_PROVIDER_MAX_PAGE
     if failed_page is not None:
         metadata["failedPage"] = int(failed_page)
     if error_type:
@@ -476,6 +489,10 @@ def _fetch_paginated_request(
             stop_reason = "short_page"
             next_page = 1
             break
+        if page >= _QUIVER_PROVIDER_MAX_PAGE:
+            stop_reason = "provider_page_limit_reached"
+            next_page = 1
+            break
         if config.max_pages_per_request > 0 and pages_fetched >= config.max_pages_per_request:
             stop_reason = "max_pages_reached"
             next_page = page + 1
@@ -506,7 +523,14 @@ def _fetch_paginated_request(
         pages_fetched=pages_fetched,
         rows_fetched=len(rows),
         stop_reason=stop_reason,
-        cap_hit=stop_reason == "max_pages_reached",
+        cap_hit=(
+            stop_reason == "max_pages_reached"
+            or (
+                stop_reason == "provider_page_limit_reached"
+                and config.max_pages_per_request > 0
+                and pages_fetched >= config.max_pages_per_request
+            )
+        ),
         last_page_fetched=last_page_fetched,
         next_page=next_page,
         oldest_event_date=oldest_event_date,
