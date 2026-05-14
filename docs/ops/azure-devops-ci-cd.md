@@ -18,3 +18,14 @@ Jobs now use Azure Pipelines for quality, image release, and production deployme
 ## Evidence
 
 Release publishes `jobs-release/release-manifest.json`. Deploy publishes `jobs-deploy-evidence` with previous images, redacted rendered manifests, and deploy provenance.
+
+Deploy also stamps every production Container App Job with non-secret Azure resource tags used by System Status deployed-version monitoring:
+
+- `aa_repo=asset-allocation-jobs`
+- `aa_environment=prod`
+- `aa_source_sha` / `aa_release_source_sha`
+- `aa_image_digest`
+- `aa_release_pipeline`, `aa_release_run_id`, `aa_release_run_number`
+- `aa_deploy_pipeline`, `aa_deploy_run_id`, `aa_deploy_run_number`
+
+The live Azure tags are the source of truth for what version is deployed. Pipeline runs and deploy evidence artifacts are comparison evidence for operators and tests; they do not replace the live resource stamp.

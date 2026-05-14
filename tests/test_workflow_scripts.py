@@ -931,6 +931,53 @@ def test_render_and_apply_manifests_renders_env_and_uses_update_or_create(
     assert commands[1][3] == "create"
 
 
+def test_render_and_apply_manifests_stamps_job_provenance_tags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    (deploy_dir / "job_existing.yaml").write_text(
+        "name: bronze-market-job\ntags:\n  job-category: data-pipeline\n  job-key: market\n  job-role: load\n  trigger-owner: schedule\nimage: ${JOB_IMAGE}\n",
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: True)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: commands.append(list(command)))
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda command, text: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/jobs/bronze-market-job\n",
+    )
+
+    module.render_and_apply_manifests(
+        deploy_dir=deploy_dir,
+        rendered_dir=rendered_dir,
+        resource_group="rg",
+        environment={
+            "JOB_IMAGE": "registry/image@sha256:1234",
+            "IMAGE_DIGEST": "registry/image@sha256:1234",
+            "RELEASE_SOURCE_SHA": "420db20a1b1a5a3d70f26c8c23e2fa82a283ca82",
+            "RESOURCES_PIPELINE_JOBSRELEASE_RUNID": "1501",
+            "RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME": "jobs-release-20260514.1",
+            "BUILD_DEFINITIONNAME": "asset-allocation-jobs-deploy-prod",
+            "BUILD_BUILDID": "1502",
+            "BUILD_BUILDNUMBER": "jobs-deploy-prod-20260514.1",
+        },
+    )
+
+    tag_command = commands[-1]
+    assert tag_command[:3] == ["az", "tag", "update"]
+    assert "--operation" in tag_command
+    assert "Merge" in tag_command
+    assert "aa_repo=asset-allocation-jobs" in tag_command
+    assert "aa_source_sha=420db20a1b1a5a3d70f26c8c23e2fa82a283ca82" in tag_command
+    assert "aa_release_run_id=1501" in tag_command
+    assert "aa_deploy_run_id=1502" in tag_command
+
+
 def test_render_and_apply_manifests_assigns_and_verifies_user_assigned_identities(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1531,6 +1578,16 @@ def test_deploy_prod_workflow_uploads_only_redacted_manifests() -> None:
     publish_step = workflow_text[workflow_text.index("- publish: artifacts") :]
     assert "artifact: jobs-deploy-evidence" in publish_step
     assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts" in workflow_text
+
+
+def test_deploy_prod_workflow_exports_provenance_for_job_resource_tags() -> None:
+    workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
+
+    assert 'export RELEASE_PIPELINE_NAME="${RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME:-asset-allocation-jobs-release}"' in workflow_text
+    assert 'export RELEASE_RUN_ID="${RESOURCES_PIPELINE_JOBSRELEASE_RUNID:-}"' in workflow_text
+    assert 'export RELEASE_RUN_NUMBER="${RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME:-}"' in workflow_text
+    assert '"release_pipeline": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME")' in workflow_text
+    assert '"deploy_pipeline": os.environ.get("BUILD_DEFINITIONNAME") or "asset-allocation-jobs-deploy-prod"' in workflow_text
 
 
 def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_artifacts() -> None:

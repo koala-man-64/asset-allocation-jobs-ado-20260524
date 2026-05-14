@@ -24,6 +24,19 @@ DEFAULT_REPOSITORY_TAGS = {
     "RESOURCE_TAG_WORKLOAD": "asset-allocation-jobs",
     "RESOURCE_TAG_ENVIRONMENT": "prod",
 }
+PROVENANCE_TAG_ENV = {
+    "aa_source_sha": ("RELEASE_SOURCE_SHA", "BUILD_SOURCEVERSION"),
+    "aa_image_digest": ("IMAGE_DIGEST", "JOB_IMAGE"),
+    "aa_release_pipeline": (
+        "RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME",
+        "RELEASE_PIPELINE_NAME",
+    ),
+    "aa_release_run_id": ("RESOURCES_PIPELINE_JOBSRELEASE_RUNID", "RELEASE_RUN_ID"),
+    "aa_release_run_number": ("RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME", "RELEASE_RUN_NUMBER"),
+    "aa_deploy_pipeline": ("BUILD_DEFINITIONNAME",),
+    "aa_deploy_run_id": ("BUILD_BUILDID",),
+    "aa_deploy_run_number": ("BUILD_BUILDNUMBER",),
+}
 
 
 def parse_args() -> argparse.Namespace:
@@ -127,6 +140,70 @@ def render_environment(environment: dict[str, str]) -> dict[str, str]:
         resolved["RESOURCE_TAG_OWNER"] = owner or "asset-allocation"
 
     return resolved
+
+
+def _first_env_value(environment: dict[str, str], *names: str) -> str:
+    for name in names:
+        value = str(environment.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def deployment_provenance_tags(environment: dict[str, str]) -> tuple[str, ...]:
+    tags: list[str] = [
+        "aa_repo=asset-allocation-jobs",
+        f"aa_environment={_first_env_value(environment, 'RESOURCE_TAG_ENVIRONMENT') or 'prod'}",
+    ]
+    for tag_name, env_names in PROVENANCE_TAG_ENV.items():
+        value = _first_env_value(environment, *env_names)
+        if value:
+            tags.append(f"{tag_name}={value}")
+    return tuple(tags)
+
+
+def apply_job_provenance_tags(
+    *,
+    job_name: str,
+    resource_group: str,
+    environment: dict[str, str],
+) -> None:
+    tags = deployment_provenance_tags(environment)
+    if not any(tag.startswith("aa_source_sha=") for tag in tags):
+        return
+    resource_id = subprocess.check_output(
+        [
+            "az",
+            "containerapp",
+            "job",
+            "show",
+            "--name",
+            job_name,
+            "--resource-group",
+            resource_group,
+            "--query",
+            "id",
+            "-o",
+            "tsv",
+        ],
+        text=True,
+    ).strip()
+    if not resource_id:
+        raise SystemExit(f"{job_name}: Azure did not return a resource ID for provenance tagging.")
+    subprocess.check_call(
+        [
+            "az",
+            "tag",
+            "update",
+            "--resource-id",
+            resource_id,
+            "--operation",
+            "Merge",
+            "--tags",
+            *tags,
+            "--only-show-errors",
+        ]
+    )
 
 
 def _is_truthy(value: str | None) -> bool:
@@ -480,6 +557,11 @@ def render_and_apply_manifests(
             job_name=job_name,
             resource_group=resource_group,
             identity_resource_ids=user_assigned_identity_ids(rendered_payload),
+        )
+        apply_job_provenance_tags(
+            job_name=job_name,
+            resource_group=resource_group,
+            environment=resolved_environment,
         )
 
 
