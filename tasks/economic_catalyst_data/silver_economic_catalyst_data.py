@@ -33,6 +33,7 @@ from tasks.common.watermarks import (
 )
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
+from tasks.economic_catalyst_data.manifest import manifest_batch_paths
 from tasks.economic_catalyst_data.storage import (
     iter_json_batches,
     load_blob_infos,
@@ -202,9 +203,8 @@ def _latest_manifest_batch_paths(*, client, manifest_blobs: Sequence[dict[str, A
                 f"path={manifest_path} error={type(exc).__name__}: {exc}"
             )
             continue
-        batch_paths = payload.get("batchPaths") if isinstance(payload, dict) else None
-        if isinstance(batch_paths, list):
-            paths = [str(path).strip() for path in batch_paths if str(path).strip()]
+        if isinstance(payload, dict):
+            paths = manifest_batch_paths(payload)
             if paths:
                 return paths, manifest_path
     return [], None

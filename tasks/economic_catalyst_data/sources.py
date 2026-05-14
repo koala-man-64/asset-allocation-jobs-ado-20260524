@@ -16,6 +16,7 @@ from asset_allocation_runtime_common.market_data import core as mdc
 
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
+from tasks.economic_catalyst_data.manifest import content_hash_for_payload
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,10 @@ class RawSourceBatch:
     payload: Any
     metadata: dict[str, Any]
 
+    @property
+    def content_hash(self) -> str:
+        return content_hash_for_payload(self.payload, payload_format=self.payload_format)
+
     def to_payload(self) -> dict[str, Any]:
         return {
             "version": 1,
@@ -36,6 +41,7 @@ class RawSourceBatch:
             "fetched_at": self.fetched_at,
             "request_url": self.request_url,
             "payload_format": self.payload_format,
+            "content_hash": self.content_hash,
             "metadata": dict(self.metadata),
             "payload": self.payload,
         }

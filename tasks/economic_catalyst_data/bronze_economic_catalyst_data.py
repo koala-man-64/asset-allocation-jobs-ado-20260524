@@ -10,6 +10,7 @@ from tasks.common.job_status import resolve_job_run_status
 from tasks.common.watermarks import save_last_success
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
+from tasks.economic_catalyst_data.manifest import build_bronze_manifest_payload
 from tasks.economic_catalyst_data.postgres_sync import upsert_source_state
 from tasks.economic_catalyst_data.sources import RawSourceBatch, fetch_requested_sources, summarize_source_batches
 from tasks.economic_catalyst_data.storage import computed_at_iso, write_domain_artifact
@@ -37,23 +38,23 @@ def _persist_manifest(
     client: Any,
     run_id: str,
     batch_paths: list[str],
+    batches: Sequence[RawSourceBatch],
     warnings: list[str],
     failures: list[str],
     selected_sources: tuple[str, ...],
     poll_mode: str,
 ) -> dict[str, Any]:
-    payload = {
-        "version": 1,
-        "runId": run_id,
-        "layer": "bronze",
-        "domain": constants.DOMAIN_SLUG,
-        "updatedAt": computed_at_iso(),
-        "batchPaths": batch_paths,
-        "selectedSources": list(selected_sources),
-        "pollMode": poll_mode,
-        "warnings": list(warnings),
-        "failures": list(failures),
-    }
+    payload = build_bronze_manifest_payload(
+        run_id=run_id,
+        domain=constants.DOMAIN_SLUG,
+        updated_at=computed_at_iso(),
+        batch_paths=batch_paths,
+        batches=batches,
+        selected_sources=selected_sources,
+        poll_mode=poll_mode,
+        warnings=warnings,
+        failures=failures,
+    )
     mdc.save_json_content(payload, constants.bronze_manifest_path(run_id), client=client)
     return payload
 
@@ -162,6 +163,7 @@ def main() -> int:
         client=bronze_client,
         run_id=run_id,
         batch_paths=batch_paths,
+        batches=batches,
         warnings=warnings,
         failures=failures,
         selected_sources=selected_sources,

@@ -86,6 +86,43 @@ def test_missing_checkpoint_bootstraps_from_latest_manifest(monkeypatch) -> None
     assert mode == f"latest_manifest:{new_manifest}"
 
 
+def test_missing_checkpoint_bootstraps_from_manifest_batches_shape(monkeypatch) -> None:
+    manifest_path = "economic-catalyst/runs/new/manifest.json"
+    raw_path = "economic-catalyst/runs/new/raw/fred_releases/release_dates.json"
+    blobs = [
+        {"name": raw_path, "size": 20, "last_modified": datetime(2026, 5, 9, tzinfo=timezone.utc)},
+        {"name": manifest_path, "last_modified": datetime(2026, 5, 9, 0, 1, tzinfo=timezone.utc)},
+    ]
+
+    def _read(path, *, client=None, **_kwargs):
+        del client
+        assert path == manifest_path
+        payload = {
+            "batches": [
+                {
+                    "source": "fred_releases",
+                    "dataset": "release_dates",
+                    "contentHash": "abc123",
+                    "changed": True,
+                    "canonicalPath": raw_path,
+                }
+            ]
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    monkeypatch.setattr(silver.mdc, "read_raw_bytes", _read)
+
+    candidates, skipped, mode = silver._candidate_blob_infos(
+        client=_FakeBronzeClient(blobs),
+        watermarks={},
+        last_success=None,
+    )
+
+    assert [item["name"] for item in candidates] == [raw_path]
+    assert skipped == 0
+    assert mode == f"latest_manifest:{manifest_path}"
+
+
 def test_candidate_limits_fail_fast_without_force_rebuild(monkeypatch) -> None:
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BLOBS", "1")
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES", "10")
