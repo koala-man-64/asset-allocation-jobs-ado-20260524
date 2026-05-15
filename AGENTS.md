@@ -4,6 +4,8 @@
 
 Repo-local agents live under `.codex/skills`. Use that directory as the authoritative repo-local agent inventory for this repository.
 
+Current repo-local maintenance agents include `repoops-custodian`, an audit-first repository cleanup and maintenance skill for Git worktrees, branches, Azure DevOps PRs, branch policies, and pipeline definition hygiene.
+
 ## Cross-Repo Contract Routing
 
 When planning or reviewing work in this repo, treat shared cross-repo data contract changes as owned by the sibling repo `asset-allocation-contracts`.
