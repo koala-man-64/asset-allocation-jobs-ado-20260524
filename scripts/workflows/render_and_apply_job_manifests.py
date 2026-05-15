@@ -472,7 +472,7 @@ def reassert_job_runtime_settings(
 ) -> None:
     configuration = _configuration(rendered_payload)
     trigger_type = str(configuration.get("triggerType") or "").strip()
-    if not trigger_type:
+    if trigger_type.lower() != "schedule":
         return
 
     command = [
@@ -484,18 +484,15 @@ def reassert_job_runtime_settings(
         job_name,
         "--resource-group",
         resource_group,
-        "--trigger-type",
-        trigger_type,
     ]
     _append_cli_value(command, "--replica-retry-limit", configuration.get("replicaRetryLimit"))
     _append_cli_value(command, "--replica-timeout", configuration.get("replicaTimeout"))
 
     trigger_config = _trigger_config(configuration, trigger_type)
-    if trigger_type.lower() == "schedule":
-        cron_expression = str(trigger_config.get("cronExpression") or "").strip()
-        if not cron_expression:
-            raise SystemExit(f"{job_name}: scheduled job manifest is missing scheduleTriggerConfig.cronExpression.")
-        command.extend(["--cron-expression", cron_expression])
+    cron_expression = str(trigger_config.get("cronExpression") or "").strip()
+    if not cron_expression:
+        raise SystemExit(f"{job_name}: scheduled job manifest is missing scheduleTriggerConfig.cronExpression.")
+    command.extend(["--cron-expression", cron_expression])
 
     _append_cli_value(command, "--parallelism", trigger_config.get("parallelism"))
     _append_cli_value(command, "--replica-completion-count", trigger_config.get("replicaCompletionCount"))

@@ -977,7 +977,7 @@ def test_render_and_apply_manifests_reasserts_schedule_runtime_after_yaml_apply(
     assert "--yaml" in commands[0]
     runtime_command = commands[1]
     assert runtime_command[:4] == ["az", "containerapp", "job", "update"]
-    assert runtime_command[runtime_command.index("--trigger-type") + 1] == "Schedule"
+    assert "--trigger-type" not in runtime_command
     assert runtime_command[runtime_command.index("--cron-expression") + 1] == "0 */4 * * 1-5"
     assert runtime_command[runtime_command.index("--parallelism") + 1] == "1"
     assert runtime_command[runtime_command.index("--replica-completion-count") + 1] == "1"
@@ -985,7 +985,7 @@ def test_render_and_apply_manifests_reasserts_schedule_runtime_after_yaml_apply(
     assert runtime_command[runtime_command.index("--replica-timeout") + 1] == "14400"
 
 
-def test_render_and_apply_manifests_reasserts_manual_runtime_after_yaml_apply(
+def test_render_and_apply_manifests_leaves_manual_runtime_on_yaml_apply(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
@@ -1026,11 +1026,9 @@ def test_render_and_apply_manifests_reasserts_manual_runtime_after_yaml_apply(
         environment={},
     )
 
-    runtime_command = commands[1]
-    assert runtime_command[runtime_command.index("--trigger-type") + 1] == "Manual"
-    assert "--cron-expression" not in runtime_command
-    assert runtime_command[runtime_command.index("--parallelism") + 1] == "1"
-    assert runtime_command[runtime_command.index("--replica-completion-count") + 1] == "1"
+    assert len(commands) == 1
+    assert commands[0][3] == "update"
+    assert "--yaml" in commands[0]
 
 
 def test_render_and_apply_manifests_stamps_job_provenance_tags(
