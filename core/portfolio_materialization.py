@@ -205,6 +205,7 @@ _ATTRIBUTION_COLUMNS = (
     "drawdown_contribution",
     "turnover",
     "since_inception_return",
+    "regime_activation_json",
     "materialized_at",
 )
 
@@ -271,6 +272,7 @@ class PortfolioStrategyDependency:
     strategy_name: str
     strategy_version: int
     target_weight: float
+    regime_activation: dict[str, Any] | None
     run_id: str
     canonical_target_id: str | None
     canonical_fingerprint: str | None
@@ -377,12 +379,53 @@ def _allocation_target_weight_for_dependency(*, allocation: Any, portfolio_revis
     raise PortfolioMaterializationError(f"Unsupported portfolio allocationMode {revision_mode!r}.")
 
 
-def _target_weights_by_sleeve(*, portfolio_revision: Any, seed_nav: float) -> dict[str, float]:
+def _activation_decisions_by_sleeve(bundle: PortfolioMaterializationBundle) -> dict[str, dict[str, Any]]:
+    decisions: dict[str, dict[str, Any]] = {}
+    for item in bundle.regime_activation_decisions:
+        sleeve_id = _normalize_text(item.get("sleeveId"))
+        decision = item.get("decision")
+        if sleeve_id and isinstance(decision, dict):
+            decisions[sleeve_id] = dict(decision)
+    for dependency in bundle.strategy_dependencies:
+        activation = dependency.get("regimeActivation")
+        if not isinstance(activation, dict):
+            continue
+        sleeve_id = _normalize_text(activation.get("sleeveId"))
+        decision = activation.get("decision")
+        if sleeve_id and isinstance(decision, dict):
+            decisions[sleeve_id] = dict(decision)
+    return decisions
+
+
+def _regime_target_weight_multiplier(decision: Mapping[str, Any] | None, *, sleeve_id: str) -> float:
+    if not isinstance(decision, Mapping):
+        return 1.0
+    state = _normalize_text(decision.get("state"))
+    reason = _normalize_text(decision.get("reasonCode")) or "unknown"
+    if state == "unknown":
+        raise PortfolioMaterializationError(
+            f"Regime activation state is unknown for sleeve '{sleeve_id}' ({reason})."
+        )
+    if state != "inactive":
+        return 1.0
+    return float(decision.get("targetWeightMultiplier") or 0.0)
+
+
+def _target_weights_by_sleeve(
+    *,
+    portfolio_revision: Any,
+    seed_nav: float,
+    activation_decisions: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, float]:
     revision_mode = _allocation_mode(portfolio_revision)
     weights: dict[str, float] = {}
     if revision_mode == "percent":
         for allocation in _enabled_allocations(portfolio_revision):
-            weights[allocation.sleeveId] = _percent_target_weight(allocation)
+            multiplier = _regime_target_weight_multiplier(
+                (activation_decisions or {}).get(allocation.sleeveId),
+                sleeve_id=allocation.sleeveId,
+            )
+            weights[allocation.sleeveId] = _percent_target_weight(allocation) * multiplier
         return weights
 
     if revision_mode != "notional_base_ccy":
@@ -396,6 +439,11 @@ def _target_weights_by_sleeve(*, portfolio_revision: Any, seed_nav: float) -> di
     allocated = 0.0
     for allocation in _enabled_allocations(portfolio_revision):
         target_notional = _notional_target(allocation)
+        multiplier = _regime_target_weight_multiplier(
+            (activation_decisions or {}).get(allocation.sleeveId),
+            sleeve_id=allocation.sleeveId,
+        )
+        target_notional *= multiplier
         allocated += target_notional
         weights[allocation.sleeveId] = target_notional / seed_nav
 
@@ -726,6 +774,7 @@ def _load_latest_strategy_dependency(
     strategy_version: int,
     target_weight: float,
     required_as_of: date | None,
+    regime_activation: Mapping[str, Any] | None = None,
 ) -> PortfolioStrategyDependency:
     cur.execute(
         """
@@ -771,6 +820,7 @@ def _load_latest_strategy_dependency(
         strategy_name=strategy_name,
         strategy_version=strategy_version,
         target_weight=float(target_weight),
+        regime_activation=dict(regime_activation) if isinstance(regime_activation, Mapping) else None,
         run_id=run_id,
         canonical_target_id=_normalize_text(row[1]) or None,
         canonical_fingerprint=_normalize_text(row[2]) or None,
@@ -809,6 +859,7 @@ def _build_dependency_state(
                     dependency.completed_at.isoformat() if isinstance(dependency.completed_at, datetime) else None
                 ),
                 "asOf": dependency.latest_as_of.isoformat(),
+                "regimeActivation": dependency.regime_activation,
             }
             for dependency in dependencies
         ],
@@ -859,23 +910,31 @@ def _resolve_strategy_dependencies(
     if portfolio_revision is None:
         state = dict(bundle.dependency_state)
         return (), bundle.dependency_fingerprint, state
+    activation_decisions = _activation_decisions_by_sleeve(bundle)
     with connect(dsn) as conn:
         with conn.cursor() as cur:
             dependencies = []
             for allocation in portfolio_revision.allocations:
                 if not getattr(allocation, "enabled", True):
                     continue
+                activation_decision = activation_decisions.get(allocation.sleeveId)
+                target_weight = _allocation_target_weight_for_dependency(
+                    allocation=allocation,
+                    portfolio_revision=portfolio_revision,
+                )
+                target_weight *= _regime_target_weight_multiplier(
+                    activation_decision,
+                    sleeve_id=allocation.sleeveId,
+                )
                 dependencies.append(
                     _load_latest_strategy_dependency(
                         cur,
                         sleeve_id=allocation.sleeveId,
                         strategy_name=allocation.strategy.strategyName,
                         strategy_version=int(allocation.strategy.strategyVersion),
-                        target_weight=_allocation_target_weight_for_dependency(
-                            allocation=allocation,
-                            portfolio_revision=portfolio_revision,
-                        ),
+                        target_weight=target_weight,
                         required_as_of=bundle.as_of,
+                        regime_activation=activation_decision,
                     )
                 )
                 if heartbeat is not None:
@@ -1169,6 +1228,7 @@ def _compute_attribution(
                 drawdownContribution=(dependency.latest_drawdown or 0.0) * actual_weight,
                 turnover=dependency.latest_turnover,
                 sinceInceptionReturn=dependency.latest_cumulative_return,
+                regimeActivation=dependency.regime_activation,
             )
         )
     slices.sort(key=lambda item: item.marketValue, reverse=True)
@@ -1262,9 +1322,11 @@ def _compute_materialized_surfaces(
     target_weights_by_sleeve: dict[str, float] = {}
     residual_cash = 0.0
     if bundle.portfolio_revision is not None:
+        activation_decisions = _activation_decisions_by_sleeve(bundle)
         target_weights_by_sleeve = _target_weights_by_sleeve(
             portfolio_revision=bundle.portfolio_revision,
             seed_nav=seed_nav,
+            activation_decisions=activation_decisions,
         )
         for allocation in bundle.portfolio_revision.allocations:
             dependency = dependency_by_sleeve.get(allocation.sleeveId)
@@ -1441,6 +1503,11 @@ def _attribution_rows(
             "drawdown_contribution": slice_payload.drawdownContribution,
             "turnover": slice_payload.turnover,
             "since_inception_return": slice_payload.sinceInceptionReturn,
+            "regime_activation_json": (
+                slice_payload.regimeActivation.model_dump(mode="json")
+                if getattr(slice_payload.regimeActivation, "model_dump", None)
+                else slice_payload.regimeActivation
+            ),
             "materialized_at": materialized_at,
         }
         for slice_payload in attribution
@@ -1620,7 +1687,8 @@ class PortfolioServingRepository:
                         return_contribution,
                         drawdown_contribution,
                         turnover,
-                        since_inception_return
+                        since_inception_return,
+                        regime_activation_json
                     FROM core.portfolio_attribution
                     WHERE account_id = %s
                       AND as_of_date = %s
@@ -1645,6 +1713,7 @@ class PortfolioServingRepository:
                 drawdownContribution=float(row[11] or 0.0),
                 turnover=(float(row[12]) if row[12] is not None else None),
                 sinceInceptionReturn=(float(row[13]) if row[13] is not None else None),
+                regimeActivation=_parse_json(row[14], None),
             )
             for row in rows
         )

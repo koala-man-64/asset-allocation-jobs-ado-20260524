@@ -20,7 +20,11 @@ from asset_allocation_runtime_common.backtest_repository import BacktestReposito
 from asset_allocation_runtime_common.foundation.postgres import connect
 from asset_allocation_runtime_common.ranking_engine import service as ranking_service
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
-from asset_allocation_contracts.regime import DEFAULT_REGIME_MODEL_NAME, RegimePolicy
+from asset_allocation_runtime_common.domain.regime import (
+    DEFAULT_REGIME_MODEL_NAME,
+    RegimePolicy,
+    evaluate_regime_activation,
+)
 from asset_allocation_runtime_common.regime_repository import RegimeRepository
 from asset_allocation_runtime_common.ranking_repository import RankingRepository
 from asset_allocation_runtime_common.strategy_engine import StrategyConfig, UniverseDefinition
@@ -926,6 +930,41 @@ def _maybe_float(value: Any) -> float | None:
         return None
 
 
+def _record_policy_event(
+    policy_event_rows: list[dict[str, Any]],
+    *,
+    ts: datetime,
+    scope: str,
+    policy_type: str,
+    decision: str,
+    reason_code: str,
+    symbol: str | None = None,
+    position_id: str | None = None,
+    policy_id: str | None = None,
+    observed_value: float | None = None,
+    threshold_value: float | None = None,
+    action: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    policy_event_rows.append(
+        {
+            "event_seq": len(policy_event_rows) + 1,
+            "bar_ts": ts.isoformat(),
+            "scope": scope,
+            "policy_type": policy_type,
+            "decision": decision,
+            "reason_code": reason_code,
+            "symbol": symbol,
+            "position_id": position_id,
+            "policy_id": policy_id,
+            "observed_value": observed_value,
+            "threshold_value": threshold_value,
+            "action": action,
+            "details": details or {},
+        }
+    )
+
+
 def _target_quantities_for_pending_targets(
     pending_targets: dict[str, RebalanceTarget],
     *,
@@ -1244,18 +1283,20 @@ def _resolve_regime_revision(
     resolved_name = str(regime_model_name or policy.modelName or DEFAULT_REGIME_MODEL_NAME).strip()
     if not resolved_name:
         resolved_name = DEFAULT_REGIME_MODEL_NAME
-    if resolved_name == DEFAULT_REGIME_MODEL_NAME and getattr(policy, "mode", None) != "observe_only":
-        raise ValueError("default-regime requires regimePolicy.mode='observe_only'.")
+    mode = str(getattr(policy, "mode", "observe_only") or "observe_only").strip() or "observe_only"
+    if mode not in {"observe_only", "activation_gate"}:
+        raise ValueError(f"Unsupported regimePolicy.mode={mode!r}.")
 
     repo = RegimeRepository(dsn)
+    resolved_version = regime_model_version if regime_model_version is not None else getattr(policy, "modelVersion", None)
     revision = (
-        repo.get_regime_model_revision(resolved_name, version=regime_model_version)
-        if regime_model_version is not None
+        repo.get_regime_model_revision(resolved_name, version=resolved_version)
+        if resolved_version is not None
         else repo.get_active_regime_model_revision(resolved_name)
     )
     if not revision:
-        if regime_model_version is not None:
-            raise ValueError(f"Regime model '{resolved_name}' version '{regime_model_version}' not found.")
+        if resolved_version is not None:
+            raise ValueError(f"Regime model '{resolved_name}' version '{resolved_version}' not found.")
         raise ValueError(f"Regime model '{resolved_name}' does not have an active revision.")
     return resolved_name, int(revision["version"]), dict(revision.get("config") or {})
 
@@ -1466,9 +1507,6 @@ def _regime_context_for_session(
     signals = list(regime_row.get("signals") or [])
     halt_flag = bool(regime_row.get("halt_flag"))
     halt_reason = regime_row.get("halt_reason")
-    mode = str(getattr(policy, "mode", "observe_only") or "observe_only").strip() or "observe_only"
-    if mode != "observe_only":
-        raise ValueError(f"Unsupported regime policy mode '{mode}'.")
     regime_code = primary_regime
     regime_status = "confirmed" if primary_regime else "unclassified"
 
@@ -1487,6 +1525,53 @@ def _regime_context_for_session(
         "active_regimes": active_regimes,
         "signals": signals,
     }
+
+
+def _decision_payload(decision: Any) -> dict[str, Any]:
+    dump = getattr(decision, "model_dump", None)
+    if callable(dump):
+        return dict(dump(mode="json"))
+    if isinstance(decision, dict):
+        return dict(decision)
+    return {}
+
+
+def _record_regime_activation_decision(
+    policy_event_rows: list[dict[str, Any]],
+    *,
+    ts: datetime,
+    decision: dict[str, Any],
+) -> None:
+    _record_policy_event(
+        policy_event_rows,
+        ts=ts,
+        scope="strategy",
+        policy_type="regime",
+        decision="blocked" if decision.get("state") == "unknown" else "applied",
+        reason_code=str(decision.get("reasonCode") or "unknown"),
+        observed_value=float(decision.get("targetWeightMultiplier") or 0.0),
+        threshold_value=None,
+        action=str(decision.get("inactiveAction") or "none"),
+        details=decision,
+    )
+
+
+def _regime_activation_multiplier(
+    policy: RegimePolicy | None,
+    regime_row: dict[str, Any] | None,
+    *,
+    current_ts: datetime,
+    policy_event_rows: list[dict[str, Any]],
+) -> float:
+    if policy is None or str(getattr(policy, "mode", "observe_only") or "observe_only") != "activation_gate":
+        return 1.0
+    decision = _decision_payload(evaluate_regime_activation(policy, regime_row))
+    _record_regime_activation_decision(policy_event_rows, ts=current_ts, decision=decision)
+    if decision.get("state") == "unknown":
+        raise ValueError(
+            "Regime activation gate could not evaluate because gold-regime output is missing or incomplete."
+        )
+    return float(decision.get("targetWeightMultiplier") if decision.get("targetWeightMultiplier") is not None else 1.0)
 
 
 def _execute_trade(
@@ -1919,11 +2004,17 @@ def execute_backtest_run(
                 }
             )
             if not first_signal_computed:
+                target_multiplier = _regime_activation_multiplier(
+                    definition.strategy_config.regimePolicy,
+                    regime_row,
+                    current_ts=current_ts,
+                    policy_event_rows=policy_event_rows,
+                )
                 initial_ranking = _score_snapshot(
                     snapshot,
                     definition=definition,
                     rebalance_ts=current_ts,
-                    target_weight_multiplier=1.0,
+                    target_weight_multiplier=target_multiplier,
                 )
                 initial_ranking_records = initial_ranking.to_dict("records")
                 selection_trace_rows.extend(initial_ranking_records)
@@ -2246,11 +2337,17 @@ def execute_backtest_run(
                 )
 
             if index < len(session_schedule) - 1:
+                target_multiplier = _regime_activation_multiplier(
+                    definition.strategy_config.regimePolicy,
+                    regime_row,
+                    current_ts=current_ts,
+                    policy_event_rows=policy_event_rows,
+                )
                 ranking = _score_snapshot(
                     snapshot,
                     definition=definition,
                     rebalance_ts=current_ts,
-                    target_weight_multiplier=1.0,
+                    target_weight_multiplier=target_multiplier,
                 )
                 ranking_records = ranking.to_dict("records")
                 selection_trace_rows.extend(ranking_records)

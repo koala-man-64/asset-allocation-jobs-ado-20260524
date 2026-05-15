@@ -52,6 +52,7 @@ class PortfolioMaterializationBundle:
     as_of: date | None = None
     claim_token: str | None = None
     strategy_dependencies: tuple[dict[str, Any], ...] = ()
+    regime_activation_decisions: tuple[dict[str, Any], ...] = ()
 
 
 class PortfolioMaterializationRepository:
@@ -105,6 +106,7 @@ class PortfolioMaterializationRepository:
         alerts = payload.get("alerts")
         freshness = payload.get("freshness")
         strategy_dependencies = payload.get("strategyDependencies")
+        regime_activation_decisions = payload.get("regimeActivationDecisions")
         dependency_state = payload.get("dependencyState")
 
         return PortfolioMaterializationBundle(
@@ -147,6 +149,11 @@ class PortfolioMaterializationRepository:
             strategy_dependencies=tuple(
                 item
                 for item in (strategy_dependencies if isinstance(strategy_dependencies, list) else [])
+                if isinstance(item, dict)
+            ),
+            regime_activation_decisions=tuple(
+                item
+                for item in (regime_activation_decisions if isinstance(regime_activation_decisions, list) else [])
                 if isinstance(item, dict)
             ),
         )

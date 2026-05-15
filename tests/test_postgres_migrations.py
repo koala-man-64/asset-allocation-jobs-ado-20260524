@@ -435,3 +435,19 @@ def test_gold_market_contract_reconcile_migration_adds_required_columns() -> Non
 
     assert "CREATE OR REPLACE VIEW gold.market_data_by_date AS" in text
     assert "SELECT * FROM gold.market_data;" in text
+
+
+def test_portfolio_regime_activation_gate_migration_adds_attribution_decision_json() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0044_portfolio_regime_activation_gate.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    assert "ALTER TABLE IF EXISTS core.portfolio_attribution" in text
+    assert "ADD COLUMN IF NOT EXISTS regime_activation_json JSONB" in text

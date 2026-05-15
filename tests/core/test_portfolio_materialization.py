@@ -181,6 +181,7 @@ class _ServingCursor:
                     -0.02,
                     0.01,
                     0.10,
+                    None,
                 )
             ]
         if "FROM core.portfolio_history" in self.last_sql:
@@ -318,6 +319,7 @@ def _dependency(
     latest_period_return: float = 0.1,
     latest_cumulative_return: float = 0.1,
     latest_drawdown: float = -0.02,
+    regime_activation: dict[str, Any] | None = None,
 ) -> PortfolioStrategyDependency:
     history = (
         PortfolioStrategyHistorySample(
@@ -352,6 +354,7 @@ def _dependency(
         strategy_name=strategy_name,
         strategy_version=strategy_version,
         target_weight=target_weight,
+        regime_activation=regime_activation,
         run_id=run_id,
         canonical_target_id="target-1",
         canonical_fingerprint="canonical-fp-1",
@@ -574,6 +577,82 @@ def test_notional_allocations_fail_when_seed_capital_is_too_small() -> None:
                     target_weight=0.2,
                 ),
             ),
+        )
+
+
+def test_regime_activation_gate_sets_inactive_sleeve_target_to_zero() -> None:
+    base = _build_bundle()
+    inactive_decision = {
+        "state": "inactive",
+        "reasonCode": "blocked_regime",
+        "inactiveAction": "target_zero",
+        "targetWeightMultiplier": 0.0,
+        "modelName": "default-regime",
+        "modelVersion": 3,
+        "activeRegimes": ["liquidity_stress"],
+        "haltFlag": False,
+    }
+    bundle = PortfolioMaterializationBundle(
+        account=base.account,
+        account_revision=base.account_revision,
+        active_assignment=base.active_assignment,
+        portfolio=base.portfolio,
+        portfolio_revision=base.portfolio_revision,
+        ledger_events=base.ledger_events,
+        alerts=base.alerts,
+        freshness=base.freshness,
+        dependency_fingerprint=base.dependency_fingerprint,
+        dependency_state=base.dependency_state,
+        as_of=base.as_of,
+        regime_activation_decisions=(
+            {"sleeveId": "sleeve-1", "strategyName": "alpha", "strategyVersion": 3, "decision": inactive_decision},
+        ),
+    )
+
+    result = _compute_materialized_surfaces(
+        bundle=bundle,
+        dependencies=(_dependency(regime_activation=inactive_decision),),
+    )
+
+    assert result.attribution[0].targetWeight == pytest.approx(0.0)
+    assert result.attribution[0].marketValue == pytest.approx(0.0)
+    assert result.attribution[0].regimeActivation is not None
+    assert result.attribution[0].regimeActivation.state == "inactive"
+
+
+def test_regime_activation_gate_blocks_unknown_state() -> None:
+    base = _build_bundle()
+    unknown_decision = {
+        "state": "unknown",
+        "reasonCode": "missing_regime_snapshot",
+        "inactiveAction": "target_zero",
+        "targetWeightMultiplier": 1.0,
+        "modelName": "default-regime",
+        "modelVersion": 3,
+        "activeRegimes": [],
+        "haltFlag": False,
+    }
+    bundle = PortfolioMaterializationBundle(
+        account=base.account,
+        account_revision=base.account_revision,
+        active_assignment=base.active_assignment,
+        portfolio=base.portfolio,
+        portfolio_revision=base.portfolio_revision,
+        ledger_events=base.ledger_events,
+        alerts=base.alerts,
+        freshness=base.freshness,
+        dependency_fingerprint=base.dependency_fingerprint,
+        dependency_state=base.dependency_state,
+        as_of=base.as_of,
+        regime_activation_decisions=(
+            {"sleeveId": "sleeve-1", "strategyName": "alpha", "strategyVersion": 3, "decision": unknown_decision},
+        ),
+    )
+
+    with pytest.raises(PortfolioMaterializationError, match="Regime activation state is unknown"):
+        _compute_materialized_surfaces(
+            bundle=bundle,
+            dependencies=(_dependency(regime_activation=unknown_decision),),
         )
 
 
