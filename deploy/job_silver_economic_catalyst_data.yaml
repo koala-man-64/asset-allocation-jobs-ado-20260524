@@ -71,6 +71,10 @@ properties:
         value: ${AZURE_CONTAINER_COMMON}
       - name: AZURE_FOLDER_ECONOMIC_CATALYST
         value: ${AZURE_FOLDER_ECONOMIC_CATALYST}
+      - name: SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN
+        value: ${SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN}
+      - name: SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES
+        value: ${SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES}
       image: ${JOB_IMAGE}
       imageType: ContainerImage
       name: silver-economic-catalyst-job

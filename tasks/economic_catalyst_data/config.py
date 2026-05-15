@@ -28,6 +28,27 @@ def _env_int(name: str, default: int) -> int:
         return int(default)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _strip(os.environ.get(name))
+    if not raw:
+        return bool(default)
+    return raw.lower() in {"1", "true", "t", "yes", "y", "on"}
+
+
+def _env_datetime(name: str, default: str = "") -> datetime | None:
+    raw = _strip(os.environ.get(name))
+    text = raw or _strip(default)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except Exception as exc:
+        raise ValueError(f"{name} must be a YYYY-MM-DD date or ISO-8601 datetime.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _env_float(name: str, default: float) -> float:
     raw = _strip(os.environ.get(name))
     if not raw:
@@ -130,6 +151,10 @@ class EconomicCatalystConfig:
     headline_lookback_days: int
     future_schedule_days: int
     general_poll_minutes: int
+    job_mode: str
+    backfill_start_at: datetime | None
+    backfill_end_at: datetime | None
+    backfill_window_days: int
     fred_api_key: str
     alpha_vantage_api_key: str
     alpha_vantage_circuit_failure_threshold: int
@@ -153,6 +178,15 @@ class EconomicCatalystConfig:
 
     @staticmethod
     def from_env() -> "EconomicCatalystConfig":
+        job_mode = _env_text("ECONOMIC_CATALYST_JOB_MODE", "incremental").lower()
+        if job_mode not in {"incremental", "historical_backfill"}:
+            raise ValueError("ECONOMIC_CATALYST_JOB_MODE must be one of: incremental, historical_backfill.")
+        backfill_start_at = _env_datetime("ECONOMIC_CATALYST_BACKFILL_START_DATE")
+        if backfill_start_at is None and job_mode == "historical_backfill":
+            backfill_start_at = _env_datetime("BACKFILL_START_DATE")
+        backfill_end_at = _env_datetime("ECONOMIC_CATALYST_BACKFILL_END_DATE")
+        if backfill_start_at is not None and backfill_end_at is not None and backfill_end_at < backfill_start_at:
+            raise ValueError("ECONOMIC_CATALYST_BACKFILL_END_DATE must be on or after the backfill start date.")
         nasdaq_table_configs = tuple(
             NasdaqTableConfig.from_dict(item)
             for item in _json_list(os.environ.get("ECONOMIC_CATALYST_NASDAQ_TABLES", ""))
@@ -171,6 +205,10 @@ class EconomicCatalystConfig:
             headline_lookback_days=_env_int("ECONOMIC_CATALYST_HEADLINE_CORRECTION_LOOKBACK_DAYS", 14),
             future_schedule_days=_env_int("ECONOMIC_CATALYST_FUTURE_SCHEDULE_DAYS", 180),
             general_poll_minutes=_env_int("ECONOMIC_CATALYST_GENERAL_POLL_MINUTES", 15),
+            job_mode=job_mode,
+            backfill_start_at=backfill_start_at,
+            backfill_end_at=backfill_end_at,
+            backfill_window_days=max(1, _env_int("ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS", 31)),
             fred_api_key=_env_text("FRED_API_KEY"),
             alpha_vantage_api_key=_env_text("ALPHA_VANTAGE_API_KEY"),
             alpha_vantage_circuit_failure_threshold=max(1, _env_int("ALPHA_VANTAGE_CIRCUIT_FAILURE_THRESHOLD", 3)),
@@ -263,12 +301,24 @@ class EconomicCatalystConfig:
 
     def structured_window_start(self, *, now: datetime | None = None) -> datetime:
         anchor = now or datetime.now(timezone.utc)
+        if self.job_mode == "historical_backfill" and self.backfill_start_at is not None:
+            return self.backfill_start_at
         return anchor - timedelta(days=max(self.structured_lookback_days, 1))
 
     def headline_window_start(self, *, now: datetime | None = None) -> datetime:
         anchor = now or datetime.now(timezone.utc)
+        if self.job_mode == "historical_backfill" and self.backfill_start_at is not None:
+            return self.backfill_start_at
         return anchor - timedelta(days=max(self.headline_lookback_days, 1))
+
+    def headline_window_end(self, *, now: datetime | None = None) -> datetime:
+        anchor = now or datetime.now(timezone.utc)
+        if self.job_mode == "historical_backfill" and self.backfill_end_at is not None:
+            return min(self.backfill_end_at, anchor)
+        return anchor
 
     def future_window_end(self, *, now: datetime | None = None) -> datetime:
         anchor = now or datetime.now(timezone.utc)
+        if self.job_mode == "historical_backfill" and self.backfill_end_at is not None:
+            return self.backfill_end_at
         return anchor + timedelta(days=max(self.future_schedule_days, 1))

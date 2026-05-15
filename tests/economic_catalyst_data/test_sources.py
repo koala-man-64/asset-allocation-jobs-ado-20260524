@@ -15,6 +15,10 @@ def _config(
     massive_api_key: str = "massive",
     nasdaq_api_key: str = "nasdaq",
     nasdaq_tables: tuple[NasdaqTableConfig, ...] | None = None,
+    job_mode: str = "incremental",
+    backfill_start_at: datetime | None = None,
+    backfill_end_at: datetime | None = None,
+    backfill_window_days: int = 31,
 ) -> EconomicCatalystConfig:
     return EconomicCatalystConfig(
         bronze_container="bronze",
@@ -24,6 +28,10 @@ def _config(
         headline_lookback_days=14,
         future_schedule_days=180,
         general_poll_minutes=15,
+        job_mode=job_mode,
+        backfill_start_at=backfill_start_at,
+        backfill_end_at=backfill_end_at,
+        backfill_window_days=backfill_window_days,
         fred_api_key=fred_api_key,
         alpha_vantage_api_key="",
         alpha_vantage_circuit_failure_threshold=3,
@@ -217,3 +225,67 @@ def test_economic_catalyst_sources_ignore_allow_list_envs(monkeypatch) -> None:
         "boj_release_schedule",
         "treasury_auction_schedule",
     )
+
+
+def test_economic_catalyst_backfill_mode_uses_explicit_source_windows(monkeypatch) -> None:
+    monkeypatch.setenv("ECONOMIC_CATALYST_JOB_MODE", "historical_backfill")
+    monkeypatch.setenv("ECONOMIC_CATALYST_BACKFILL_START_DATE", "2024-01-01")
+    monkeypatch.setenv("ECONOMIC_CATALYST_BACKFILL_END_DATE", "2024-03-01")
+    monkeypatch.setenv("ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS", "14")
+    monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
+
+    config = EconomicCatalystConfig.from_env()
+    now = datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc)
+
+    assert config.job_mode == "historical_backfill"
+    assert config.backfill_window_days == 14
+    assert config.structured_window_start(now=now) == datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert config.headline_window_start(now=now) == datetime(2024, 1, 1, tzinfo=timezone.utc)
+    assert config.future_window_end(now=now) == datetime(2024, 3, 1, tzinfo=timezone.utc)
+    assert config.headline_window_end(now=now) == datetime(2024, 3, 1, tzinfo=timezone.utc)
+
+
+def test_fred_release_batches_paginates_wide_backfill_ranges(monkeypatch) -> None:
+    captured_offsets: list[int] = []
+
+    def _request_json(_client, _url, *, headers=None, params=None):
+        del headers
+        captured_offsets.append(int(params["offset"]))
+        if params["offset"] == 0:
+            return {"count": 1001, "release_dates": [{"release_id": index} for index in range(1000)]}
+        return {"count": 1001, "release_dates": [{"release_id": 1000}]}
+
+    monkeypatch.setattr(source_module, "_request_json", _request_json)
+    config = _config(
+        fred_api_key="fred",
+        job_mode="historical_backfill",
+        backfill_start_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        backfill_end_at=datetime(2024, 12, 31, tzinfo=timezone.utc),
+    )
+
+    batches = source_module._fred_release_batches(config, now=datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc))
+
+    assert captured_offsets == [0, 1000]
+    assert [batch.dataset_name for batch in batches] == ["release_dates", "release_dates_offset_1000"]
+    assert all(batch.metadata["window_start"] == "2024-01-01" for batch in batches)
+    assert all(batch.metadata["window_end"] == "2024-12-31" for batch in batches)
+
+
+def test_headline_backfill_windows_split_large_ranges() -> None:
+    config = _config(
+        job_mode="historical_backfill",
+        backfill_start_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        backfill_end_at=datetime(2024, 2, 15, tzinfo=timezone.utc),
+        backfill_window_days=31,
+    )
+
+    windows = source_module._query_windows(
+        config,
+        start=config.headline_window_start(now=datetime(2026, 5, 15, tzinfo=timezone.utc)),
+        end=config.headline_window_end(now=datetime(2026, 5, 15, tzinfo=timezone.utc)),
+    )
+
+    assert windows == [
+        (datetime(2024, 1, 1, tzinfo=timezone.utc), datetime(2024, 2, 1, tzinfo=timezone.utc)),
+        (datetime(2024, 2, 1, tzinfo=timezone.utc), datetime(2024, 2, 15, tzinfo=timezone.utc)),
+    ]

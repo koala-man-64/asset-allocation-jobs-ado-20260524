@@ -20,6 +20,10 @@ def _config() -> EconomicCatalystConfig:
         headline_lookback_days=14,
         future_schedule_days=180,
         general_poll_minutes=30,
+        job_mode="incremental",
+        backfill_start_at=None,
+        backfill_end_at=None,
+        backfill_window_days=31,
         fred_api_key="fred",
         alpha_vantage_api_key="av",
         alpha_vantage_circuit_failure_threshold=3,
@@ -182,6 +186,39 @@ def test_candidate_source_counts_group_by_bronze_raw_source() -> None:
     assert silver._candidate_source_bytes(blobs) == {"fred_releases": 30, "nasdaq_tables": 30}
 
 
+def test_select_run_candidate_blobs_orders_by_source_priority_and_bounds() -> None:
+    blobs = [
+        {
+            "name": "economic-catalyst/runs/run-1/raw/alpha_vantage_news/news.json",
+            "size": 10,
+            "last_modified": datetime(2026, 5, 1, tzinfo=timezone.utc),
+        },
+        {
+            "name": "economic-catalyst/runs/run-2/raw/nasdaq_tables/macro.json",
+            "size": 10,
+            "last_modified": datetime(2026, 5, 2, tzinfo=timezone.utc),
+        },
+        {
+            "name": "economic-catalyst/runs/run-3/raw/fred_releases/release_dates.json",
+            "size": 10,
+            "last_modified": datetime(2026, 5, 3, tzinfo=timezone.utc),
+        },
+    ]
+
+    selected, remaining, selected_bytes = silver._select_run_candidate_blobs(
+        blobs,
+        max_blobs_per_run=2,
+        max_bytes_per_run=100,
+    )
+
+    assert [item["name"] for item in selected] == [
+        "economic-catalyst/runs/run-3/raw/fred_releases/release_dates.json",
+        "economic-catalyst/runs/run-2/raw/nasdaq_tables/macro.json",
+    ]
+    assert remaining == 1
+    assert selected_bytes == 20
+
+
 def test_iter_json_batches_yields_valid_payloads_and_logs_failures(monkeypatch) -> None:
     errors: list[str] = []
 
@@ -313,6 +350,121 @@ def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
     assert saved_success["metadata"]["parsed_blob_count"] == 1
     assert saved_success["metadata"]["candidate_blob_count"] == 2
     assert artifact_metadata["parsedBlobCount"] == 1
+
+
+def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> None:
+    bronze_client = object()
+    silver_client = object()
+    candidate_blobs = [
+        {
+            "name": "economic-catalyst/runs/new/raw/alpha_vantage_news/news.json",
+            "etag": "alpha",
+            "last_modified": datetime(2026, 5, 9, 0, 0, tzinfo=timezone.utc),
+            "size": 8,
+        },
+        {
+            "name": "economic-catalyst/runs/new/raw/nasdaq_tables/macro.json",
+            "etag": "nasdaq",
+            "last_modified": datetime(2026, 5, 9, 0, 1, tzinfo=timezone.utc),
+            "size": 8,
+        },
+        {
+            "name": "economic-catalyst/runs/new/raw/fred_releases/release_dates.json",
+            "etag": "fred",
+            "last_modified": datetime(2026, 5, 9, 0, 2, tzinfo=timezone.utc),
+            "size": 8,
+        },
+    ]
+    read_blob_names: list[str] = []
+    saved_success: list[dict[str, object]] = []
+    artifact_metadata: dict[str, object] = {}
+
+    monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN", "1")
+    monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(silver.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(silver.EconomicCatalystConfig, "from_env", staticmethod(_config))
+    monkeypatch.setattr(
+        silver.mdc,
+        "get_storage_client",
+        lambda container: bronze_client if container == "bronze" else silver_client,
+    )
+    monkeypatch.setattr(silver, "load_watermarks", lambda _key: {})
+    monkeypatch.setattr(silver, "load_last_success", lambda _key: datetime(2026, 5, 8, tzinfo=timezone.utc))
+    monkeypatch.setattr(
+        silver,
+        "_candidate_blob_infos",
+        lambda **_kwargs: (list(candidate_blobs), 0, "watermark"),
+    )
+    monkeypatch.setattr(silver, "processed_state_enabled", lambda: False)
+
+    def _iter_json(*, client, blob_infos):
+        del client
+        for blob in blob_infos:
+            read_blob_names.append(str(blob["name"]))
+            yield {
+                "__source_blob_name": blob["name"],
+                "source_name": "fred_releases",
+                "dataset_name": "release_dates",
+                "payload": {"release_dates": []},
+            }
+
+    monkeypatch.setattr(silver, "iter_json_batches", _iter_json)
+    monkeypatch.setattr(
+        silver,
+        "load_parquet_snapshot",
+        lambda *, client, path, columns: pd.DataFrame(columns=list(columns)),
+    )
+    monkeypatch.setattr(
+        silver,
+        "parse_raw_batches_to_source_frames",
+        lambda batches: (
+            pd.DataFrame([{"source_record_id": "event-1"}]),
+            pd.DataFrame(columns=["source_record_id"]),
+            pd.DataFrame(columns=["source_name"]),
+        ),
+    )
+    monkeypatch.setattr(
+        silver,
+        "dedupe_source_frames",
+        lambda **kwargs: (
+            kwargs["new_source_events"],
+            kwargs["new_source_headlines"],
+            kwargs["new_quarantine"],
+        ),
+    )
+    monkeypatch.setattr(
+        silver,
+        "canonicalize_source_state",
+        lambda **_kwargs: {
+            "events": pd.DataFrame([{"event_id": "event-1"}]),
+            "event_versions": pd.DataFrame(),
+            "headlines": pd.DataFrame(),
+            "headline_versions": pd.DataFrame(),
+            "mentions": pd.DataFrame(),
+            "quarantine": pd.DataFrame(),
+        },
+    )
+    monkeypatch.setattr(silver, "write_parquet_snapshot", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        silver,
+        "write_domain_artifact",
+        lambda **kwargs: artifact_metadata.update(kwargs["extra_metadata"]) or {},
+    )
+    monkeypatch.setattr(silver, "save_watermarks", lambda _key, _items: None)
+    monkeypatch.setattr(
+        silver,
+        "save_last_success",
+        lambda key, when=None, metadata=None: saved_success.append({"key": key, "metadata": dict(metadata or {})}),
+    )
+
+    assert silver.main() == 0
+    assert read_blob_names == ["economic-catalyst/runs/new/raw/fred_releases/release_dates.json"]
+    assert saved_success[-1]["metadata"]["candidate_blob_count"] == 1
+    assert saved_success[-1]["metadata"]["total_candidate_blob_count"] == 3
+    assert saved_success[-1]["metadata"]["remaining_candidate_blob_count"] == 2
+    assert artifact_metadata["candidateBlobCount"] == 1
+    assert artifact_metadata["totalCandidateBlobCount"] == 3
+    assert artifact_metadata["remainingCandidateBlobCount"] == 2
 
 
 def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:

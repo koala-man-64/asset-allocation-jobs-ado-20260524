@@ -4,7 +4,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
 
 import httpx
@@ -160,6 +160,30 @@ def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _query_windows(
+    config: EconomicCatalystConfig,
+    *,
+    start: datetime,
+    end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    if config.job_mode != "historical_backfill" or start >= end:
+        return [(start, end)]
+    windows: list[tuple[datetime, datetime]] = []
+    cursor = start
+    window_delta = timedelta(days=max(int(config.backfill_window_days), 1))
+    while cursor < end:
+        window_end = min(cursor + window_delta, end)
+        windows.append((cursor, window_end))
+        cursor = window_end
+    return windows or [(start, end)]
+
+
+def _windowed_dataset_name(base_name: str, *, index: int, start: datetime, end: datetime, total: int) -> str:
+    if total <= 1:
+        return base_name
+    return f"{base_name}_{index:03d}_{start.strftime('%Y%m%d')}_{end.strftime('%Y%m%d')}"
+
+
 def _http_client(timeout_seconds: float) -> httpx.Client:
     return httpx.Client(timeout=httpx.Timeout(timeout_seconds), follow_redirects=True, trust_env=False)
 
@@ -241,22 +265,56 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
     if not config.fred_api_key:
         return []
     url = "https://api.stlouisfed.org/fred/releases/dates"
-    payload = _request_json(
-        _http_client(config.http_timeout_seconds),
-        url,
-        params={
-            "api_key": config.fred_api_key,
-            "file_type": "json",
-            "realtime_start": config.structured_window_start(now=now).date().isoformat(),
-            "realtime_end": config.future_window_end(now=now).date().isoformat(),
-            "include_release_dates_with_no_data": "true",
-            "limit": 1000,
-            "sort_order": "asc",
-        },
-    )
-    return [
-        _json_batch(source_name="fred_releases", dataset_name="release_dates", url=url, payload=payload, fetched_at=now)
-    ]
+    client = _http_client(config.http_timeout_seconds)
+    start_date = config.structured_window_start(now=now).date().isoformat()
+    end_date = config.future_window_end(now=now).date().isoformat()
+    limit = 1000
+    offset = 0
+    batches: list[RawSourceBatch] = []
+    while True:
+        payload = _request_json(
+            client,
+            url,
+            params={
+                "api_key": config.fred_api_key,
+                "file_type": "json",
+                "realtime_start": start_date,
+                "realtime_end": end_date,
+                "include_release_dates_with_no_data": "true",
+                "limit": limit,
+                "offset": offset,
+                "sort_order": "asc",
+            },
+        )
+        rows = payload.get("release_dates") if isinstance(payload, dict) else None
+        row_count = len(rows) if isinstance(rows, list) else 0
+        total_count = None
+        if isinstance(payload, dict):
+            try:
+                total_count = int(payload.get("count"))
+            except (TypeError, ValueError):
+                total_count = None
+        batches.append(
+            _json_batch(
+                source_name="fred_releases",
+                dataset_name="release_dates" if offset == 0 else f"release_dates_offset_{offset}",
+                url=url,
+                payload=payload,
+                fetched_at=now,
+                metadata={
+                    "window_start": start_date,
+                    "window_end": end_date,
+                    "limit": limit,
+                    "offset": offset,
+                },
+            )
+        )
+        if row_count < limit:
+            break
+        offset += limit
+        if total_count is not None and offset >= total_count:
+            break
+    return batches
 
 
 def _bls_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
@@ -407,69 +465,116 @@ def _alpha_vantage_news_batches(config: EconomicCatalystConfig, *, now: datetime
             circuit_breaker_open_seconds=config.alpha_vantage_circuit_open_seconds,
         )
     )
+    start = config.headline_window_start(now=now)
+    end = config.headline_window_end(now=now)
+    windows = _query_windows(config, start=start, end=end)
+    batches: list[RawSourceBatch] = []
     try:
-        payload = client.fetch(
-            "NEWS_SENTIMENT",
-            None,
-            topics=config.alpha_vantage_news_topics,
-            time_from=config.headline_window_start(now=now).strftime("%Y%m%dT%H%M"),
-            sort="LATEST",
-            limit=1000,
-        )
+        for index, (window_start, window_end) in enumerate(windows, start=1):
+            payload = client.fetch(
+                "NEWS_SENTIMENT",
+                None,
+                topics=config.alpha_vantage_news_topics,
+                time_from=window_start.strftime("%Y%m%dT%H%M"),
+                time_to=window_end.strftime("%Y%m%dT%H%M"),
+                sort="LATEST",
+                limit=1000,
+            )
+            batches.append(
+                _json_batch(
+                    source_name="alpha_vantage_news",
+                    dataset_name=_windowed_dataset_name(
+                        "news_sentiment", index=index, start=window_start, end=window_end, total=len(windows)
+                    ),
+                    url="https://www.alphavantage.co/query",
+                    payload=payload,
+                    fetched_at=now,
+                    metadata={
+                        "topics": config.alpha_vantage_news_topics,
+                        "window_start": _iso(window_start),
+                        "window_end": _iso(window_end),
+                    },
+                )
+            )
     finally:
         client.close()
-    return [
-        _json_batch(
-            source_name="alpha_vantage_news",
-            dataset_name="news_sentiment",
-            url="https://www.alphavantage.co/query",
-            payload=payload,
-            fetched_at=now,
-            metadata={"topics": config.alpha_vantage_news_topics},
-        )
-    ]
+    return batches
 
 
 def _massive_news_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
     if not config.massive_api_key:
         return []
     url = f"{config.massive_base_url.rstrip('/')}/benzinga/v2/news"
-    payload = _request_json(
-        _http_client(config.http_timeout_seconds),
-        url,
-        headers={"Authorization": f"Bearer {config.massive_api_key}"},
-        params={
-            "published.gte": _iso(config.headline_window_start(now=now)),
-            "limit": 1000,
-            "sort": "published.desc",
-        },
-    )
-    return [
-        _json_batch(source_name="massive_news", dataset_name="benzinga_news", url=url, payload=payload, fetched_at=now)
-    ]
+    client = _http_client(config.http_timeout_seconds)
+    start = config.headline_window_start(now=now)
+    end = config.headline_window_end(now=now)
+    windows = _query_windows(config, start=start, end=end)
+    batches: list[RawSourceBatch] = []
+    for index, (window_start, window_end) in enumerate(windows, start=1):
+        payload = _request_json(
+            client,
+            url,
+            headers={"Authorization": f"Bearer {config.massive_api_key}"},
+            params={
+                "published.gte": _iso(window_start),
+                "published.lt": _iso(window_end),
+                "limit": 1000,
+                "sort": "published.desc",
+            },
+        )
+        batches.append(
+            _json_batch(
+                source_name="massive_news",
+                dataset_name=_windowed_dataset_name(
+                    "benzinga_news", index=index, start=window_start, end=window_end, total=len(windows)
+                ),
+                url=url,
+                payload=payload,
+                fetched_at=now,
+                metadata={"window_start": _iso(window_start), "window_end": _iso(window_end)},
+            )
+        )
+    return batches
 
 
 def _alpaca_news_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
     if not config.alpaca_key_id or not config.alpaca_secret_key:
         return []
     url = f"{config.alpaca_news_base_url.rstrip('/')}/news"
-    payload = _request_json(
-        _http_client(config.http_timeout_seconds),
-        url,
-        headers={
-            "APCA-API-KEY-ID": config.alpaca_key_id,
-            "APCA-API-SECRET-KEY": config.alpaca_secret_key,
-        },
-        params={
-            "start": _iso(config.headline_window_start(now=now)),
-            "end": _iso(now),
-            "sort": "desc",
-            "limit": 1000,
-        },
-    )
-    return [
-        _json_batch(source_name="alpaca_news", dataset_name="historical_news", url=url, payload=payload, fetched_at=now)
-    ]
+    client = _http_client(config.http_timeout_seconds)
+    headers = {
+        "APCA-API-KEY-ID": config.alpaca_key_id,
+        "APCA-API-SECRET-KEY": config.alpaca_secret_key,
+    }
+    start = config.headline_window_start(now=now)
+    end = config.headline_window_end(now=now)
+    windows = _query_windows(config, start=start, end=end)
+    batches: list[RawSourceBatch] = []
+    for index, (window_start, window_end) in enumerate(windows, start=1):
+        payload = _request_json(
+            client,
+            url,
+            headers=headers,
+            params={
+                "start": _iso(window_start),
+                "end": _iso(window_end),
+                "sort": "desc",
+                "limit": 1000,
+            },
+        )
+        batches.append(
+            _json_batch(
+                source_name="alpaca_news",
+                dataset_name=_windowed_dataset_name(
+                    "historical_news", index=index, start=window_start, end=window_end, total=len(windows)
+                ),
+                url=url,
+                payload=payload,
+                fetched_at=now,
+                metadata={"window_start": _iso(window_start), "window_end": _iso(window_end)},
+            )
+        )
+    return batches
 
 
 def _nasdaq_table_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:

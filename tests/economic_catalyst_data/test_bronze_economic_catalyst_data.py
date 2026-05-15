@@ -18,6 +18,10 @@ def _config(**overrides: object) -> EconomicCatalystConfig:
         "headline_lookback_days": 14,
         "future_schedule_days": 180,
         "general_poll_minutes": 15,
+        "job_mode": "incremental",
+        "backfill_start_at": None,
+        "backfill_end_at": None,
+        "backfill_window_days": 31,
         "fred_api_key": "fred",
         "alpha_vantage_api_key": "av",
         "alpha_vantage_circuit_failure_threshold": 3,
@@ -67,6 +71,18 @@ def test_selected_sources_limits_hot_window_runs_to_fast_sources() -> None:
         "alpaca_news",
         "alpha_vantage_news",
     )
+
+
+def test_selected_sources_uses_all_sources_in_historical_backfill_mode() -> None:
+    config = _config(job_mode="historical_backfill")
+
+    poll_mode, selected = _selected_sources(
+        config,
+        now=datetime(2026, 4, 18, 12, 31, tzinfo=timezone.utc),
+    )
+
+    assert poll_mode == "historical_backfill"
+    assert selected == config.configured_sources()
 
 
 def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds() -> None:

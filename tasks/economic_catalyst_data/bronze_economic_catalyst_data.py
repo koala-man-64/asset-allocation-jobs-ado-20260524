@@ -63,6 +63,8 @@ def _selected_sources(config: EconomicCatalystConfig, *, now: datetime) -> tuple
     configured_sources = config.configured_sources()
     if not configured_sources:
         return "general", ()
+    if config.job_mode == "historical_backfill":
+        return "historical_backfill", configured_sources
     general_minutes = max(int(config.general_poll_minutes), 1)
     if now.minute % general_minutes == 0:
         return "general", configured_sources
@@ -132,7 +134,11 @@ def main() -> int:
     poll_mode, selected_sources = _selected_sources(config, now=now)
     mdc.write_line(
         "bronze_economic_catalyst_selection "
-        f"run_id={run_id} poll_mode={poll_mode} configured_sources={_format_csv(configured_sources)} "
+        f"run_id={run_id} job_mode={config.job_mode} poll_mode={poll_mode} "
+        f"structured_window_start={config.structured_window_start(now=now).date().isoformat()} "
+        f"headline_window_start={config.headline_window_start(now=now).date().isoformat()} "
+        f"window_end={config.future_window_end(now=now).date().isoformat()} "
+        f"configured_sources={_format_csv(configured_sources)} "
         f"selected_sources={_format_csv(selected_sources)}"
     )
     batches, warnings, source_failures = fetch_requested_sources(config, now=now, source_names=selected_sources)

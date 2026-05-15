@@ -74,6 +74,10 @@ ECONOMIC_CATALYST_STRUCTURED_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy
 ECONOMIC_CATALYST_HEADLINE_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Rolling headline replay window for economic catalyst ingestion.
 ECONOMIC_CATALYST_FUTURE_SCHEDULE_DAYS,deploy_var,variable,deploy_config,true,Forward schedule horizon in days for economic catalyst event pulls.
 ECONOMIC_CATALYST_GENERAL_POLL_MINUTES,deploy_var,variable,deploy_config,true,General full-source polling cadence in minutes for the bronze economic catalyst job.
+ECONOMIC_CATALYST_JOB_MODE,deploy_var,variable,deploy_config,true,Economic catalyst bronze mode. Use incremental for scheduled runs and historical_backfill for operator backfills.
+ECONOMIC_CATALYST_BACKFILL_START_DATE,deploy_var,variable,deploy_config,true,Oldest date requested by economic catalyst historical_backfill mode.
+ECONOMIC_CATALYST_BACKFILL_END_DATE,deploy_var,variable,deploy_config,false,Optional end date for economic catalyst historical_backfill mode. Leave unset to backfill through the current forward horizon.
+ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS,deploy_var,variable,deploy_config,true,Headline query window size in days for economic catalyst historical_backfill mode.
 ECONOMIC_CATALYST_ALPHA_VANTAGE_TOPICS,deploy_var,variable,deploy_config,true,Alpha Vantage news topics used by the economic catalyst bronze job.
 ECONOMIC_CATALYST_FOMC_SCHEDULE_URLS,deploy_var,variable,deploy_config,true,Comma-separated Federal Reserve schedule URLs used for FOMC calendar scraping.
 ECONOMIC_CATALYST_BLS_ICS_URL,deploy_var,variable,deploy_config,true,BLS release calendar ICS URL.
@@ -84,6 +88,8 @@ ECONOMIC_CATALYST_BOJ_SCHEDULE_URL,deploy_var,variable,deploy_config,true,Bank o
 ECONOMIC_CATALYST_TREASURY_AUCTIONS_URL,deploy_var,variable,deploy_config,true,Treasury auction calendar URL.
 ECONOMIC_CATALYST_NASDAQ_TABLES,deploy_var,variable,deploy_config,true,JSON table mapping configuration for Nasdaq economic event tables.
 ECONOMIC_CATALYST_HTTP_TIMEOUT_SECONDS,deploy_var,variable,deploy_config,true,HTTP timeout for economic catalyst source fetches.
+SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN,deploy_var,variable,deploy_config,true,Maximum Bronze raw blobs Silver economic catalyst processes and checkpoints per run.
+SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES,deploy_var,variable,deploy_config,true,Per-run byte safety cap for Silver economic catalyst Bronze raw replay.
 QUIVER_DATA_JOB_MODE,deploy_var,variable,deploy_config,true,Quiver bronze mode. Use incremental for the scheduled path and historical_backfill for manual replay.
 QUIVER_DATA_TICKER_BATCH_SIZE,deploy_var,variable,deploy_config,true,Rotating ticker batch size for scheduled Quiver incremental bronze runs.
 QUIVER_DATA_HISTORICAL_BATCH_SIZE,deploy_var,variable,deploy_config,true,Rotating ticker batch size for manual Quiver historical backfill runs.
