@@ -67,6 +67,20 @@ ALL_SOURCES: Final[tuple[str, ...]] = (
     "alpaca_news",
     "alpha_vantage_news",
 )
+DEFAULT_SOURCE_CADENCE_MINUTES: Final[dict[str, int]] = {
+    "fred_releases": 60,
+    "bls_release_calendar": 1440,
+    "bea_release_schedule": 1440,
+    "fomc_schedule": 1440,
+    "ecb_policy_calendar": 1440,
+    "boe_mpc_calendar": 1440,
+    "boj_release_schedule": 1440,
+    "treasury_auction_schedule": 720,
+    "nasdaq_tables": 60,
+    "massive_news": 15,
+    "alpaca_news": 15,
+    "alpha_vantage_news": 15,
+}
 
 EVENT_BASE_COLUMNS: Final[tuple[str, ...]] = (
     "event_key",

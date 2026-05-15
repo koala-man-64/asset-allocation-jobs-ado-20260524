@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data import bronze_economic_catalyst_data as bronze
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig, NasdaqTableConfig
 from tasks.economic_catalyst_data.sources import RawSourceBatch
@@ -22,6 +23,11 @@ def _config(**overrides: object) -> EconomicCatalystConfig:
         "backfill_start_at": None,
         "backfill_end_at": None,
         "backfill_window_days": 31,
+        "enabled_sources": (),
+        "disabled_sources": (),
+        "source_cadence_minutes": dict(constants.DEFAULT_SOURCE_CADENCE_MINUTES),
+        "disable_dedupe": False,
+        "disable_cadence": False,
         "fred_api_key": "fred",
         "alpha_vantage_api_key": "av",
         "alpha_vantage_circuit_failure_threshold": 3,
@@ -48,18 +54,21 @@ def _config(**overrides: object) -> EconomicCatalystConfig:
 
 
 def test_selected_sources_uses_general_poll_on_full_cycle() -> None:
-    poll_mode, selected = _selected_sources(
-        _config(),
+    config = _config(disable_cadence=True)
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
         now=datetime(2026, 4, 18, 12, 30, tzinfo=timezone.utc),
     )
 
     assert poll_mode == "general"
-    assert selected == _config().configured_sources()
+    assert selected == config.configured_sources()
+    assert set(decisions) == set(selected)
 
 
 def test_selected_sources_limits_hot_window_runs_to_fast_sources() -> None:
-    poll_mode, selected = _selected_sources(
-        _config(),
+    poll_mode, selected, _decisions = _selected_sources(
+        _config(disable_cadence=True),
         now=datetime(2026, 4, 18, 12, 31, tzinfo=timezone.utc),
     )
 
@@ -76,13 +85,67 @@ def test_selected_sources_limits_hot_window_runs_to_fast_sources() -> None:
 def test_selected_sources_uses_all_sources_in_historical_backfill_mode() -> None:
     config = _config(job_mode="historical_backfill")
 
-    poll_mode, selected = _selected_sources(
+    poll_mode, selected, _decisions = _selected_sources(
         config,
         now=datetime(2026, 4, 18, 12, 31, tzinfo=timezone.utc),
     )
 
     assert poll_mode == "historical_backfill"
     assert selected == config.configured_sources()
+
+
+def test_selected_sources_uses_source_specific_cadence_slots() -> None:
+    config = _config()
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
+        now=datetime(2026, 4, 18, 12, 30, tzinfo=timezone.utc),
+        prior_state={},
+    )
+
+    assert poll_mode == "cadence_due"
+    assert selected == ("massive_news", "alpaca_news", "alpha_vantage_news")
+    assert decisions["fred_releases"]["due"] is False
+    assert decisions["bls_release_calendar"]["due"] is False
+    assert decisions["massive_news"]["reason"] == "bootstrap_slot"
+
+
+def test_selected_sources_uses_prior_state_elapsed_cadence() -> None:
+    config = _config()
+    now = datetime(2026, 4, 18, 12, 30, tzinfo=timezone.utc)
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
+        now=now,
+        prior_state={
+            ("bls_release_calendar", "release_calendar"): {
+                "lastFetchedAt": "2026-04-17T12:29:00Z",
+            },
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": "2026-04-18T12:00:00Z",
+            },
+        },
+    )
+
+    assert poll_mode == "cadence_due"
+    assert "bls_release_calendar" in selected
+    assert "fred_releases" not in selected
+    assert decisions["bls_release_calendar"]["reason"] == "elapsed"
+    assert decisions["fred_releases"]["reason"] == "not_due"
+
+
+def test_selected_sources_skips_when_no_sources_are_due() -> None:
+    config = _config()
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
+        now=datetime(2026, 4, 18, 12, 1, tzinfo=timezone.utc),
+        prior_state={},
+    )
+
+    assert poll_mode == "cadence_skip"
+    assert selected == ()
+    assert all(not decision["due"] for decision in decisions.values())
 
 
 def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds() -> None:
@@ -112,8 +175,91 @@ def test_source_failure_decision_fails_when_required_sources_all_fail() -> None:
     assert succeeded == {"massive_news"}
 
 
+def test_persist_source_batches_skips_unchanged_payloads(monkeypatch) -> None:
+    batch = RawSourceBatch(
+        source_name="fred_releases",
+        dataset_name="release_dates",
+        fetched_at="2026-04-18T12:00:00Z",
+        request_url="https://api.example.test/releases",
+        payload_format="json",
+        payload={"release_dates": [{"date": "2026-04-18", "name": "CPI"}]},
+        metadata={},
+    )
+    saved_paths: list[str] = []
+    prior_path = "economic-catalyst/runs/previous/raw/fred_releases/release_dates.json"
+
+    monkeypatch.setattr(
+        bronze.mdc,
+        "save_json_content",
+        lambda _payload, path, *, client=None: saved_paths.append(str(path)),
+    )
+
+    paths, entries, next_state, changed_count, skipped_count = bronze._persist_source_batches(
+        client=object(),
+        run_id="run-2",
+        batches=[batch],
+        prior_state={
+            ("fred_releases", "release_dates"): {
+                "contentHash": batch.content_hash,
+                "canonicalPath": prior_path,
+                "lastFetchedAt": "2026-04-18T11:00:00Z",
+            }
+        },
+        disable_dedupe=False,
+    )
+
+    assert paths == []
+    assert saved_paths == []
+    assert changed_count == 0
+    assert skipped_count == 1
+    assert entries == [
+        {
+            "source": "fred_releases",
+            "dataset": "release_dates",
+            "contentHash": batch.content_hash,
+            "changed": False,
+            "canonicalPath": prior_path,
+        }
+    ]
+    assert next_state[("fred_releases", "release_dates")]["lastFetchedAt"] == "2026-04-18T12:00:00Z"
+
+
+def test_persist_source_batches_writes_changed_payloads(monkeypatch) -> None:
+    batch = RawSourceBatch(
+        source_name="fred_releases",
+        dataset_name="release_dates",
+        fetched_at="2026-04-18T12:00:00Z",
+        request_url="https://api.example.test/releases",
+        payload_format="json",
+        payload={"release_dates": [{"date": "2026-04-18", "name": "CPI"}]},
+        metadata={},
+    )
+    saved_paths: list[str] = []
+
+    monkeypatch.setattr(
+        bronze.mdc,
+        "save_json_content",
+        lambda _payload, path, *, client=None: saved_paths.append(str(path)),
+    )
+
+    paths, entries, next_state, changed_count, skipped_count = bronze._persist_source_batches(
+        client=object(),
+        run_id="run-2",
+        batches=[batch],
+        prior_state={},
+        disable_dedupe=False,
+    )
+
+    assert paths == ["economic-catalyst/runs/run-2/raw/fred_releases/release_dates.json"]
+    assert saved_paths == paths
+    assert changed_count == 1
+    assert skipped_count == 0
+    assert entries[0]["changed"] is True
+    assert next_state[("fred_releases", "release_dates")]["canonicalPath"] == paths[0]
+
+
 def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) -> None:
-    config = _config()
+    config = _config(disable_cadence=True)
     batch = RawSourceBatch(
         source_name="massive_news",
         dataset_name="benzinga_news",
@@ -135,12 +281,39 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
     monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
     monkeypatch.setattr(bronze.mdc, "write_line", lambda message: logs.append(str(message)))
     monkeypatch.setattr(bronze.EconomicCatalystConfig, "from_env", staticmethod(lambda: config))
+    monkeypatch.setattr(bronze, "_load_prior_source_state", lambda **_kwargs: {})
     monkeypatch.setattr(
         bronze,
         "fetch_requested_sources",
         lambda *_args, **_kwargs: ([batch], [], ["nasdaq_tables: RuntimeError: entitlement denied"]),
     )
-    monkeypatch.setattr(bronze, "_persist_source_batches", lambda **_kwargs: ["economic-catalyst/raw.json"])
+    monkeypatch.setattr(
+        bronze,
+        "_persist_source_batches",
+        lambda **_kwargs: (
+            ["economic-catalyst/raw.json"],
+            [
+                {
+                    "source": "massive_news",
+                    "dataset": "benzinga_news",
+                    "contentHash": batch.content_hash,
+                    "changed": True,
+                    "canonicalPath": "economic-catalyst/raw.json",
+                }
+            ],
+            {
+                ("massive_news", "benzinga_news"): {
+                    "source": "massive_news",
+                    "dataset": "benzinga_news",
+                    "contentHash": batch.content_hash,
+                    "canonicalPath": "economic-catalyst/raw.json",
+                    "lastFetchedAt": batch.fetched_at,
+                }
+            },
+            1,
+            0,
+        ),
+    )
     monkeypatch.setattr(
         bronze,
         "_persist_manifest",
@@ -192,8 +365,9 @@ def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypa
     monkeypatch.setattr(bronze.mdc, "write_warning", lambda _message: None)
     monkeypatch.setattr(bronze.mdc, "write_line", lambda _message: None)
     monkeypatch.setattr(bronze.EconomicCatalystConfig, "from_env", staticmethod(lambda: config))
+    monkeypatch.setattr(bronze, "_load_prior_source_state", lambda **_kwargs: {})
     monkeypatch.setattr(bronze, "fetch_requested_sources", lambda *_args, **_kwargs: ([], [], []))
-    monkeypatch.setattr(bronze, "_persist_source_batches", lambda **_kwargs: [])
+    monkeypatch.setattr(bronze, "_persist_source_batches", lambda **_kwargs: ([], [], {}, 0, 0))
     monkeypatch.setattr(bronze, "_persist_manifest", lambda **_kwargs: {})
     monkeypatch.setattr(bronze, "write_domain_artifact", lambda **_kwargs: None)
     monkeypatch.setattr(bronze, "save_last_success", lambda _key, metadata: saved_success.append(dict(metadata)))

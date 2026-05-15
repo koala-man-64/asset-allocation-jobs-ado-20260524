@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from asset_allocation_runtime_common.market_data import core as mdc
 
@@ -10,8 +11,8 @@ from tasks.common.job_status import resolve_job_run_status
 from tasks.common.watermarks import save_last_success
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
-from tasks.economic_catalyst_data.manifest import build_bronze_manifest_payload
-from tasks.economic_catalyst_data.postgres_sync import upsert_source_state
+from tasks.economic_catalyst_data.manifest import build_bronze_manifest_payload, manifest_batch_entry
+from tasks.economic_catalyst_data.postgres_sync import load_source_state, upsert_source_state
 from tasks.economic_catalyst_data.sources import RawSourceBatch, fetch_requested_sources, summarize_source_batches
 from tasks.economic_catalyst_data.storage import computed_at_iso, write_domain_artifact
 
@@ -24,13 +25,178 @@ def _run_id() -> str:
     return f"economic-catalyst-bronze-{stamp}-{os.getpid()}"
 
 
-def _persist_source_batches(*, client: Any, run_id: str, batches) -> list[str]:
+def _state_key(source_name: str, dataset_name: str) -> tuple[str, str]:
+    return str(source_name or "").strip(), str(dataset_name or "").strip()
+
+
+def _state_json_key(source_name: str, dataset_name: str) -> str:
+    source, dataset = _state_key(source_name, dataset_name)
+    return f"{source}/{dataset}"
+
+
+def _parse_utc_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _source_state_from_domain_artifact(*, client: Any) -> dict[tuple[str, str], dict[str, Any]]:
+    try:
+        raw = mdc.read_raw_bytes(constants.DOMAIN_ARTIFACT_PATH, client=client)
+        payload = json.loads(bytes(raw).decode("utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        return {}
+    state: dict[tuple[str, str], dict[str, Any]] = {}
+    source_state = metadata.get("sourceState")
+    if isinstance(source_state, dict):
+        for entry in source_state.values():
+            if not isinstance(entry, dict):
+                continue
+            source = str(entry.get("source") or "").strip()
+            dataset = str(entry.get("dataset") or "").strip()
+            if source and dataset:
+                state[_state_key(source, dataset)] = dict(entry)
+    batches = metadata.get("batches")
+    if isinstance(batches, list):
+        updated_at = str(metadata.get("updatedAt") or payload.get("updatedAt") or "").strip()
+        for entry in batches:
+            if not isinstance(entry, dict):
+                continue
+            source = str(entry.get("source") or "").strip()
+            dataset = str(entry.get("dataset") or "").strip()
+            if not source or not dataset:
+                continue
+            state[_state_key(source, dataset)] = {
+                "source": source,
+                "dataset": dataset,
+                "contentHash": str(entry.get("contentHash") or "").strip(),
+                "canonicalPath": str(entry.get("canonicalPath") or "").strip(),
+                "lastFetchedAt": updated_at,
+            }
+    return state
+
+
+def _source_state_from_postgres(dsn: str) -> dict[tuple[str, str], dict[str, Any]]:
+    state: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in load_source_state(dsn, state_type="cursor"):
+        source = str(row.get("source_name") or "").strip()
+        dataset = str(row.get("dataset_name") or "").strip()
+        if not source or not dataset:
+            continue
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        state[_state_key(source, dataset)] = {
+            "source": source,
+            "dataset": dataset,
+            "contentHash": str(metadata.get("content_hash") or metadata.get("contentHash") or "").strip(),
+            "canonicalPath": str(metadata.get("canonical_blob_path") or metadata.get("canonicalPath") or "").strip(),
+            "lastFetchedAt": str(metadata.get("last_fetched_at") or row.get("last_ingested_at") or "").strip(),
+        }
+    return state
+
+
+def _load_prior_source_state(*, client: Any, dsn: str) -> dict[tuple[str, str], dict[str, Any]]:
+    state = _source_state_from_domain_artifact(client=client)
+    if not dsn:
+        return state
+    try:
+        state.update(_source_state_from_postgres(dsn))
+    except Exception as exc:
+        mdc.write_warning(f"bronze_economic_catalyst_source_state_load status=failed error={type(exc).__name__}: {exc}")
+    return state
+
+
+def _serializable_source_state(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        _state_json_key(source, dataset): {
+            "source": source,
+            "dataset": dataset,
+            "contentHash": str(entry.get("contentHash") or "").strip(),
+            "canonicalPath": str(entry.get("canonicalPath") or "").strip(),
+            "lastFetchedAt": str(entry.get("lastFetchedAt") or "").strip(),
+            "payloadFormat": str(entry.get("payloadFormat") or "").strip(),
+            "requestUrl": str(entry.get("requestUrl") or "").strip(),
+        }
+        for (source, dataset), entry in sorted(state.items())
+    }
+
+
+def _source_last_fetched(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> dict[str, datetime]:
+    fetched: dict[str, datetime] = {}
+    for (source_name, _dataset_name), entry in state.items():
+        parsed = _parse_utc_datetime(entry.get("lastFetchedAt"))
+        if parsed is None:
+            continue
+        current = fetched.get(source_name)
+        if current is None or parsed > current:
+            fetched[source_name] = parsed
+    return fetched
+
+
+def _persist_source_batches(
+    *,
+    client: Any,
+    run_id: str,
+    batches: Sequence[RawSourceBatch],
+    prior_state: Mapping[tuple[str, str], Mapping[str, Any]],
+    disable_dedupe: bool,
+) -> tuple[list[str], list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]], int, int]:
     paths: list[str] = []
+    entries: list[dict[str, Any]] = []
+    next_state: dict[tuple[str, str], dict[str, Any]] = {
+        key: dict(value) for key, value in prior_state.items()
+    }
+    changed_count = 0
+    skipped_count = 0
     for batch in batches:
-        path = constants.bronze_raw_path(run_id, batch.source_name, batch.dataset_name)
-        mdc.save_json_content(batch.to_payload(), path, client=client)
-        paths.append(path)
-    return paths
+        key = _state_key(batch.source_name, batch.dataset_name)
+        prior = prior_state.get(key) or {}
+        planned_path = constants.bronze_raw_path(run_id, batch.source_name, batch.dataset_name)
+        prior_hash = str(prior.get("contentHash") or "").strip()
+        prior_path = str(prior.get("canonicalPath") or "").strip()
+        changed = bool(disable_dedupe or not prior_hash or prior_hash != batch.content_hash or not prior_path)
+        canonical_path = planned_path if changed else prior_path
+        if changed:
+            mdc.save_json_content(batch.to_payload(), planned_path, client=client)
+            paths.append(planned_path)
+            changed_count += 1
+        else:
+            skipped_count += 1
+        entries.append(
+            manifest_batch_entry(
+                source=batch.source_name,
+                dataset=batch.dataset_name,
+                content_hash=batch.content_hash,
+                canonical_path=canonical_path,
+                changed=changed,
+            )
+        )
+        next_state[key] = {
+            "source": batch.source_name,
+            "dataset": batch.dataset_name,
+            "contentHash": batch.content_hash,
+            "canonicalPath": canonical_path,
+            "lastFetchedAt": batch.fetched_at,
+            "payloadFormat": batch.payload_format,
+            "requestUrl": batch.request_url,
+        }
+    return paths, entries, next_state, changed_count, skipped_count
 
 
 def _persist_manifest(
@@ -43,6 +209,8 @@ def _persist_manifest(
     failures: list[str],
     selected_sources: tuple[str, ...],
     poll_mode: str,
+    batch_entries: Sequence[Mapping[str, Any]],
+    source_state: Mapping[tuple[str, str], Mapping[str, Any]],
 ) -> dict[str, Any]:
     payload = build_bronze_manifest_payload(
         run_id=run_id,
@@ -54,15 +222,17 @@ def _persist_manifest(
         poll_mode=poll_mode,
         warnings=warnings,
         failures=failures,
+        batch_entries=batch_entries,
+        source_state=_serializable_source_state(source_state),
     )
     mdc.save_json_content(payload, constants.bronze_manifest_path(run_id), client=client)
     return payload
 
 
-def _selected_sources(config: EconomicCatalystConfig, *, now: datetime) -> tuple[str, tuple[str, ...]]:
+def _legacy_selected_sources(config: EconomicCatalystConfig, *, now: datetime) -> tuple[str, tuple[str, ...]]:
     configured_sources = config.configured_sources()
     if not configured_sources:
-        return "general", ()
+        return "no_configured_sources", ()
     if config.job_mode == "historical_backfill":
         return "historical_backfill", configured_sources
     general_minutes = max(int(config.general_poll_minutes), 1)
@@ -76,6 +246,66 @@ def _selected_sources(config: EconomicCatalystConfig, *, now: datetime) -> tuple
         or source_name == "fred_releases"
     )
     return "hot_window", hot_sources or configured_sources
+
+
+def _minute_of_day(now: datetime) -> int:
+    current = now.astimezone(timezone.utc)
+    return current.hour * 60 + current.minute
+
+
+def _source_cadence_decisions(
+    config: EconomicCatalystConfig,
+    *,
+    now: datetime,
+    prior_state: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    last_fetched = _source_last_fetched(prior_state or {})
+    minute_of_day = _minute_of_day(now)
+    decisions: dict[str, dict[str, Any]] = {}
+    for source_name in config.configured_sources():
+        cadence = config.source_cadence_minutes_for(source_name)
+        prior = last_fetched.get(source_name)
+        if prior is not None:
+            elapsed_minutes = int((now.astimezone(timezone.utc) - prior).total_seconds() // 60)
+            due = elapsed_minutes >= cadence
+            reason = "elapsed" if due else "not_due"
+        else:
+            elapsed_minutes = None
+            due = minute_of_day % cadence == 0
+            reason = "bootstrap_slot" if due else "bootstrap_not_due"
+        decisions[source_name] = {
+            "source": source_name,
+            "cadenceMinutes": cadence,
+            "lastFetchedAt": prior.isoformat().replace("+00:00", "Z") if prior is not None else None,
+            "elapsedMinutes": elapsed_minutes,
+            "due": due,
+            "reason": reason,
+        }
+    return decisions
+
+
+def _selected_sources(
+    config: EconomicCatalystConfig,
+    *,
+    now: datetime,
+    prior_state: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> tuple[str, tuple[str, ...], dict[str, dict[str, Any]]]:
+    configured_sources = config.configured_sources()
+    if not configured_sources:
+        return "no_configured_sources", (), {}
+    if config.disable_cadence or config.job_mode == "historical_backfill":
+        poll_mode, selected = _legacy_selected_sources(config, now=now)
+        return poll_mode, selected, {
+            source_name: {"source": source_name, "due": True, "reason": poll_mode}
+            for source_name in selected
+        }
+    decisions = _source_cadence_decisions(config, now=now, prior_state=prior_state)
+    selected = tuple(source for source in configured_sources if decisions.get(source, {}).get("due"))
+    if not selected:
+        return "cadence_skip", (), decisions
+    if set(selected) == set(configured_sources):
+        return "cadence_all", selected, decisions
+    return "cadence_due", selected, decisions
 
 
 def _failure_source_name(message: str) -> str:
@@ -98,6 +328,19 @@ def _batch_summary_by_source(batches: Sequence[RawSourceBatch]) -> str:
         parts.append(
             f"{source_name}:batches={len(source_batches)},records={record_count},payload_bytes={payload_bytes}"
         )
+    return ";".join(parts) or "none"
+
+
+def _cadence_decision_summary(decisions: Mapping[str, Mapping[str, Any]]) -> str:
+    parts: list[str] = []
+    for source_name in sorted(decisions):
+        decision = decisions[source_name]
+        due = "due" if decision.get("due") else "skip"
+        cadence = decision.get("cadenceMinutes")
+        reason = str(decision.get("reason") or "unknown")
+        elapsed = decision.get("elapsedMinutes")
+        elapsed_text = "none" if elapsed is None else str(elapsed)
+        parts.append(f"{source_name}:{due},cadence={cadence},elapsed={elapsed_text},reason={reason}")
     return ";".join(parts) or "none"
 
 
@@ -130,8 +373,10 @@ def main() -> int:
 
     run_id = _run_id()
     now = datetime.now(timezone.utc)
+    dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
+    prior_state = _load_prior_source_state(client=bronze_client, dsn=dsn)
     configured_sources = config.configured_sources()
-    poll_mode, selected_sources = _selected_sources(config, now=now)
+    poll_mode, selected_sources, cadence_decisions = _selected_sources(config, now=now, prior_state=prior_state)
     mdc.write_line(
         "bronze_economic_catalyst_selection "
         f"run_id={run_id} job_mode={config.job_mode} poll_mode={poll_mode} "
@@ -139,8 +384,60 @@ def main() -> int:
         f"headline_window_start={config.headline_window_start(now=now).date().isoformat()} "
         f"window_end={config.future_window_end(now=now).date().isoformat()} "
         f"configured_sources={_format_csv(configured_sources)} "
-        f"selected_sources={_format_csv(selected_sources)}"
+        f"selected_sources={_format_csv(selected_sources)} "
+        f"disabled_sources={_format_csv(config.disabled_sources)} "
+        f"enabled_sources={_format_csv(config.enabled_sources)} "
+        f"cadence_disabled={str(config.disable_cadence).lower()} "
+        f"dedupe_disabled={str(config.disable_dedupe).lower()}"
     )
+    mdc.write_line(
+        "bronze_economic_catalyst_cadence "
+        f"run_id={run_id} decisions={_cadence_decision_summary(cadence_decisions)}"
+    )
+
+    if configured_sources and not selected_sources:
+        manifest = _persist_manifest(
+            client=bronze_client,
+            run_id=run_id,
+            batch_paths=[],
+            batches=[],
+            batch_entries=[],
+            source_state=prior_state,
+            warnings=[],
+            failures=[],
+            selected_sources=selected_sources,
+            poll_mode=poll_mode,
+        )
+        write_domain_artifact(
+            client=bronze_client,
+            layer="bronze",
+            job_name=constants.BRONZE_JOB_NAME,
+            run_id=run_id,
+            tables={},
+            warnings=[],
+            extra_metadata=manifest,
+        )
+        save_last_success(
+            "bronze_economic_catalyst_data",
+            metadata={
+                "run_id": run_id,
+                "status": "succeeded",
+                "poll_mode": poll_mode,
+                "batch_count": 0,
+                "selected_sources": [],
+                "warnings": [],
+                "failures": [],
+                "batch_paths": [],
+                "changed_batch_count": 0,
+                "skipped_unchanged_batch_count": 0,
+            },
+        )
+        mdc.write_line(
+            "Economic catalyst bronze complete: "
+            f"run_id={run_id} poll_mode={poll_mode} batches=0 warnings=0 failures=0 status=succeeded"
+        )
+        return 0
+
     batches, warnings, source_failures = fetch_requested_sources(config, now=now, source_names=selected_sources)
     total_records, total_payload_bytes, _datasets, _formats = summarize_source_batches(batches)
     mdc.write_line(
@@ -164,12 +461,20 @@ def main() -> int:
             f"failed_sources={','.join(sorted(failed_sources)) or 'none'} "
             f"succeeded_sources={','.join(sorted(succeeded_sources)) or 'none'}"
         )
-    batch_paths = _persist_source_batches(client=bronze_client, run_id=run_id, batches=batches)
+    batch_paths, batch_entries, source_state, changed_batch_count, skipped_unchanged_batch_count = _persist_source_batches(
+        client=bronze_client,
+        run_id=run_id,
+        batches=batches,
+        prior_state=prior_state,
+        disable_dedupe=config.disable_dedupe,
+    )
     manifest = _persist_manifest(
         client=bronze_client,
         run_id=run_id,
         batch_paths=batch_paths,
         batches=batches,
+        batch_entries=batch_entries,
+        source_state=source_state,
         warnings=warnings,
         failures=failures,
         selected_sources=selected_sources,
@@ -178,7 +483,9 @@ def main() -> int:
     mdc.write_line(
         "bronze_economic_catalyst_manifest "
         f"run_id={run_id} manifest_path={constants.bronze_manifest_path(run_id)} "
-        f"batch_path_count={len(batch_paths)} warnings={len(warnings)} failures={len(failures)}"
+        f"batch_path_count={len(batch_paths)} changed_batch_count={changed_batch_count} "
+        f"skipped_unchanged_batch_count={skipped_unchanged_batch_count} "
+        f"warnings={len(warnings)} failures={len(failures)}"
     )
     write_domain_artifact(
         client=bronze_client,
@@ -190,12 +497,16 @@ def main() -> int:
         extra_metadata=manifest,
     )
 
-    dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
     source_state_attempted = 0
     source_state_succeeded = 0
     source_state_failed = 0
     if dsn:
+        entries_by_key = {
+            _state_key(str(entry.get("source") or ""), str(entry.get("dataset") or "")): entry
+            for entry in batch_entries
+        }
         for batch in batches:
+            entry = entries_by_key.get(_state_key(batch.source_name, batch.dataset_name), {})
             source_state_attempted += 1
             try:
                 upsert_source_state(
@@ -204,8 +515,16 @@ def main() -> int:
                     dataset_name=batch.dataset_name,
                     state_type="cursor",
                     cursor_value=batch.request_url,
-                    last_ingested_at=datetime.now(timezone.utc),
-                    metadata={"requestUrl": batch.request_url, "payloadFormat": batch.payload_format},
+                    source_commit=batch.content_hash,
+                    last_ingested_at=_parse_utc_datetime(batch.fetched_at) or datetime.now(timezone.utc),
+                    metadata={
+                        "requestUrl": batch.request_url,
+                        "payloadFormat": batch.payload_format,
+                        "content_hash": batch.content_hash,
+                        "canonical_blob_path": str(entry.get("canonicalPath") or ""),
+                        "changed": bool(entry.get("changed")),
+                        "last_fetched_at": batch.fetched_at,
+                    },
                 )
                 source_state_succeeded += 1
             except Exception as exc:
@@ -237,6 +556,8 @@ def main() -> int:
                 "warnings": warnings,
                 "failures": failures,
                 "batch_paths": batch_paths,
+                "changed_batch_count": changed_batch_count,
+                "skipped_unchanged_batch_count": skipped_unchanged_batch_count,
             },
         )
     else:
@@ -246,7 +567,9 @@ def main() -> int:
         )
     mdc.write_line(
         "Economic catalyst bronze complete: "
-        f"run_id={run_id} poll_mode={poll_mode} batches={len(batches)} warnings={len(warnings)} "
+        f"run_id={run_id} poll_mode={poll_mode} batches={len(batches)} "
+        f"changed_batches={changed_batch_count} skipped_unchanged_batches={skipped_unchanged_batch_count} "
+        f"warnings={len(warnings)} "
         f"failures={len(failures)} status={status}"
     )
     return exit_code

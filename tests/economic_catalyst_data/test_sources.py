@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig, NasdaqTableConfig
 from tasks.economic_catalyst_data.sources import RawSourceBatch, fetch_requested_sources
 from tasks.economic_catalyst_data import sources as source_module
@@ -32,6 +33,11 @@ def _config(
         backfill_start_at=backfill_start_at,
         backfill_end_at=backfill_end_at,
         backfill_window_days=backfill_window_days,
+        enabled_sources=(),
+        disabled_sources=(),
+        source_cadence_minutes=dict(constants.DEFAULT_SOURCE_CADENCE_MINUTES),
+        disable_dedupe=False,
+        disable_cadence=False,
         fred_api_key=fred_api_key,
         alpha_vantage_api_key="",
         alpha_vantage_circuit_failure_threshold=3,
@@ -225,6 +231,33 @@ def test_economic_catalyst_sources_ignore_allow_list_envs(monkeypatch) -> None:
         "boj_release_schedule",
         "treasury_auction_schedule",
     )
+
+
+def test_economic_catalyst_sources_support_enabled_and_disabled_envs(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "fred")
+    monkeypatch.setenv("ALPHA_VANTAGE_API_KEY", "av")
+    monkeypatch.setenv("MASSIVE_API_KEY", "massive")
+    monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
+    monkeypatch.setenv("ECONOMIC_CATALYST_ENABLED_SOURCES", "fred_releases,alpha_vantage_news,massive_news")
+    monkeypatch.setenv("ECONOMIC_CATALYST_DISABLED_SOURCES", "massive_news")
+
+    config = EconomicCatalystConfig.from_env()
+
+    assert config.enabled_sources == ("fred_releases", "alpha_vantage_news", "massive_news")
+    assert config.disabled_sources == ("massive_news",)
+    assert config.configured_sources() == ("fred_releases", "alpha_vantage_news")
+
+
+def test_economic_catalyst_source_cadence_envs_override_defaults(monkeypatch) -> None:
+    monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_FRED_RELEASES_MINUTES", "120")
+    monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_BLS_RELEASE_CALENDAR_MINUTES", "0")
+    monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
+
+    config = EconomicCatalystConfig.from_env()
+
+    assert config.source_cadence_minutes_for("fred_releases") == 120
+    assert config.source_cadence_minutes_for("bls_release_calendar") == 1
+    assert config.source_cadence_minutes_for("unknown_source") == 60
 
 
 def test_economic_catalyst_backfill_mode_uses_explicit_source_windows(monkeypatch) -> None:

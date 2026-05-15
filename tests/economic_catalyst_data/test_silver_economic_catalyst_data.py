@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
+from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data import silver_economic_catalyst_data as silver
 from tasks.economic_catalyst_data import storage
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
@@ -24,6 +25,11 @@ def _config() -> EconomicCatalystConfig:
         backfill_start_at=None,
         backfill_end_at=None,
         backfill_window_days=31,
+        enabled_sources=(),
+        disabled_sources=(),
+        source_cadence_minutes=dict(constants.DEFAULT_SOURCE_CADENCE_MINUTES),
+        disable_dedupe=False,
+        disable_cadence=False,
         fred_api_key="fred",
         alpha_vantage_api_key="av",
         alpha_vantage_circuit_failure_threshold=3,

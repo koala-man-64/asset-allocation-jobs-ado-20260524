@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import xml.etree.ElementTree as ET
 from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 
@@ -16,8 +18,28 @@ TextPayloadNormalizer = Callable[[str, str], str]
 
 
 def default_text_payload_normalizer(payload: str, payload_format: str) -> str:
-    del payload_format
-    return payload.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_format = str(payload_format or "").strip().lower()
+    text = payload.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized_format == "ics":
+        lines = []
+        for line in text.split("\n"):
+            if re.match(r"^(DTSTAMP|CREATED|LAST-MODIFIED):", line, flags=re.IGNORECASE):
+                continue
+            lines.append(line.rstrip())
+        return "\n".join(lines).strip()
+    if normalized_format in {"html", "xml"}:
+        text = re.sub(r"(?is)<script\b.*?</script>", "", text)
+        text = re.sub(r"(?is)<style\b.*?</style>", "", text)
+        text = re.sub(r"(?i)\b(generated|last\s+updated|updated)\s+(at|on|as\s+of)\s+[^<\n]+", "", text)
+        text = re.sub(r">\s+<", "><", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if normalized_format == "xml":
+            try:
+                return ET.tostring(ET.fromstring(text), encoding="unicode", short_empty_elements=True)
+            except Exception:
+                return text
+        return text
+    return text
 
 
 def content_hash_for_payload(
@@ -78,6 +100,21 @@ def manifest_batches_for_paths(
     ]
 
 
+def _normalized_batch_entries(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for entry in entries:
+        normalized.append(
+            manifest_batch_entry(
+                source=str(entry.get("source") or entry.get("source_name") or ""),
+                dataset=str(entry.get("dataset") or entry.get("dataset_name") or ""),
+                content_hash=str(entry.get("contentHash") or entry.get("content_hash") or ""),
+                canonical_path=str(entry.get("canonicalPath") or entry.get("canonical_path") or entry.get("path") or ""),
+                changed=bool(entry.get("changed", True)),
+            )
+        )
+    return normalized
+
+
 def build_bronze_manifest_payload(
     *,
     run_id: str,
@@ -89,8 +126,15 @@ def build_bronze_manifest_payload(
     poll_mode: str,
     warnings: Iterable[str],
     failures: Iterable[str],
+    batch_entries: Sequence[Mapping[str, Any]] | None = None,
+    source_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized_paths = [str(path or "").strip() for path in batch_paths if str(path or "").strip()]
+    manifest_entries = (
+        _normalized_batch_entries(batch_entries)
+        if batch_entries is not None
+        else manifest_batches_for_paths(batches=batches, batch_paths=normalized_paths)
+    )
     return {
         "version": 1,
         "runId": str(run_id or "").strip(),
@@ -98,11 +142,12 @@ def build_bronze_manifest_payload(
         "domain": str(domain or "").strip(),
         "updatedAt": str(updated_at or "").strip(),
         "batchPaths": normalized_paths,
-        "batches": manifest_batches_for_paths(batches=batches, batch_paths=normalized_paths),
+        "batches": manifest_entries,
         "selectedSources": [str(source or "").strip() for source in selected_sources if str(source or "").strip()],
         "pollMode": str(poll_mode or "").strip(),
         "warnings": [str(warning) for warning in warnings],
         "failures": [str(failure) for failure in failures],
+        "sourceState": dict(source_state or {}),
     }
 
 
@@ -119,10 +164,12 @@ def _batch_path_from_entry(entry: object) -> str:
 def manifest_batch_paths(payload: Mapping[str, Any]) -> list[str]:
     batch_entries = payload.get("batches")
     if isinstance(batch_entries, list):
-        paths = [_batch_path_from_entry(entry) for entry in batch_entries]
-        paths = [path for path in paths if path]
-        if paths:
-            return paths
+        paths = [
+            _batch_path_from_entry(entry)
+            for entry in batch_entries
+            if not isinstance(entry, Mapping) or entry.get("changed", True)
+        ]
+        return [path for path in paths if path]
 
     batch_paths = payload.get("batchPaths")
     if isinstance(batch_paths, list):

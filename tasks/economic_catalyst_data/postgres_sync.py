@@ -261,3 +261,41 @@ def upsert_source_state(
                 ),
             )
 
+
+def load_source_state(dsn: str, *, state_type: str = "cursor") -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    source_name,
+                    dataset_name,
+                    cursor_value,
+                    last_ingested_at,
+                    metadata,
+                    updated_at
+                FROM core.economic_catalyst_source_state
+                WHERE state_type = %s
+                """,
+                (str(state_type or "").strip(),),
+            )
+            for row in cur.fetchall() or []:
+                metadata = row[4] or {}
+                if isinstance(metadata, str):
+                    try:
+                        metadata = json.loads(metadata)
+                    except json.JSONDecodeError:
+                        metadata = {}
+                rows.append(
+                    {
+                        "source_name": row[0],
+                        "dataset_name": row[1],
+                        "cursor_value": row[2],
+                        "last_ingested_at": row[3],
+                        "metadata": metadata if isinstance(metadata, dict) else {},
+                        "updated_at": row[5],
+                    }
+                )
+    return rows
+

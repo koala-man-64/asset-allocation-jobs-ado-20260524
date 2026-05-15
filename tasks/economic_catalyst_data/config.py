@@ -66,6 +66,14 @@ def _csv_or_default(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(part.strip() for part in text.split(",") if part.strip()))
 
 
+def _csv_or_empty(*names: str) -> tuple[str, ...]:
+    for name in names:
+        text = _strip(os.environ.get(name))
+        if text:
+            return tuple(dict.fromkeys(part.strip() for part in text.split(",") if part.strip()))
+    return ()
+
+
 def _json_list(raw: str) -> list[Any]:
     text = _strip(raw)
     if not text:
@@ -155,6 +163,11 @@ class EconomicCatalystConfig:
     backfill_start_at: datetime | None
     backfill_end_at: datetime | None
     backfill_window_days: int
+    enabled_sources: tuple[str, ...]
+    disabled_sources: tuple[str, ...]
+    source_cadence_minutes: dict[str, int]
+    disable_dedupe: bool
+    disable_cadence: bool
     fred_api_key: str
     alpha_vantage_api_key: str
     alpha_vantage_circuit_failure_threshold: int
@@ -197,6 +210,16 @@ class EconomicCatalystConfig:
             http_timeout_seconds = float(timeout_raw)
         except Exception:
             http_timeout_seconds = 30.0
+        source_cadence_minutes = {
+            source_name: max(
+                1,
+                _env_int(
+                    f"ECONOMIC_CATALYST_CADENCE_{source_name.upper()}_MINUTES",
+                    constants.DEFAULT_SOURCE_CADENCE_MINUTES.get(source_name, 60),
+                ),
+            )
+            for source_name in constants.ALL_SOURCES
+        }
         return EconomicCatalystConfig(
             bronze_container=_env_text("AZURE_CONTAINER_BRONZE", "bronze"),
             silver_container=_env_text("AZURE_CONTAINER_SILVER", "silver"),
@@ -209,6 +232,17 @@ class EconomicCatalystConfig:
             backfill_start_at=backfill_start_at,
             backfill_end_at=backfill_end_at,
             backfill_window_days=max(1, _env_int("ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS", 31)),
+            enabled_sources=_csv_or_empty(
+                "ECONOMIC_CATALYST_ENABLED_SOURCES",
+                "ECONOMIC_CATALYST_SOURCE_ALLOWLIST",
+            ),
+            disabled_sources=_csv_or_empty(
+                "ECONOMIC_CATALYST_DISABLED_SOURCES",
+                "ECONOMIC_CATALYST_SOURCE_DENYLIST",
+            ),
+            source_cadence_minutes=source_cadence_minutes,
+            disable_dedupe=_env_bool("ECONOMIC_CATALYST_DISABLE_DEDUPE", False),
+            disable_cadence=_env_bool("ECONOMIC_CATALYST_DISABLE_CADENCE", False),
             fred_api_key=_env_text("FRED_API_KEY"),
             alpha_vantage_api_key=_env_text("ALPHA_VANTAGE_API_KEY"),
             alpha_vantage_circuit_failure_threshold=max(1, _env_int("ALPHA_VANTAGE_CIRCUIT_FAILURE_THRESHOLD", 3)),
@@ -264,7 +298,21 @@ class EconomicCatalystConfig:
             sources.append("alpaca_news")
         if self.alpha_vantage_api_key:
             sources.append("alpha_vantage_news")
-        return tuple(dict.fromkeys(source for source in sources if source in constants.ALL_SOURCES))
+        enabled = {source for source in self.enabled_sources if source in constants.ALL_SOURCES}
+        disabled = {source for source in self.disabled_sources if source in constants.ALL_SOURCES}
+        filtered = tuple(dict.fromkeys(source for source in sources if source in constants.ALL_SOURCES))
+        if enabled:
+            filtered = tuple(source for source in filtered if source in enabled)
+        if disabled:
+            filtered = tuple(source for source in filtered if source not in disabled)
+        return filtered
+
+    def source_cadence_minutes_for(self, source_name: str) -> int:
+        source = _strip(source_name)
+        return max(
+            1,
+            int(self.source_cadence_minutes.get(source, constants.DEFAULT_SOURCE_CADENCE_MINUTES.get(source, 60))),
+        )
 
     def source_configuration_errors(self, source_names: tuple[str, ...] | None = None) -> dict[str, str]:
         selected = tuple(dict.fromkeys(source_names or self.configured_sources()))

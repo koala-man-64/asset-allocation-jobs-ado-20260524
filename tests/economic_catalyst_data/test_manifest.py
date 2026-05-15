@@ -41,6 +41,36 @@ def test_content_hash_for_json_payload_is_order_stable() -> None:
     )
 
 
+def test_content_hash_for_ics_text_ignores_generated_timestamps() -> None:
+    first = "BEGIN:VCALENDAR\r\nDTSTAMP:20260514T120000Z\r\nSUMMARY:CPI\r\nEND:VCALENDAR\r\n"
+    second = "BEGIN:VCALENDAR\nDTSTAMP:20260515T120000Z\nSUMMARY:CPI\nEND:VCALENDAR\n"
+    changed = "BEGIN:VCALENDAR\nDTSTAMP:20260515T120000Z\nSUMMARY:PPI\nEND:VCALENDAR\n"
+
+    assert manifest.content_hash_for_payload(first, payload_format="ics") == manifest.content_hash_for_payload(
+        second,
+        payload_format="ics",
+    )
+    assert manifest.content_hash_for_payload(first, payload_format="ics") != manifest.content_hash_for_payload(
+        changed,
+        payload_format="ics",
+    )
+
+
+def test_content_hash_for_html_text_ignores_generated_markers() -> None:
+    first = "<html><body><p>Last updated on May 14, 2026</p><h1>CPI</h1></body></html>"
+    second = "<html>\n<body><p>Last updated on May 15, 2026</p><h1>CPI</h1></body>\n</html>"
+    changed = "<html><body><p>Last updated on May 15, 2026</p><h1>PPI</h1></body></html>"
+
+    assert manifest.content_hash_for_payload(first, payload_format="html") == manifest.content_hash_for_payload(
+        second,
+        payload_format="html",
+    )
+    assert manifest.content_hash_for_payload(first, payload_format="html") != manifest.content_hash_for_payload(
+        changed,
+        payload_format="html",
+    )
+
+
 def test_bronze_manifest_payload_emits_batches_and_legacy_batch_paths() -> None:
     batch = _batch()
     raw_path = "economic-catalyst/runs/run-1/raw/fred_releases/release_dates.json"
@@ -74,3 +104,21 @@ def test_manifest_batch_paths_falls_back_to_legacy_batch_paths() -> None:
     payload = {"version": 1, "batchPaths": ["legacy/path.json"]}
 
     assert manifest.manifest_batch_paths(payload) == ["legacy/path.json"]
+
+
+def test_manifest_batch_paths_skips_unchanged_new_shape_entries() -> None:
+    payload = {
+        "version": 1,
+        "batchPaths": ["legacy/path.json"],
+        "batches": [
+            {
+                "source": "fred_releases",
+                "dataset": "release_dates",
+                "contentHash": "abc",
+                "changed": False,
+                "canonicalPath": "canonical/path.json",
+            }
+        ],
+    }
+
+    assert manifest.manifest_batch_paths(payload) == []

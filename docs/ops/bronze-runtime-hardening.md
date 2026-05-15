@@ -7,8 +7,12 @@ This runbook covers the Bronze deployment controls added after the April 2026 li
 - Rendered job manifests remain the source of truth for ACA Jobs.
 - `scripts/workflows/render_and_apply_job_manifests.py` rejects prod `ASSET_ALLOCATION_API_BASE_URL` values that point at public `*.azurecontainerapps.io` hosts unless `ALLOW_PUBLIC_ASSET_ALLOCATION_API_BASE_URL=true` is set for an approved emergency rollback.
 - `scripts/workflows/verify_deployed_job_runtime.py` compares every rendered job manifest to the live ACA Job after deploy. It checks trigger type, cron, retry limit, timeout, image, env var presence and values, and secretRef names without printing env values.
-- Safe Bronze defaults keep cadence and bounds explicit without disabling configured sources:
+- Safe Bronze defaults keep cadence and bounds explicit, and keep current provider-failure kill switches visible:
   - `ECONOMIC_CATALYST_GENERAL_POLL_MINUTES=30`
+  - `ECONOMIC_CATALYST_DISABLE_CADENCE=false`
+  - `ECONOMIC_CATALYST_DISABLE_DEDUPE=false`
+  - `ECONOMIC_CATALYST_DISABLED_SOURCES=bls_release_calendar,massive_news,alpaca_news` until the current provider-side 403/400 failures are resolved.
+  - Source-specific economic catalyst cadence defaults: daily for official calendar feeds, 12 hours for Treasury auctions, hourly for FRED and Nasdaq tables, and 15 minutes for headline feeds.
   - `QUIVER_DATA_JOB_MODE=incremental`
   - `QUIVER_DATA_MAX_PAGES_PER_REQUEST=500`
   - `QUIVER_DATA_DELTA_OVERLAP_DAYS=7`
@@ -75,7 +79,7 @@ ContainerAppConsoleLogs_CL
 1. Run the deploy workflow and require runtime verification to pass.
 2. Manually start `bronze-quiver-job`; expect Quiver client startup, bronze publication, a health marker, and a Silver trigger after success.
 3. Manually start `bronze-market-job`; expect Massive and Alpha Vantage source setup and a Silver trigger after success.
-4. Manually start `bronze-economic-catalyst-job`; expect a weekday 30-minute cadence and configured sources selected from concrete URLs, secrets, and table mappings.
+4. Manually start `bronze-economic-catalyst-job`; expect a weekday 30-minute schedule with per-source cadence decisions, changed/unchanged batch counts, and configured sources selected from concrete URLs, secrets, table mappings, and source allow/deny controls.
 5. Manually start `bronze-earnings-job` only after Alpha Vantage listing-status returns non-empty symbols through the internal control plane.
 6. Include `bronze-finance-job` and `bronze-price-target-job` in the same live status check to confirm no unrelated regression.
 

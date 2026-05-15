@@ -74,6 +74,22 @@ ECONOMIC_CATALYST_STRUCTURED_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy
 ECONOMIC_CATALYST_HEADLINE_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Rolling headline replay window for economic catalyst ingestion.
 ECONOMIC_CATALYST_FUTURE_SCHEDULE_DAYS,deploy_var,variable,deploy_config,true,Forward schedule horizon in days for economic catalyst event pulls.
 ECONOMIC_CATALYST_GENERAL_POLL_MINUTES,deploy_var,variable,deploy_config,true,General full-source polling cadence in minutes for the bronze economic catalyst job.
+ECONOMIC_CATALYST_ENABLED_SOURCES,deploy_var,variable,deploy_config,true,Optional comma-separated allow list for economic catalyst Bronze sources.
+ECONOMIC_CATALYST_DISABLED_SOURCES,deploy_var,variable,deploy_config,true,Optional comma-separated deny list for economic catalyst Bronze sources.
+ECONOMIC_CATALYST_DISABLE_DEDUPE,deploy_var,variable,deploy_config,true,Set true to force Bronze to write every fetched economic catalyst batch even when contentHash is unchanged.
+ECONOMIC_CATALYST_DISABLE_CADENCE,deploy_var,variable,deploy_config,true,Set true to use legacy full/hot-window source selection instead of source-specific cadences.
+ECONOMIC_CATALYST_CADENCE_FRED_RELEASES_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for FRED economic catalyst release dates.
+ECONOMIC_CATALYST_CADENCE_BLS_RELEASE_CALENDAR_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for the BLS release calendar.
+ECONOMIC_CATALYST_CADENCE_BEA_RELEASE_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for the BEA release schedule.
+ECONOMIC_CATALYST_CADENCE_FOMC_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for FOMC schedule sources.
+ECONOMIC_CATALYST_CADENCE_ECB_POLICY_CALENDAR_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for the ECB policy calendar.
+ECONOMIC_CATALYST_CADENCE_BOE_MPC_CALENDAR_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for BOE MPC dates.
+ECONOMIC_CATALYST_CADENCE_BOJ_RELEASE_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for BOJ release schedule sources.
+ECONOMIC_CATALYST_CADENCE_TREASURY_AUCTION_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Treasury auction schedules.
+ECONOMIC_CATALYST_CADENCE_NASDAQ_TABLES_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Nasdaq economic catalyst tables.
+ECONOMIC_CATALYST_CADENCE_MASSIVE_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Massive economic catalyst headlines.
+ECONOMIC_CATALYST_CADENCE_ALPACA_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Alpaca economic catalyst headlines.
+ECONOMIC_CATALYST_CADENCE_ALPHA_VANTAGE_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Alpha Vantage economic catalyst headlines.
 ECONOMIC_CATALYST_JOB_MODE,deploy_var,variable,deploy_config,true,Economic catalyst bronze mode. Use incremental for scheduled runs and historical_backfill for operator backfills.
 ECONOMIC_CATALYST_BACKFILL_START_DATE,deploy_var,variable,deploy_config,true,Oldest date requested by economic catalyst historical_backfill mode.
 ECONOMIC_CATALYST_BACKFILL_END_DATE,deploy_var,variable,deploy_config,false,Optional end date for economic catalyst historical_backfill mode. Leave unset to backfill through the current forward horizon.
