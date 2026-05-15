@@ -439,6 +439,70 @@ def user_assigned_identity_ids(payload: dict[str, object]) -> tuple[str, ...]:
     return tuple(identity_ids)
 
 
+def _configuration(payload: dict[str, object]) -> dict[str, object]:
+    properties = payload.get("properties") if isinstance(payload.get("properties"), dict) else {}
+    configuration = properties.get("configuration") if isinstance(properties, dict) else {}
+    return configuration if isinstance(configuration, dict) else {}
+
+
+def _trigger_config(configuration: dict[str, object], trigger_type: str) -> dict[str, object]:
+    key_by_trigger = {
+        "event": "eventTriggerConfig",
+        "manual": "manualTriggerConfig",
+        "schedule": "scheduleTriggerConfig",
+    }
+    key = key_by_trigger.get(trigger_type.strip().lower())
+    value = configuration.get(key) if key else None
+    return value if isinstance(value, dict) else {}
+
+
+def _append_cli_value(command: list[str], flag: str, value: object) -> None:
+    if value is None:
+        return
+    text = str(value).strip()
+    if text:
+        command.extend([flag, text])
+
+
+def reassert_job_runtime_settings(
+    *,
+    job_name: str,
+    resource_group: str,
+    rendered_payload: dict[str, object],
+) -> None:
+    configuration = _configuration(rendered_payload)
+    trigger_type = str(configuration.get("triggerType") or "").strip()
+    if not trigger_type:
+        return
+
+    command = [
+        "az",
+        "containerapp",
+        "job",
+        "update",
+        "--name",
+        job_name,
+        "--resource-group",
+        resource_group,
+        "--trigger-type",
+        trigger_type,
+    ]
+    _append_cli_value(command, "--replica-retry-limit", configuration.get("replicaRetryLimit"))
+    _append_cli_value(command, "--replica-timeout", configuration.get("replicaTimeout"))
+
+    trigger_config = _trigger_config(configuration, trigger_type)
+    if trigger_type.lower() == "schedule":
+        cron_expression = str(trigger_config.get("cronExpression") or "").strip()
+        if not cron_expression:
+            raise SystemExit(f"{job_name}: scheduled job manifest is missing scheduleTriggerConfig.cronExpression.")
+        command.extend(["--cron-expression", cron_expression])
+
+    _append_cli_value(command, "--parallelism", trigger_config.get("parallelism"))
+    _append_cli_value(command, "--replica-completion-count", trigger_config.get("replicaCompletionCount"))
+    command.append("--only-show-errors")
+    subprocess.check_call(command)
+
+
 def ensure_job_user_assigned_identities(
     *,
     job_name: str,
@@ -552,6 +616,11 @@ def render_and_apply_manifests(
                 "--yaml",
                 str(rendered_path),
             ]
+        )
+        reassert_job_runtime_settings(
+            job_name=job_name,
+            resource_group=resource_group,
+            rendered_payload=rendered_payload,
         )
         ensure_job_user_assigned_identities(
             job_name=job_name,

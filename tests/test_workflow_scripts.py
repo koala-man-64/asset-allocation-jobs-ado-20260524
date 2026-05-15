@@ -931,6 +931,108 @@ def test_render_and_apply_manifests_renders_env_and_uses_update_or_create(
     assert commands[1][3] == "create"
 
 
+def test_render_and_apply_manifests_reasserts_schedule_runtime_after_yaml_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    (deploy_dir / "job_schedule.yaml").write_text(
+        "\n".join(
+            [
+                "name: bronze-quiver-job",
+                "tags:",
+                "  job-category: data-pipeline",
+                "  job-key: quiver",
+                "  job-role: load",
+                "  trigger-owner: schedule",
+                "properties:",
+                "  configuration:",
+                "    triggerType: Schedule",
+                "    scheduleTriggerConfig:",
+                "      cronExpression: \"0 */4 * * 1-5\"",
+                "      parallelism: 1",
+                "      replicaCompletionCount: 1",
+                "    replicaRetryLimit: 3",
+                "    replicaTimeout: 14400",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: True)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: commands.append(list(command)))
+
+    module.render_and_apply_manifests(
+        deploy_dir=deploy_dir,
+        rendered_dir=rendered_dir,
+        resource_group="rg",
+        environment={},
+    )
+
+    assert commands[0][3] == "update"
+    assert "--yaml" in commands[0]
+    runtime_command = commands[1]
+    assert runtime_command[:4] == ["az", "containerapp", "job", "update"]
+    assert runtime_command[runtime_command.index("--trigger-type") + 1] == "Schedule"
+    assert runtime_command[runtime_command.index("--cron-expression") + 1] == "0 */4 * * 1-5"
+    assert runtime_command[runtime_command.index("--parallelism") + 1] == "1"
+    assert runtime_command[runtime_command.index("--replica-completion-count") + 1] == "1"
+    assert runtime_command[runtime_command.index("--replica-retry-limit") + 1] == "3"
+    assert runtime_command[runtime_command.index("--replica-timeout") + 1] == "14400"
+
+
+def test_render_and_apply_manifests_reasserts_manual_runtime_after_yaml_apply(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    (deploy_dir / "job_manual.yaml").write_text(
+        "\n".join(
+            [
+                "name: silver-quiver-data-job",
+                "tags:",
+                "  job-category: data-pipeline",
+                "  job-key: quiver",
+                "  job-role: transform",
+                "  trigger-owner: pipeline-chain",
+                "properties:",
+                "  configuration:",
+                "    triggerType: Manual",
+                "    manualTriggerConfig:",
+                "      parallelism: 1",
+                "      replicaCompletionCount: 1",
+                "    replicaRetryLimit: 3",
+                "    replicaTimeout: 14400",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: True)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: commands.append(list(command)))
+
+    module.render_and_apply_manifests(
+        deploy_dir=deploy_dir,
+        rendered_dir=rendered_dir,
+        resource_group="rg",
+        environment={},
+    )
+
+    runtime_command = commands[1]
+    assert runtime_command[runtime_command.index("--trigger-type") + 1] == "Manual"
+    assert "--cron-expression" not in runtime_command
+    assert runtime_command[runtime_command.index("--parallelism") + 1] == "1"
+    assert runtime_command[runtime_command.index("--replica-completion-count") + 1] == "1"
+
+
 def test_render_and_apply_manifests_stamps_job_provenance_tags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
