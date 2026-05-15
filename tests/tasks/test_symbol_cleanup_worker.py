@@ -362,7 +362,7 @@ def test_main_drains_multiple_queued_items_in_one_pass(monkeypatch: pytest.Monke
     monkeypatch.setattr(worker.logger, "exception", lambda *args, **kwargs: None)
 
     queue = [_work_item(work_id="work-1"), _work_item(work_id="work-2", symbol="QQQ")]
-    completed: list[str] = []
+    completed: list[tuple[str, SymbolEnrichmentResolveResponse | None]] = []
 
     class _FakeRepo:
         def __init__(self, *, transport) -> None:
@@ -388,7 +388,7 @@ def test_main_drains_multiple_queued_items_in_one_pass(monkeypatch: pytest.Monke
             )
 
         def complete_work(self, work_id: str, *, result=None):
-            completed.append(work_id)
+            completed.append((work_id, result))
 
         def fail_work(self, work_id: str, *, error: str) -> None:
             raise AssertionError("fail_work should not run for successful items")
@@ -405,7 +405,10 @@ def test_main_drains_multiple_queued_items_in_one_pass(monkeypatch: pytest.Monke
     )
 
     assert worker.main() == 0
-    assert completed == ["work-1", "work-2"]
+    assert [work_id for work_id, _result in completed] == ["work-1", "work-2"]
+    assert completed[0][1] is not None
+    assert completed[0][1].profile.sector_norm == "Technology"
+    assert completed[0][1].model == "gpt-5.4-mini"
 
 
 def test_main_continues_after_item_failure_and_returns_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -36,10 +36,10 @@ def test_sqlalchemy_declared_in_pyproject_runtime_dependencies() -> None:
     assert '"sqlalchemy==' in text, "pyproject runtime dependencies must include pinned sqlalchemy"
 
 
-def test_shared_package_pins_match_intraday_remediation_compatibility_set() -> None:
+def test_shared_package_pins_match_symbol_cleanup_review_contract_set() -> None:
     expected = {
-        "asset-allocation-contracts": "3.25.0",
-        "asset-allocation-runtime-common": "3.10.0",
+        "asset-allocation-contracts": "3.26.0",
+        "asset-allocation-runtime-common": "3.11.0",
     }
 
     for package_name, expected_version in expected.items():
