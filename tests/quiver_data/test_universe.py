@@ -49,6 +49,8 @@ def _config(**overrides) -> QuiverDataConfig:
         "symbol_limit": 500,
         "page_size": 100,
         "max_pages_per_request": 0,
+        "delta_overlap_days": 7,
+        "bootstrap_lookback_days": 30,
         "min_event_date": None,
         "sec13f_today_only": False,
         "postgres_dsn": "postgresql://example",

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -107,6 +107,8 @@ def _config(**overrides) -> QuiverDataConfig:
         "symbol_limit": 500,
         "page_size": 100,
         "max_pages_per_request": 0,
+        "delta_overlap_days": 7,
+        "bootstrap_lookback_days": 30,
         "min_event_date": None,
         "sec13f_today_only": False,
         "postgres_dsn": None,
@@ -143,6 +145,7 @@ def test_build_requests_historical_backfill_only_includes_historical_ticker_feed
         _FakeClient(),
         _config(job_mode="historical_backfill", historical_batch_size=2),
         selected_symbols=("AAPL", "MSFT"),
+        delta_start_date=date(2026, 5, 8),
     )
 
     ids = [(request.source_dataset, request.requested_symbol) for request in requests]
@@ -154,6 +157,62 @@ def test_build_requests_historical_backfill_only_includes_historical_ticker_feed
     assert ("patents_historical", "MSFT") in ids
     assert ("congress_trading_live", None) not in ids
     assert ("insiders_live", "AAPL") not in ids
+    assert all(request.delta_start_date is None for request in requests)
+
+
+def test_incremental_delta_start_uses_last_success_minus_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        bronze,
+        "load_last_success",
+        lambda _key: datetime(2026, 5, 15, 10, 54, tzinfo=timezone.utc),
+    )
+
+    delta_start = bronze._resolve_incremental_delta_start_date(_config(delta_overlap_days=7))
+
+    assert delta_start == date(2026, 5, 8)
+
+
+def test_incremental_delta_start_bootstraps_from_utc_now_when_no_last_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bronze, "load_last_success", lambda _key: None)
+
+    delta_start = bronze._resolve_incremental_delta_start_date(
+        _config(bootstrap_lookback_days=30),
+        now=datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert delta_start == date(2026, 4, 15)
+
+
+def test_historical_backfill_has_no_delta_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bronze, "load_last_success", lambda _key: datetime(2026, 5, 15, tzinfo=timezone.utc))
+
+    assert bronze._resolve_incremental_delta_start_date(_config(job_mode="historical_backfill")) is None
+
+
+def test_government_contracts_all_live_passes_delta_date_to_gateway() -> None:
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-05-14"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=100, max_pages_per_request=500),
+            selected_symbols=(),
+            delta_start_date=date(2026, 5, 8),
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    calls = [call[1] for call in client.calls if call[0] == "get_live_gov_contracts_all"]
+    assert calls == [{"date": "2026-05-08", "page": 1, "page_size": 100}]
+    assert result.metadata["deltaStartDate"] == "2026-05-08"
+    assert result.metadata["cursorKey"] == "government_contracts_all_live:date=2026-05-08"
 
 
 def test_paginated_request_fetches_until_short_page() -> None:
@@ -316,6 +375,30 @@ def test_cursor_paginated_request_resets_out_of_range_saved_cursor_before_reques
     assert result.metadata["nextPage"] == 1
     assert result.metadata["providerMaxPage"] == 10000
     assert any("saved_next_page=10001" in message for message in warnings)
+
+
+def test_delta_window_cursor_ignores_stale_saved_page_from_old_window() -> None:
+    client = _FakeClient()
+    client.pages["get_live_gov_contracts_all"] = {
+        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-05-14"}],
+    }
+    request = _request_by_id(
+        _build_requests(
+            client,
+            _config(page_size=2, max_pages_per_request=5),
+            selected_symbols=(),
+            paginated_cursors={"government_contracts_all_live": {"next_page": 4501}},
+            delta_start_date=date(2026, 5, 8),
+        ),
+        "government_contracts_all_live",
+        None,
+    )
+
+    result = request.fetch()
+
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [1]
+    assert result.metadata["startPage"] == 1
+    assert result.metadata["cursorKey"] == "government_contracts_all_live:date=2026-05-08"
 
 
 def test_cursor_paginated_request_resets_cursor_at_provider_page_limit() -> None:
@@ -486,7 +569,12 @@ def _success_request(dataset: str, symbol: str | None = None) -> QuiverSourceReq
     )
 
 
-def _cursor_success_request(*, next_page: int = 501) -> QuiverSourceRequest:
+def _cursor_success_request(
+    *,
+    next_page: int = 501,
+    cursor_key: str = "government_contracts_all_live",
+    delta_start_date: str | None = None,
+) -> QuiverSourceRequest:
     return QuiverSourceRequest(
         source_dataset="government_contracts_all_live",
         dataset_family="government_contracts_all",
@@ -508,7 +596,8 @@ def _cursor_success_request(*, next_page: int = 501) -> QuiverSourceRequest:
                 "startPage": 1,
                 "lastPageFetched": 500,
                 "nextPage": next_page,
-                "cursorKey": "government_contracts_all_live",
+                "cursorKey": cursor_key,
+                "deltaStartDate": delta_start_date,
                 "minEventDate": "2020-01-01",
                 "oldestEventDate": "2025-05-16",
                 "dateTargetHit": False,
@@ -518,8 +607,9 @@ def _cursor_success_request(*, next_page: int = 501) -> QuiverSourceRequest:
         ),
         start_page=1,
         allow_partial_on_page_cap=True,
-        cursor_key="government_contracts_all_live",
+        cursor_key=cursor_key,
         date_stop_field="action_date",
+        delta_start_date=date.fromisoformat(delta_start_date) if delta_start_date else None,
     )
 
 
@@ -578,6 +668,7 @@ def _run_quiver_main_with_requests(
     monkeypatch.setattr(bronze, "QuiverGatewayClient", _FakeGateway)
     monkeypatch.setattr(bronze, "_load_symbol_batch_plan", lambda _config: plan)
     monkeypatch.setattr(bronze, "_load_paginated_cursors", lambda _config: {})
+    monkeypatch.setattr(bronze, "load_last_success", lambda _key: None)
     monkeypatch.setattr(bronze, "_build_requests", lambda *_args, **_kwargs: requests)
     monkeypatch.setattr(bronze, "_run_id", lambda: "run-1")
     monkeypatch.setattr(bronze, "bucket_rows", lambda *_args, **_kwargs: {"A": [{"value": 1}]})
@@ -661,6 +752,7 @@ def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: 
                 "stop_reason": "max_pages_reached",
                 "cap_hit": True,
                 "min_event_date": "2020-01-01",
+                "delta_start_date": None,
                 "oldest_event_date": "2025-05-16",
                 "date_target_hit": False,
                 "date_stop_field": "action_date",
@@ -670,6 +762,28 @@ def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: 
         }
     ]
     assert any("page budget reached" in message for message in result["warnings"])
+
+
+def test_main_delta_page_cap_does_not_advance_last_success_but_saves_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor_key = "government_contracts_all_live:date=2026-05-08"
+    result = _run_quiver_main_with_requests(
+        monkeypatch,
+        [_cursor_success_request(next_page=501, cursor_key=cursor_key, delta_start_date="2026-05-08")],
+    )
+
+    paginated_updates = [
+        payload
+        for key, payload in result["saved_watermarks"]
+        if key == bronze._paginated_cursor_watermark_key("incremental")
+    ]
+    assert result["exit_code"] == 1
+    assert result["saved_success"] == []
+    assert paginated_updates
+    assert paginated_updates[0][cursor_key]["next_page"] == 501
+    assert paginated_updates[0][cursor_key]["delta_start_date"] == "2026-05-08"
+    assert any("scheduled delta window incomplete" in message for message in result["saved_json"][1][0]["failures"])
 
 
 def test_main_does_not_advance_paginated_cursor_after_raw_persist_failure(monkeypatch: pytest.MonkeyPatch) -> None:

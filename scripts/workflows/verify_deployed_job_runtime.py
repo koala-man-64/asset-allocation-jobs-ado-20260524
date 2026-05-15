@@ -27,7 +27,8 @@ _REQUIRED_QUIVER_RUNTIME = {
         "env": {
             "QUIVER_DATA_JOB_MODE": "incremental",
             "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
-            "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+            "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+            "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
             "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
             "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
         },

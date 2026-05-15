@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from asset_allocation_runtime_common.market_data import core as mdc
@@ -13,7 +13,7 @@ except Exception:  # pragma: no cover - runtime package pin can lag during local
     QuiverGatewayClient = None  # type: ignore[assignment]
 
 from tasks.common.job_status import resolve_provider_gated_job_run_status
-from tasks.common.watermarks import load_watermarks, save_last_success, save_watermarks
+from tasks.common.watermarks import load_last_success, load_watermarks, save_last_success, save_watermarks
 from tasks.quiver_data import constants
 from tasks.quiver_data.config import QuiverDataConfig
 from tasks.quiver_data.storage import computed_at_iso, write_domain_artifact
@@ -55,6 +55,7 @@ class QuiverSourceRequest:
     allow_partial_on_page_cap: bool = False
     cursor_key: str | None = None
     date_stop_field: str | None = None
+    delta_start_date: date | None = None
 
 
 class QuiverRequestFetchError(RuntimeError):
@@ -90,6 +91,44 @@ def _cursor_watermark_key(job_mode: str) -> str:
 
 def _paginated_cursor_watermark_key(job_mode: str) -> str:
     return f"{_PAGINATED_CURSOR_KEY_PREFIX}_{str(job_mode or '').strip().lower()}"
+
+
+def _utc_date(value: object) -> date | None:
+    if isinstance(value, datetime):
+        timestamp = value
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc).date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, dict):
+        for key in ("completed_at", "completedAt", "updated_at", "updatedAt", "timestamp"):
+            parsed = _utc_date(value.get(key))
+            if parsed is not None:
+                return parsed
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if len(text) >= 10 and text[4:5] == "-" and text[7:8] == "-":
+        try:
+            return date.fromisoformat(text[:10])
+        except Exception:
+            return None
+    return None
+
+
+def _resolve_incremental_delta_start_date(
+    config: QuiverDataConfig,
+    *,
+    now: datetime | None = None,
+) -> date | None:
+    if config.job_mode != "incremental":
+        return None
+    last_success_date = _utc_date(load_last_success(_last_success_key(config.job_mode)))
+    if last_success_date is not None:
+        return last_success_date - timedelta(days=config.delta_overlap_days)
+    current = now or datetime.now(timezone.utc)
+    return current.astimezone(timezone.utc).date() - timedelta(days=config.bootstrap_lookback_days)
 
 
 def _batch_size_for_mode(config: QuiverDataConfig) -> int:
@@ -188,9 +227,16 @@ def _paginated_cursor_start_page(cursor_items: dict[str, Any], source_dataset: s
     return start_page
 
 
-def _paginated_cursor_key(source_dataset: str, requested_symbol: str | None = None) -> str:
+def _paginated_cursor_key(
+    source_dataset: str,
+    requested_symbol: str | None = None,
+    *,
+    delta_start_date: date | None = None,
+) -> str:
     clean_dataset = str(source_dataset or "").strip()
     clean_symbol = str(requested_symbol or "").strip().upper()
+    if delta_start_date is not None:
+        clean_dataset = f"{clean_dataset}:date={delta_start_date.isoformat()}"
     if not clean_symbol:
         return clean_dataset
     return f"{clean_dataset}:{clean_symbol}"
@@ -229,6 +275,7 @@ def _build_paginated_cursor_update(
             "stop_reason": metadata.get("stopReason"),
             "cap_hit": bool(metadata.get("capHit")),
             "min_event_date": metadata.get("minEventDate"),
+            "delta_start_date": metadata.get("deltaStartDate"),
             "oldest_event_date": metadata.get("oldestEventDate"),
             "date_target_hit": bool(metadata.get("dateTargetHit")),
             "date_stop_field": metadata.get("dateStopField"),
@@ -332,6 +379,7 @@ def _request_metadata(
         "maxPages": None,
         "stopReason": stop_reason,
         "capHit": bool(cap_hit),
+        "deltaStartDate": request.delta_start_date.isoformat() if request.delta_start_date is not None else None,
         "oldestEventDate": oldest_event_date.isoformat() if oldest_event_date is not None else None,
         "datedRowsFetched": int(dated_rows_fetched),
         "dateTargetHit": bool(date_target_hit),
@@ -468,6 +516,7 @@ def _fetch_paginated_request(
                 f"pages_fetched={pages_fetched} "
                 f"rows_fetched={len(rows)} "
                 f"date_stop_field={request.date_stop_field or ''} "
+                f"delta_start_date={request.delta_start_date.isoformat() if request.delta_start_date else ''} "
                 f"min_event_date={config.min_event_date.isoformat() if config.min_event_date else ''} "
                 f"oldest_event_date={oldest_event_date.isoformat() if oldest_event_date else ''} "
                 f"date_target_hit={str(date_target_hit).lower()}"
@@ -570,6 +619,7 @@ def _paginated_request(
     allow_partial_on_page_cap: bool = False,
     cursor_key: str | None = None,
     date_stop_field: str | None = None,
+    delta_start_date: date | None = None,
 ) -> QuiverSourceRequest:
     def fetch() -> RequestFetchResult:
         return _fetch_paginated_request(request, config, page_callback)
@@ -584,6 +634,7 @@ def _paginated_request(
         allow_partial_on_page_cap=allow_partial_on_page_cap,
         cursor_key=cursor_key,
         date_stop_field=date_stop_field or _event_date_field(dataset_family),
+        delta_start_date=delta_start_date,
     )
     return request
 
@@ -603,6 +654,7 @@ def _log_request_fetch(metadata: dict[str, Any]) -> None:
         f"pages_fetched={metadata.get('pagesFetched')} "
         f"rows_fetched={metadata.get('rowsFetched')} "
         f"date_stop_field={metadata.get('dateStopField') or ''} "
+        f"delta_start_date={metadata.get('deltaStartDate') or ''} "
         f"min_event_date={metadata.get('minEventDate') or ''} "
         f"oldest_event_date={metadata.get('oldestEventDate') or ''} "
         f"date_target_hit={str(metadata.get('dateTargetHit')).lower()} "
@@ -617,8 +669,13 @@ def _build_incremental_live_requests(
     config: QuiverDataConfig,
     *,
     paginated_cursors: dict[str, Any] | None = None,
+    delta_start_date: date | None = None,
 ) -> list[QuiverSourceRequest]:
     cursor_items = paginated_cursors or {}
+    gov_contracts_all_cursor_key = _paginated_cursor_key(
+        _GOV_CONTRACTS_ALL_LIVE_DATASET,
+        delta_start_date=delta_start_date,
+    )
     return [
         _single_request("congress_trading_live", "political_trading", None, lambda: client.get_live_congress_trading()),
         _single_request("senate_trading_live", "political_trading", None, lambda: client.get_live_senate_trading()),
@@ -629,13 +686,18 @@ def _build_incremental_live_requests(
             "government_contracts_all",
             None,
             config,
-            lambda page: client.get_live_gov_contracts_all(page=page, page_size=config.page_size),
+            lambda page: client.get_live_gov_contracts_all(
+                date=delta_start_date.isoformat() if delta_start_date else None,
+                page=page,
+                page_size=config.page_size,
+            ),
             start_page=_paginated_cursor_start_page(
                 cursor_items,
-                _paginated_cursor_key(_GOV_CONTRACTS_ALL_LIVE_DATASET),
+                gov_contracts_all_cursor_key,
             ),
             allow_partial_on_page_cap=True,
-            cursor_key=_paginated_cursor_key(_GOV_CONTRACTS_ALL_LIVE_DATASET),
+            cursor_key=gov_contracts_all_cursor_key,
+            delta_start_date=delta_start_date,
         ),
         _paginated_request(
             "lobbying_live",
@@ -796,6 +858,7 @@ def _build_requests(
     *,
     selected_symbols: tuple[str, ...] | None = None,
     paginated_cursors: dict[str, Any] | None = None,
+    delta_start_date: date | None = None,
 ) -> list[QuiverSourceRequest]:
     symbols = tuple(selected_symbols or ())
     if config.job_mode == "historical_backfill":
@@ -804,6 +867,7 @@ def _build_requests(
         client,
         config,
         paginated_cursors=paginated_cursors,
+        delta_start_date=delta_start_date,
     ) + _build_incremental_ticker_requests(
         client,
         config,
@@ -828,6 +892,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
     job_name = _runtime_job_name(constants.BRONZE_JOB_NAME)
     symbol_batch_plan = _load_symbol_batch_plan(config)
     paginated_cursors = _load_paginated_cursors(config)
+    delta_start_date = _resolve_incremental_delta_start_date(config)
     paginated_cursor_updates: dict[str, dict[str, Any]] = {}
     batch_paths: list[str] = []
     request_fetches: list[dict[str, Any]] = []
@@ -836,6 +901,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
     provider_requests_attempted = 0
     provider_request_failures = 0
     fatal_failures = 0
+    delta_page_cap_hit = False
     failed_requested_symbols: set[str] = set()
 
     try:
@@ -844,6 +910,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
             config,
             selected_symbols=symbol_batch_plan.selected_symbols,
             paginated_cursors=paginated_cursors,
+            delta_start_date=delta_start_date,
         ):
             provider_requests_attempted += 1
             try:
@@ -861,6 +928,12 @@ def main(config: QuiverDataConfig | None = None) -> int:
                     )
                     mdc.write_warning(message)
                     warnings.append(message)
+                    if (
+                        result.metadata.get("sourceDataset") == _GOV_CONTRACTS_ALL_LIVE_DATASET
+                        and result.metadata.get("deltaStartDate")
+                    ):
+                        delta_page_cap_hit = True
+                        failures.append(f"{message}; scheduled delta window incomplete")
             except QuiverRequestFetchError as exc:
                 provider_request_failures += 1
                 request_fetches.append(dict(exc.metadata))
@@ -925,7 +998,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
         gateway_client.close()
 
     status_decision = resolve_provider_gated_job_run_status(
-        fatal_failure_count=fatal_failures,
+        fatal_failure_count=fatal_failures + (1 if delta_page_cap_hit else 0),
         provider_call_count=provider_requests_attempted,
         retryable_provider_failure_count=provider_request_failures,
         warning_count=len(warnings),
@@ -940,6 +1013,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
         "domain": constants.domain_slug_for_layer("bronze"),
         "jobName": job_name,
         "jobMode": config.job_mode,
+        "deltaStartDate": delta_start_date.isoformat() if delta_start_date else None,
         "universeSource": _UNIVERSE_SOURCE,
         "updatedAt": computed_at_iso(),
         "batchPaths": batch_paths,
@@ -963,7 +1037,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
         extra_metadata=manifest,
     )
 
-    if exit_code == 0 and paginated_cursor_updates:
+    if fatal_failures == 0 and paginated_cursor_updates:
         updated_cursors = dict(paginated_cursors)
         updated_cursors.update(paginated_cursor_updates)
         save_watermarks(_paginated_cursor_watermark_key(config.job_mode), updated_cursors)
@@ -981,6 +1055,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
         f"provider_calls_attempted={provider_requests_attempted} "
         f"provider_retryable_failures={provider_request_failures} "
         f"fatal_failures={fatal_failures} "
+        f"delta_page_cap_hit={str(delta_page_cap_hit).lower()} "
         f"all_provider_calls_failed={str(status_decision.all_provider_calls_failed).lower()} "
         f"warning_count={status_decision.warning_count} "
         f"job_status={status}"
@@ -992,6 +1067,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
                 "run_id": run_id,
                 "status": status,
                 "job_mode": config.job_mode,
+                "delta_start_date": delta_start_date.isoformat() if delta_start_date else None,
                 "universe_source": _UNIVERSE_SOURCE,
                 "batch_count": len(batch_paths),
                 "selected_symbols": list(symbol_batch_plan.selected_symbols),

@@ -6,7 +6,8 @@ from datetime import date
 
 _INCREMENTAL_MAX_PAGES_PER_REQUEST_DEFAULT = 500
 _HISTORICAL_MAX_PAGES_PER_REQUEST_DEFAULT = 0
-_INCREMENTAL_MIN_EVENT_DATE_DEFAULT = "2020-01-01"
+_DELTA_OVERLAP_DAYS_DEFAULT = 7
+_BOOTSTRAP_LOOKBACK_DAYS_DEFAULT = 30
 
 
 def _strip(value: object) -> str:
@@ -26,6 +27,13 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except Exception as exc:
         raise ValueError(f"{name} must be an integer.") from exc
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    value = _env_int(name, default)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
 
 
 def _env_date(name: str, default: str = "") -> date | None:
@@ -53,9 +61,7 @@ def _max_pages_default(job_mode: str) -> int:
 
 
 def _min_event_date_default(job_mode: str) -> str:
-    if job_mode == "historical_backfill":
-        return ""
-    return _INCREMENTAL_MIN_EVENT_DATE_DEFAULT
+    return ""
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,8 @@ class QuiverDataConfig:
     symbol_limit: int
     page_size: int
     max_pages_per_request: int
+    delta_overlap_days: int
+    bootstrap_lookback_days: int
     min_event_date: date | None
     sec13f_today_only: bool
     postgres_dsn: str | None
@@ -98,6 +106,11 @@ class QuiverDataConfig:
             symbol_limit=max(0, _env_int("QUIVER_DATA_SYMBOL_LIMIT", 500)),
             page_size=max(1, min(500, _env_int("QUIVER_DATA_PAGE_SIZE", 100))),
             max_pages_per_request=max(0, max_pages_per_request),
+            delta_overlap_days=_env_positive_int("QUIVER_DATA_DELTA_OVERLAP_DAYS", _DELTA_OVERLAP_DAYS_DEFAULT),
+            bootstrap_lookback_days=_env_positive_int(
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS",
+                _BOOTSTRAP_LOOKBACK_DAYS_DEFAULT,
+            ),
             min_event_date=_env_date("QUIVER_DATA_MIN_EVENT_DATE", _min_event_date_default(job_mode)),
             sec13f_today_only=_env_bool("QUIVER_DATA_SEC13F_TODAY_ONLY", False),
             postgres_dsn=_env_text("POSTGRES_DSN") or None,

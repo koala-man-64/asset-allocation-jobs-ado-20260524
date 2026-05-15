@@ -58,7 +58,8 @@ def test_quiver_runtime_invariants_accept_expected_chain() -> None:
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
-                "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+                "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
                 "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
                 "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
             },
@@ -82,7 +83,8 @@ def test_runtime_invariants_accept_rendered_identity_resource_ids() -> None:
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
-                "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+                "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
                 "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
                 "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
             },
@@ -106,7 +108,8 @@ def test_quiver_runtime_invariants_reject_uncapped_bronze_pagination() -> None:
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "0",
-                "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+                "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
                 "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
                 "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
             },
@@ -118,6 +121,45 @@ def test_quiver_runtime_invariants_reject_uncapped_bronze_pagination() -> None:
     assert "bronze-quiver-job: env QUIVER_DATA_MAX_PAGES_PER_REQUEST invariant mismatch: expected 500, found 0" in errors
 
 
+def test_live_runtime_comparison_rejects_stale_bronze_quiver_min_event_date() -> None:
+    rendered = _job(
+        "bronze-quiver-job",
+        trigger_type="Schedule",
+        cron="0 */4 * * 1-5",
+        env={
+            "QUIVER_DATA_JOB_MODE": "incremental",
+            "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
+            "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+            "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
+            "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
+            "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
+        },
+    )
+    live = _job(
+        "bronze-quiver-job",
+        trigger_type="Schedule",
+        cron="0 */4 * * 1-5",
+        env={
+            "QUIVER_DATA_JOB_MODE": "incremental",
+            "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
+            "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+            "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
+            "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+            "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
+            "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
+        },
+    )
+
+    errors = _compare_manifest_to_live(
+        manifest_path=Path("job_bronze_quiver.yaml"),
+        rendered=rendered,
+        live=live,
+        expected_image="example.azurecr.io/jobs@sha256:abc",
+    )
+
+    assert "bronze-quiver-job: unexpected env QUIVER_DATA_MIN_EVENT_DATE" in errors
+
+
 def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
     rendered_jobs = {
         "bronze-quiver-job": _job(
@@ -127,7 +169,8 @@ def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
-                "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+                "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
                 "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
                 "TRIGGER_NEXT_JOB_NAME": "bronze-quiver-data-job",
             },
@@ -151,7 +194,8 @@ def test_runtime_invariants_reject_missing_runtime_identity_lifecycle() -> None:
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
-                "QUIVER_DATA_MIN_EVENT_DATE": "2020-01-01",
+                "QUIVER_DATA_DELTA_OVERLAP_DAYS": "7",
+                "QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS": "30",
                 "QUIVER_DATA_SEC13F_TODAY_ONLY": "false",
                 "TRIGGER_NEXT_JOB_NAME": "silver-quiver-data-job",
             },

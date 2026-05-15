@@ -11,10 +11,11 @@ This runbook covers the Bronze deployment controls added after the April 2026 li
   - `ECONOMIC_CATALYST_GENERAL_POLL_MINUTES=30`
   - `QUIVER_DATA_JOB_MODE=incremental`
   - `QUIVER_DATA_MAX_PAGES_PER_REQUEST=500`
-  - `QUIVER_DATA_MIN_EVENT_DATE=2020-01-01`
+  - `QUIVER_DATA_DELTA_OVERLAP_DAYS=7`
+  - `QUIVER_DATA_BOOTSTRAP_LOOKBACK_DAYS=30`
   - `QUIVER_DATA_SEC13F_TODAY_ONLY=false`
-  - Paginated Quiver feeds use the event-date target as the completion condition and advance by saved page cursors only when the page guard is reached first.
-  - Manual `bronze-quiver` historical backfill starts override `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0` and clear `QUIVER_DATA_MIN_EVENT_DATE` so replay can exhaust pages.
+  - Scheduled `government_contracts_all_live` pulls use the provider `date` filter from the last successful Bronze run minus the overlap, or the bootstrap lookback when no checkpoint exists.
+  - Manual `bronze-quiver` historical backfill starts override `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0` and clear `QUIVER_DATA_MIN_EVENT_DATE` when present so replay can exhaust pages.
 
 Manual drift audit:
 
