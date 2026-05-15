@@ -54,7 +54,7 @@ def test_quiver_runtime_invariants_accept_expected_chain() -> None:
         "bronze-quiver-job": _job(
             "bronze-quiver-job",
             trigger_type="Schedule",
-            cron="0 * * * 1-5",
+            cron="0 */4 * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
@@ -78,7 +78,7 @@ def test_runtime_invariants_accept_rendered_identity_resource_ids() -> None:
         "bronze-quiver-job": _job(
             "bronze-quiver-job",
             trigger_type="Schedule",
-            cron="0 * * * 1-5",
+            cron="0 */4 * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
@@ -102,7 +102,7 @@ def test_quiver_runtime_invariants_reject_uncapped_bronze_pagination() -> None:
         "bronze-quiver-job": _job(
             "bronze-quiver-job",
             trigger_type="Schedule",
-            cron="0 * * * 1-5",
+            cron="0 */4 * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "0",
@@ -123,7 +123,7 @@ def test_quiver_runtime_invariants_reject_stale_silver_target() -> None:
         "bronze-quiver-job": _job(
             "bronze-quiver-job",
             trigger_type="Schedule",
-            cron="0 * * * 1-5",
+            cron="0 */4 * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",
@@ -147,7 +147,7 @@ def test_runtime_invariants_reject_missing_runtime_identity_lifecycle() -> None:
         "bronze-quiver-job": _job(
             "bronze-quiver-job",
             trigger_type="Schedule",
-            cron="0 * * * 1-5",
+            cron="0 */4 * * 1-5",
             env={
                 "QUIVER_DATA_JOB_MODE": "incremental",
                 "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",

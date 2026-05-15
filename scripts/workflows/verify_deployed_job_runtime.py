@@ -23,7 +23,7 @@ _REQUIRED_MARKET_RUNTIME = {
 _REQUIRED_QUIVER_RUNTIME = {
     "bronze-quiver-job": {
         "triggerType": "schedule",
-        "cronExpression": "0 * * * 1-5",
+        "cronExpression": "0 */4 * * 1-5",
         "env": {
             "QUIVER_DATA_JOB_MODE": "incremental",
             "QUIVER_DATA_MAX_PAGES_PER_REQUEST": "500",

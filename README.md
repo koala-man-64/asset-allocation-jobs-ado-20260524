@@ -42,7 +42,7 @@ In prod, set `ASSET_ALLOCATION_API_BASE_URL` to an internal control-plane servic
 Quiver runs as a control-plane-gated Bronze/Silver/Gold pipeline in this repo.
 
 - Bronze stays API-backed for provider access in one ACA Job:
-  - `incremental`: persisted hourly weekday schedule for global live feeds plus a rotating ticker slice
+  - `incremental`: persisted four-hour weekday schedule for global live feeds plus a rotating ticker slice
   - `historical_backfill`: operator-started one-off execution override for ticker-heavy historical feeds
 - Bronze always runs when the Quiver job starts; missing gateway, storage, or source configuration fails the job instead of producing a no-op success.
 - Quiver feed coverage includes live/global insider trading, Wall Street Bets, and patents, plus ticker-rotated historical Wall Street Bets and patents during manual backfills.

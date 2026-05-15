@@ -470,7 +470,7 @@ def test_quiver_job_manifests_keep_expected_trigger_types_and_chaining() -> None
 
     bronze_text = (deploy_dir / "job_bronze_quiver.yaml").read_text(encoding="utf-8")
     assert "triggerType: Schedule" in bronze_text
-    assert 'cronExpression: "0 * * * 1-5"' in bronze_text
+    assert 'cronExpression: "0 */4 * * 1-5"' in bronze_text
     assert "value: incremental" in bronze_text
     assert "name: TRIGGER_NEXT_JOB_NAME" in bronze_text
     assert "value: ${SILVER_QUIVER_JOB}" in bronze_text

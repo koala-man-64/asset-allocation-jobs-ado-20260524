@@ -49,7 +49,7 @@ Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAll
 - Treat the intraday lane as queue-driven schedules. `intraday-monitor-job` only claims due watchlists, `intraday-on-demand-refresh-job` only flags enabled on-demand symbols into queued refresh batches, and `intraday-market-refresh-job` only drains queued targeted market refresh batches.
 - Treat `symbol-cleanup-job` as a queue-driven weekday schedule. It runs at `23:00 UTC` (`0 23 * * 1-5`) after Bronze day-end refreshes and drains queued symbol cleanup work in a bounded serial pass; operators can still start it manually for repair or replay workflows.
 - Treat Quiver as a split Bronze/Silver/Gold pipeline:
-  - `bronze-quiver-job` is the weekday hourly incremental run at `0 * * * 1-5`
+  - `bronze-quiver-job` is the weekday four-hour incremental run at `0 */4 * * 1-5`
   - historical replay uses an operator-started one-off template override on `bronze-quiver-job`
   - `silver-quiver-data-job` and `gold-quiver-data-job` stay manual and are triggered by the upstream Quiver stage
   - Quiver gold does not trigger `results-reconcile-job` in this rollout
@@ -196,7 +196,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - If symbol cleanup backlog keeps growing, inspect control-plane queue depth, stale `claimed` items, recent `fail_reported` lifecycle logs, and whether ACA retry replays are repeatedly encountering the same work item. Do not raise `replicaRetryLimit` until completion and failure reporting are confirmed idempotent.
 - If failures include `complete_report_failed` or `fail_report_failed`, reconcile the affected work item in the control-plane before manually starting another repair pass; the worker intentionally avoids reporting a failure after a possibly applied completion.
 - Track the runtime identity split through the shared Azure owner: `symbol-cleanup-job` should eventually use a pull-only identity for ACR and a separate least-privilege runtime identity for control-plane/API access.
-- If Quiver bronze incremental falls behind, verify `job_bronze_quiver.yaml` is deployed with the `0 * * * 1-5` UTC schedule and `QUIVER_DATA_MIN_EVENT_DATE=2020-01-01`. Use cursor logs to confirm each paginated feed is moving toward the target date; treat `QUIVER_DATA_MAX_PAGES_PER_REQUEST` as a safety guard, not the desired stopping point.
+- If Quiver bronze incremental falls behind, verify `job_bronze_quiver.yaml` is deployed with the `0 */4 * * 1-5` UTC schedule and `QUIVER_DATA_MIN_EVENT_DATE=2020-01-01`. Use cursor logs to confirm each paginated feed is moving toward the target date; treat `QUIVER_DATA_MAX_PAGES_PER_REQUEST` as a safety guard, not the desired stopping point.
 - If Quiver historical replay is needed, run `python scripts\ops\trigger_job.py --job bronze-quiver --mode historical_backfill --resource-group AssetAllocationRG` and confirm the execution has `QUIVER_DATA_JOB_MODE=historical_backfill`, `QUIVER_DATA_MAX_PAGES_PER_REQUEST=0`, and an empty `QUIVER_DATA_MIN_EVENT_DATE`; do not update the persisted scheduled job template for replay.
 - If Quiver gold writes domain metadata under `quiver-data/...`, treat that as a rollback blocker. Gold artifacts and gold system-health markers must publish under `quiver/...`.
 - If a backtest run fails before claim/start with an auth or reachability error, treat it as a preflight failure. Verify the readiness dependency, `ASSET_ALLOCATION_API_BASE_URL`, `ASSET_ALLOCATION_API_SCOPE`, and the control-plane identity path before retrying the job.
