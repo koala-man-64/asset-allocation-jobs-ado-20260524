@@ -1379,6 +1379,54 @@ def test_render_and_apply_manifests_fails_on_blank_secret_values(
     assert not (rendered_dir / "job_secret.yaml").exists()
 
 
+def test_render_and_apply_manifests_preserves_blank_optional_env_values_as_empty_strings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
+    env_template = tmp_path / ".env.template"
+    env_template.write_text("ECONOMIC_CATALYST_ENABLED_SOURCES=\n", encoding="utf-8")
+    monkeypatch.setattr(module, "DEFAULT_ENV_TEMPLATE_PATH", env_template)
+
+    deploy_dir = tmp_path / "deploy"
+    deploy_dir.mkdir()
+    rendered_dir = tmp_path / "rendered"
+    (deploy_dir / "job_optional_env.yaml").write_text(
+        "\n".join(
+            [
+                "name: bronze-economic-catalyst-job",
+                "tags:",
+                "  job-category: data-pipeline",
+                "  job-key: economic-catalyst",
+                "  job-role: load",
+                "  trigger-owner: schedule",
+                "properties:",
+                "  template:",
+                "    containers:",
+                "    - env:",
+                "      - name: ECONOMIC_CATALYST_ENABLED_SOURCES",
+                "        value: ${ECONOMIC_CATALYST_ENABLED_SOURCES}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(module, "manifest_exists", lambda **_: False)
+    monkeypatch.setattr(module.subprocess, "check_call", lambda command: commands.append(list(command)))
+
+    module.render_and_apply_manifests(
+        deploy_dir=deploy_dir,
+        rendered_dir=rendered_dir,
+        resource_group="rg",
+        environment={},
+    )
+
+    rendered = (rendered_dir / "job_optional_env.yaml").read_text(encoding="utf-8")
+    assert 'value: ""' in rendered
+    assert commands[0][3] == "create"
+
+
 def test_render_and_apply_manifests_writes_redacted_support_manifests(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

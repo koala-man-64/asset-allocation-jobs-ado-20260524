@@ -15,6 +15,7 @@ from asset_allocation_runtime_common.job_metadata import validate_job_metadata_t
 
 PLACEHOLDER_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 SECRET_VALUE_PLACEHOLDER_PATTERN = re.compile(r"^\s*value:\s*\$\{([A-Z][A-Z0-9_]*)\}\s*$")
+VALUE_PLACEHOLDER_LINE_PATTERN = re.compile(r"^(?P<prefix>\s*value:\s*)\$\{(?P<name>[A-Z][A-Z0-9_]*)\}(?P<suffix>\s*)$")
 DEFAULT_ENV_TEMPLATE_PATH = Path(__file__).resolve().parents[2] / ".env.template"
 PUBLIC_CONTROL_PLANE_OVERRIDE_ENV = "ALLOW_PUBLIC_ASSET_ALLOCATION_API_BASE_URL"
 ALLOWED_PROD_CONTROL_PLANE_HOSTS = frozenset({"asset-allocation-api", "asset-allocation-api-vnet"})
@@ -56,7 +57,18 @@ def parse_manifest_job_name(text: str, source: Path) -> str:
 
 
 def render_manifest(template_text: str, environment: dict[str, str]) -> str:
-    rendered = template_text
+    rendered_lines: list[str] = []
+    for raw_line in template_text.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        newline = raw_line[len(line) :]
+        match = VALUE_PLACEHOLDER_LINE_PATTERN.match(line)
+        if match:
+            value = environment.get(match.group("name"), "")
+            rendered_lines.append(f'{match.group("prefix")}{json.dumps(value)}{match.group("suffix")}{newline}')
+            continue
+        rendered_lines.append(raw_line)
+
+    rendered = "".join(rendered_lines)
     for key, value in environment.items():
         rendered = rendered.replace("${" + key + "}", value)
     return rendered
