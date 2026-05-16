@@ -292,7 +292,7 @@ This repo is not the control plane, not the UI, and not the shared Azure bootstr
 
 - This repo builds one jobs image from `Dockerfile`.
 - `release.yml` produces and publishes that image plus a release manifest describing version alignment.
-- `deploy-prod.yml` deploys the latest successful release manifest for the selected branch, or an explicit digest supplied by `deploy_runtime` repository dispatch.
+- `deploy-prod.yml` deploys the latest successful release manifest published by `release.yml`.
 
 ### Allowed workflows
 

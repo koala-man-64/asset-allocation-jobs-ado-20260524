@@ -71,7 +71,6 @@ def test_clean_artifact_scanner_allows_sanitized_jobs_deploy_evidence(tmp_path: 
                 "image_digest": "registry.azurecr.io/asset-allocation-jobs@sha256:" + "a" * 64,
                 "release_source_sha": "c" * 40,
                 "deploy_source": "jobs-release",
-                "rollback_reason": "",
             },
             indent=2,
         )

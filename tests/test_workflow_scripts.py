@@ -1700,14 +1700,17 @@ def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_ar
     assert "python scripts/azure-devops/assert_clean_artifacts.py artifacts/deploy-support" not in workflow_text
 
 
-def test_deploy_prod_manual_digest_requires_release_provenance() -> None:
+def test_azure_deploy_prod_pipeline_uses_release_artifact_only() -> None:
     workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert "MANUAL_IMAGE_DIGEST" in workflow_text
-    assert "MANUAL_RELEASE_SOURCE_SHA" in workflow_text
-    assert "releaseSourceSha is required when imageDigest is supplied." in workflow_text
-    assert "Manual imageDigest must be an immutable image@sha256 digest." in workflow_text
-    assert "DEPLOY_SOURCE]manual-digest" in workflow_text
+    assert "\nparameters:\n" not in workflow_text
+    assert "MANUAL_IMAGE_DIGEST" not in workflow_text
+    assert "MANUAL_RELEASE_SOURCE_SHA" not in workflow_text
+    assert "releaseSourceSha is required when imageDigest is supplied." not in workflow_text
+    assert "Manual imageDigest must be an immutable image@sha256 digest." not in workflow_text
+    assert "DEPLOY_SOURCE]manual-digest" not in workflow_text
+    assert 'artifact: jobs-release' in workflow_text
+    assert 'print("##vso[task.setvariable variable=DEPLOY_SOURCE]jobs-release")' in workflow_text
 
 
 def test_verify_deployed_job_images_detects_mismatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -3,20 +3,6 @@ name: jobs-deploy-prod-$(Date:yyyyMMdd)$(Rev:.r)
 trigger: none
 pr: none
 
-parameters:
-  - name: imageDigest
-    displayName: Manual image digest override
-    type: string
-    default: ""
-  - name: releaseSourceSha
-    displayName: Manual release source SHA
-    type: string
-    default: ""
-  - name: rollbackReason
-    displayName: Rollback reason
-    type: string
-    default: ""
-
 resources:
   pipelines:
     - pipeline: jobsRelease
@@ -52,20 +38,11 @@ stages:
         steps:
           - checkout: self
 
-          - ${{ if eq(parameters.imageDigest, '') }}:
-              - download: jobsRelease
-                artifact: jobs-release
+          - download: jobsRelease
+            artifact: jobs-release
 
           - script: |
               set -euo pipefail
-              if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
-                if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
-                  echo "releaseSourceSha is required when imageDigest is supplied." >&2
-                  exit 1
-                fi
-                echo "Manual image digest supplied; release manifest contracts prerequisite verification is not applicable."
-                exit 0
-              fi
               manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
               python - <<'PY' "${manifest}"
               import json
@@ -79,9 +56,6 @@ stages:
               print(f"Verified contracts release prerequisite version: {contracts_version}")
               PY
             displayName: Verify release manifest contracts version
-            env:
-              MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
-              MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
 
   - stage: RuntimeCommonPrerequisite
     displayName: Runtime-common package prerequisite
@@ -92,20 +66,11 @@ stages:
         steps:
           - checkout: self
 
-          - ${{ if eq(parameters.imageDigest, '') }}:
-              - download: jobsRelease
-                artifact: jobs-release
+          - download: jobsRelease
+            artifact: jobs-release
 
           - script: |
               set -euo pipefail
-              if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
-                if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
-                  echo "releaseSourceSha is required when imageDigest is supplied." >&2
-                  exit 1
-                fi
-                echo "Manual image digest supplied; release manifest runtime-common prerequisite verification is not applicable."
-                exit 0
-              fi
               manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
               python - <<'PY' "${manifest}"
               import json
@@ -119,9 +84,6 @@ stages:
               print(f"Verified runtime-common release prerequisite version: {runtime_common_version}")
               PY
             displayName: Verify release manifest runtime-common version
-            env:
-              MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
-              MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
 
   - stage: DeployProd
     displayName: Deploy jobs production
@@ -136,9 +98,8 @@ stages:
               steps:
                 - checkout: self
 
-                - ${{ if eq(parameters.imageDigest, '') }}:
-                    - download: jobsRelease
-                      artifact: jobs-release
+                - download: jobsRelease
+                  artifact: jobs-release
 
                 - task: UsePythonVersion@0
                   inputs:
@@ -151,20 +112,6 @@ stages:
 
                 - script: |
                     set -euo pipefail
-                    if [ -n "${MANUAL_IMAGE_DIGEST}" ]; then
-                      if [ -z "${MANUAL_RELEASE_SOURCE_SHA}" ]; then
-                        echo "releaseSourceSha is required when imageDigest is supplied." >&2
-                        exit 1
-                      fi
-                      case "${MANUAL_IMAGE_DIGEST}" in
-                        *@sha256:*) ;;
-                        *) echo "Manual imageDigest must be an immutable image@sha256 digest." >&2; exit 1 ;;
-                      esac
-                      echo "##vso[task.setvariable variable=IMAGE_DIGEST]${MANUAL_IMAGE_DIGEST}"
-                      echo "##vso[task.setvariable variable=RELEASE_SOURCE_SHA]${MANUAL_RELEASE_SOURCE_SHA}"
-                      echo "##vso[task.setvariable variable=DEPLOY_SOURCE]manual-digest"
-                      exit 0
-                    fi
                     manifest="$(Pipeline.Workspace)/jobsRelease/jobs-release/release-manifest.json"
                     python - <<'PY' "${manifest}"
                     import json
@@ -179,9 +126,6 @@ stages:
                     print("##vso[task.setvariable variable=DEPLOY_SOURCE]jobs-release")
                     PY
                   displayName: Resolve rollout image
-                  env:
-                    MANUAL_IMAGE_DIGEST: ${{ parameters.imageDigest }}
-                    MANUAL_RELEASE_SOURCE_SHA: ${{ parameters.releaseSourceSha }}
 
                 - task: AzureCLI@2
                   displayName: Render, deploy, and verify jobs
@@ -262,13 +206,10 @@ stages:
                         "deploy_run_id": os.environ.get("BUILD_BUILDID") or "",
                         "deploy_run_number": os.environ.get("BUILD_BUILDNUMBER") or "",
                         "deploy_source": os.environ["DEPLOY_SOURCE"],
-                        "rollback_reason": os.environ.get("ROLLBACK_REASON") or "",
                     }
                     Path("artifacts/deploy-support/deploy-provenance.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
                     PY
                   displayName: Write deploy provenance
-                  env:
-                    ROLLBACK_REASON: ${{ parameters.rollbackReason }}
 
                 - script: |
                     set -euo pipefail

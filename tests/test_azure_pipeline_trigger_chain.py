@@ -49,6 +49,11 @@ def test_deploy_is_triggered_by_jobs_release_only() -> None:
     deploy = read("azure-pipelines/deploy-prod.yml")
 
     assert "\ntrigger: none\npr: none\n" in deploy
+    assert "\nparameters:\n" not in deploy
+    assert "MANUAL_IMAGE_DIGEST" not in deploy
+    assert "MANUAL_RELEASE_SOURCE_SHA" not in deploy
+    assert "manual-digest" not in deploy
+    assert "rollback_reason" not in deploy
     assert deploy.count(MAIN_PIPELINE_TRIGGER) == 1
     assert "source: asset-allocation-jobs-release" in pipeline_resource_block(deploy, "jobsRelease")
     assert MAIN_PIPELINE_TRIGGER in pipeline_resource_block(deploy, "jobsRelease")
@@ -83,7 +88,7 @@ def test_shared_package_prerequisite_stages_precede_dependent_workflows() -> Non
         assert text.index("- stage: RuntimeCommonPrerequisite") < text.index(f"- stage: {dependent_stage}")
 
 
-def test_deploy_prerequisite_stages_preserve_release_artifact_and_manual_digest_paths() -> None:
+def test_deploy_prerequisite_stages_use_release_artifact_before_prod_gate() -> None:
     deploy = read("azure-pipelines/deploy-prod.yml")
 
     assert "- stage: ContractsPrerequisite" in deploy
@@ -91,8 +96,7 @@ def test_deploy_prerequisite_stages_preserve_release_artifact_and_manual_digest_
     assert "- stage: DeployProd" in deploy
     assert "version_matrix.contracts" in deploy
     assert "version_matrix.runtime_common" in deploy
-    assert "Manual image digest supplied; release manifest contracts prerequisite verification is not applicable." in deploy
-    assert "Manual image digest supplied; release manifest runtime-common prerequisite verification is not applicable." in deploy
+    assert 'artifact: jobs-release' in deploy
     assert deploy.index("- stage: ContractsPrerequisite") < deploy.index("- stage: RuntimeCommonPrerequisite")
     assert deploy.index("- stage: RuntimeCommonPrerequisite") < deploy.index("- stage: DeployProd")
     assert deploy.index("- stage: DeployProd") < deploy.index("environment: prod-jobs")
