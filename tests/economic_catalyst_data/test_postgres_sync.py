@@ -55,6 +55,46 @@ def _frame(columns: tuple[str, ...], values: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame([row], columns=list(columns))
 
 
+def test_frame_rows_coerces_entity_daily_pandas_nat_to_sql_null() -> None:
+    base_row = {
+        "as_of_date": pd.Timestamp("2026-04-18").date(),
+        "entity_type": "symbol",
+        "headline_count": 1,
+        "event_count": 0,
+        "high_impact_event_count": 0,
+        "release_count": 0,
+        "scheduled_count": 0,
+        "policy_event_count": 0,
+        "inflation_event_count": 0,
+        "labor_event_count": 0,
+        "growth_event_count": 0,
+        "rates_event_count": 0,
+        "last_published_at": pd.Timestamp("2026-04-18T12:00:00Z"),
+        "ingested_at": pd.Timestamp("2026-04-18T12:05:00Z"),
+    }
+    rows_input = [
+        {
+            **base_row,
+            "entity_type": "symbol",
+            "entity_key": "SPY",
+            "last_effective_at": pd.Timestamp("2026-04-18T12:00:00Z"),
+        },
+        {
+            **base_row,
+            "entity_type": "symbol",
+            "entity_key": "QQQ",
+            "last_effective_at": pd.NaT,
+        },
+    ]
+    frame = pd.DataFrame(rows_input, columns=list(constants.ENTITY_DAILY_COLUMNS))
+
+    rows = postgres_sync._frame_rows(frame, constants.ENTITY_DAILY_COLUMNS)
+
+    last_effective_idx = constants.ENTITY_DAILY_COLUMNS.index("last_effective_at")
+    assert rows[0][last_effective_idx] == pd.Timestamp("2026-04-18T12:00:00Z").to_pydatetime()
+    assert rows[1][last_effective_idx] is None
+
+
 def test_replace_postgres_tables_uses_staged_apply_for_all_serving_tables(monkeypatch) -> None:
     cursor = _FakeCursor(
         fetchone_rows=[("off",), (False,)],

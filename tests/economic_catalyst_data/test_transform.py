@@ -139,3 +139,48 @@ def test_canonicalize_source_state_tracks_headline_edits_and_entity_daily_rollup
     ].iloc[0]
     assert symbol_bucket["headline_count"] == 1
     assert symbol_bucket["event_count"] == 0
+
+
+def test_build_entity_daily_treats_nat_effective_at_as_missing() -> None:
+    anchor = datetime(2026, 4, 19, 9, 0, tzinfo=timezone.utc)
+    published_at = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+    events = _frame(
+        [
+            {
+                "event_id": "event-1",
+                "event_key": "event-1",
+                "event_group": "Inflation",
+                "schedule_status": "released",
+                "is_high_impact": True,
+                "effective_at": pd.NaT,
+                "published_at": published_at,
+            }
+        ],
+        constants.EVENT_COLUMNS,
+    )
+    mentions = _frame(
+        [
+            {
+                "item_kind": "event",
+                "item_id": "event-1",
+                "entity_type": "symbol",
+                "entity_key": "SPY",
+            }
+        ],
+        constants.MENTION_COLUMNS,
+    )
+
+    entity_daily = transform.build_entity_daily(
+        events=events,
+        headlines=_frame([], constants.HEADLINE_COLUMNS),
+        mentions=mentions,
+        as_of=anchor,
+    )
+
+    symbol_bucket = entity_daily.loc[
+        (entity_daily["entity_type"] == "symbol") & (entity_daily["entity_key"] == "SPY")
+    ].iloc[0]
+    assert symbol_bucket["as_of_date"] == anchor.date()
+    assert symbol_bucket["event_count"] == 1
+    assert symbol_bucket["last_published_at"] == published_at
+    assert pd.isna(symbol_bucket["last_effective_at"])

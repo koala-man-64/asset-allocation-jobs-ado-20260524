@@ -63,8 +63,14 @@ def _listify(value: Any) -> list[str]:
 
 
 def _parse_datetime(value: Any, *, zone: ZoneInfo | None = None) -> datetime | None:
-    if value is None or value is pd.NA:
+    if value is None or value is pd.NA or value is pd.NaT:
         return None
+    if not isinstance(value, (list, tuple, dict)):
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
     if isinstance(value, datetime):
         if value.tzinfo is None:
             base = value.replace(tzinfo=zone or _UTC)

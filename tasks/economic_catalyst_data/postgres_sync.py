@@ -44,10 +44,14 @@ def _quote(identifier: str) -> str:
 
 
 def _coerce_cell(value: Any) -> Any:
-    if value is None or value is pd.NA:
+    if value is None or value is pd.NA or value is pd.NaT:
         return None
-    if isinstance(value, float) and pd.isna(value):
-        return None
+    if not isinstance(value, (list, tuple, dict)):
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError):
+            pass
     if isinstance(value, pd.Timestamp):
         if value.tzinfo is None:
             return value.to_pydatetime()
