@@ -95,6 +95,15 @@ def test_compute_features_adds_expected_columns():
         "qmom_breakout_distance_20d_pct",
         "qmom_trend_filter",
         "qmom_daily_research_score",
+        "runner_distance_to_20d_high_pct",
+        "runner_distance_to_55d_high_pct",
+        "runner_base_age_days",
+        "runner_volume_dryup_10d_50d",
+        "runner_close_location_value",
+        "runner_range_expansion_atr",
+        "runner_days_since_breakout",
+        "runner_breakout_hold_1d",
+        "runner_failed_breakout_1d",
         "pat_doji",
         "atr_14d",
         "ha_open",
@@ -129,6 +138,8 @@ def test_compute_features_basic_sanity_on_monotonic_series():
     assert float(last["volume_pct_rank_252d"]) > 0.99
     assert last["qmom_trend_filter"] == 1
     assert 0.0 <= float(last["qmom_daily_research_score"]) <= 100.0
+    assert pd.notna(last["runner_distance_to_20d_high_pct"])
+    assert 0.0 <= float(last["runner_close_location_value"]) <= 1.0
 
 
 def test_compute_features_marks_dividend_and_split_event_days():

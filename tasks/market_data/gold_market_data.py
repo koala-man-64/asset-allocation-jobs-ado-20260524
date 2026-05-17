@@ -28,6 +28,7 @@ from tasks.common.backfill import apply_backfill_start_cutoff, get_backfill_rang
 from asset_allocation_runtime_common.market_data import core as mdc
 from asset_allocation_runtime_common.market_data import domain_artifacts
 from asset_allocation_runtime_common.market_data.qmom_signals import add_qmom_research_signals
+from asset_allocation_runtime_common.market_data.runner_signals import add_runner_discovery_signals
 from tasks.common import gold_checkpoint_publication
 from asset_allocation_runtime_common.market_data import layer_bucketing
 from asset_allocation_runtime_common.market_data.market_symbols import REGIME_REQUIRED_MARKET_SYMBOLS
@@ -483,6 +484,7 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     # Market structure features use confirmed pivots only to avoid look-ahead.
     out = add_market_structure_features(out)
     out = add_qmom_research_signals(out)
+    out = add_runner_discovery_signals(out)
 
     # Shared TA enrichments are centralized in `tasks.technical_analysis`.
     out = add_candlestick_patterns(out)

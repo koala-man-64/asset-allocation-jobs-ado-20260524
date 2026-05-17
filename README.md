@@ -10,8 +10,8 @@ Runtime-owned jobs repository for:
 Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
-python -m pip install asset-allocation-contracts==3.36.0
-python -m pip install asset-allocation-runtime-common==3.16.0
+python -m pip install asset-allocation-contracts==3.38.0
+python -m pip install asset-allocation-runtime-common==3.17.0
 python scripts/run_quality_gate.py check-fast
 ```
 

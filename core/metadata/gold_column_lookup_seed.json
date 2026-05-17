@@ -3338,6 +3338,133 @@
     },
     {
       "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_distance_to_20d_high_pct",
+      "description": "Runner-discovery research input measuring close distance above or below the prior completed 20-session high.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "close / rolling_max(shift(high, 1), 20) - 1",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_distance_to_55d_high_pct",
+      "description": "Runner-discovery research input measuring close distance above or below the prior completed 55-session high.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "close / rolling_max(shift(high, 1), 55) - 1",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_base_age_days",
+      "description": "Runner-discovery research input counting prior completed sessions spent within 12 percent below the prior 20-session high.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "consecutive_days(-0.12 <= shift(close, 1) / shift(prior_high_20d, 1) - 1 <= 0)",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_volume_dryup_10d_50d",
+      "description": "Runner-discovery research input comparing prior 10-session average volume with prior 50-session average volume.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "rolling_mean(shift(volume, 1), 10) / rolling_mean(shift(volume, 1), 50)",
+      "calculation_dependencies": [
+        "volume"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_close_location_value",
+      "description": "Runner-discovery research input measuring where the close falls inside the completed daily high-low range.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "(close - low) / (high - low)",
+      "calculation_dependencies": [
+        "close",
+        "high",
+        "low"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_range_expansion_atr",
+      "description": "Runner-discovery research input comparing completed-session true range with prior completed 14-session ATR.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "true_range / rolling_mean(shift(true_range, 1), 14)",
+      "calculation_dependencies": [
+        "high",
+        "low",
+        "close"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_days_since_breakout",
+      "description": "Runner-discovery research input counting completed sessions since the latest close above the prior 20-session high.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "days_since_latest(close > rolling_max(shift(high, 1), 20))",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_breakout_hold_1d",
+      "description": "Runner-discovery research flag set when the session after a 20-day breakout closes above the breakout pivot.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "shift(breakout_flag, 1) and close >= shift(prior_high_20d, 1)",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "runner_failed_breakout_1d",
+      "description": "Runner-discovery research flag set when the session after a 20-day breakout closes below the breakout pivot.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the runner-discovery signal pack.",
+      "calculation_expression": "shift(breakout_flag, 1) and close < shift(prior_high_20d, 1)",
+      "calculation_dependencies": [
+        "close",
+        "high"
+      ],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
       "table_name": "regime_macro_inputs_daily",
       "column_name": "as_of_date",
       "description": "As-of date for the feature row in the gold serving table.",
