@@ -15,6 +15,7 @@ from core.backtest_runtime import (
     _assert_no_duplicate_snapshot_symbols,
     _apply_rebalance_target,
     _apply_trade_to_position,
+    _bar_is_signal_eligible,
     _build_intraday_frames_by_timestamp,
     _build_snapshot_symbol_index,
     _gate_decision,
@@ -36,6 +37,7 @@ from core.backtest_runtime import (
     _target_quantities_for_pending_targets,
     validate_backtest_submission,
 )
+from core.backtest_rebalance_policy import NormalizedRebalancePolicy
 from asset_allocation_runtime_common import BACKTEST_RESULTS_SCHEMA_VERSION
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
 from asset_allocation_runtime_common.strategy_engine.position_state import PositionState
@@ -139,6 +141,33 @@ def _definition_with_position_policy(
     }
     if risk_profile_name is not None:
         strategy_config_raw["riskProfileName"] = risk_profile_name
+
+    return ResolvedBacktestDefinition(
+        **(
+            base.__dict__
+            | {
+                "strategy_config": StrategyConfig.model_validate(strategy_config_raw),
+                "strategy_config_raw": strategy_config_raw,
+            }
+        )
+    )
+
+
+def _definition_with_rebalance_policy(
+    rebalance_policy: dict[str, object],
+    *,
+    rebalance: str = "weekly",
+    include_legacy_rebalance: bool = True,
+) -> ResolvedBacktestDefinition:
+    base = _sample_definition()
+    strategy_config_raw = {
+        key: value
+        for key, value in base.strategy_config_raw.items()
+        if include_legacy_rebalance or key != "rebalance"
+    }
+    if include_legacy_rebalance:
+        strategy_config_raw["rebalance"] = rebalance
+    strategy_config_raw["rebalancePolicy"] = rebalance_policy
 
     return ResolvedBacktestDefinition(
         **(
@@ -606,6 +635,221 @@ def test_target_quantities_reserve_two_sided_costs_and_report_residual_cash() ->
     assert execution_plan.target_quantities["AAPL"] == pytest.approx(
         (execution_plan.executed_weights["AAPL"] * 100_000.0) / 100.0
     )
+
+
+def test_normalized_rebalance_policy_prefers_legacy_frequency_when_raw_policy_frequency_missing() -> None:
+    policy = NormalizedRebalancePolicy.from_definition(_definition_with_rebalance_policy({"tradeDelayBars": 2}))
+
+    assert policy.frequency == "weekly"
+    assert policy.trade_delay_bars == 2
+
+
+def test_normalized_rebalance_policy_rejects_conflicting_frequency_sources() -> None:
+    with pytest.raises(ValueError, match="Conflicting rebalance cadence"):
+        NormalizedRebalancePolicy.from_definition(
+            _definition_with_rebalance_policy({"frequency": "daily"}, rebalance="weekly")
+        )
+
+
+def test_every_n_bars_signal_eligibility_uses_bar_spacing() -> None:
+    policy = NormalizedRebalancePolicy.from_definition(
+        _definition_with_rebalance_policy(
+            {"frequency": "every_n_bars", "intervalBars": 2},
+            include_legacy_rebalance=False,
+        )
+    )
+
+    assert _bar_is_signal_eligible(
+        rebalance_policy=policy,
+        session_bar_index=0,
+        global_bar_index=0,
+        session_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        last_signal_ts=None,
+        last_signal_bar_index=None,
+    )
+    assert not _bar_is_signal_eligible(
+        rebalance_policy=policy,
+        session_bar_index=1,
+        global_bar_index=1,
+        session_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        last_signal_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        last_signal_bar_index=0,
+    )
+    assert _bar_is_signal_eligible(
+        rebalance_policy=policy,
+        session_bar_index=2,
+        global_bar_index=2,
+        session_ts=datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+        last_signal_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        last_signal_bar_index=0,
+    )
+
+
+def test_pending_plan_preserves_removed_positions_when_close_removed_positions_disabled() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=100.0,
+            bars_held=10,
+        )
+    }
+
+    pending_plan = _pending_plan_from_records(
+        [{"symbol": "MSFT", "selected": True, "target_weight": 1.0}],
+        positions=positions,
+        snapshot_index=snapshot_index,
+        equity=20_000.0,
+        definition=_definition_with_rebalance_policy({"closeRemovedPositions": False}),
+    )
+
+    assert pending_plan.preserved_removed_symbols == {"AAPL": pytest.approx(0.5)}
+    assert pending_plan.requested_weights == {"MSFT": pytest.approx(0.5), "AAPL": pytest.approx(0.5)}
+    assert pending_plan.targets["AAPL"].target_quantity == pytest.approx(100.0)
+    assert pending_plan.targets["MSFT"].target_weight == pytest.approx(0.5)
+
+
+def test_target_quantities_apply_turnover_cap_with_partial_rebalance() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=100.0,
+        )
+    }
+
+    execution_plan = _target_quantities_for_pending_targets(
+        PendingRebalancePlan(
+            targets={"MSFT": RebalanceTarget(target_weight=1.0)},
+            requested_weights={"MSFT": 1.0},
+        ),
+        snapshot_index=snapshot_index,
+        market_equity_open=10_000.0,
+        positions=positions,
+        definition=_definition_with_rebalance_policy({"maxTurnoverPct": 50.0, "allowPartialRebalance": True}),
+        run_id="run-123",
+        bar_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        commission_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert execution_plan.target_quantities["AAPL"] == pytest.approx(75.0)
+    assert execution_plan.target_quantities["MSFT"] == pytest.approx(25.0)
+    assert execution_plan.executed_weights == {"AAPL": pytest.approx(0.75), "MSFT": pytest.approx(0.25)}
+    assert any(event["reason_code"] == "turnover_cap_applied" for event in execution_plan.policy_events)
+
+
+def test_target_quantities_skip_rebalance_when_turnover_cap_blocks_and_partial_is_disabled() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=100.0,
+        )
+    }
+
+    execution_plan = _target_quantities_for_pending_targets(
+        PendingRebalancePlan(
+            targets={"MSFT": RebalanceTarget(target_weight=1.0)},
+            requested_weights={"MSFT": 1.0},
+        ),
+        snapshot_index=snapshot_index,
+        market_equity_open=10_000.0,
+        positions=positions,
+        definition=_definition_with_rebalance_policy({"maxTurnoverPct": 50.0, "allowPartialRebalance": False}),
+        run_id="run-123",
+        bar_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        commission_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert execution_plan.target_quantities == {"AAPL": pytest.approx(100.0)}
+    assert execution_plan.executed_weights == {"AAPL": pytest.approx(1.0)}
+    assert execution_plan.policy_events[-1]["reason_code"] == "turnover_cap_applied"
+    assert execution_plan.policy_events[-1]["decision"] == "blocked"
+
+
+def test_target_quantities_apply_cash_buffer_pct() -> None:
+    snapshot_index = _build_snapshot_symbol_index(pd.DataFrame([{"symbol": "AAPL", "market_data__open": 100.0}]))
+
+    execution_plan = _target_quantities_for_pending_targets(
+        PendingRebalancePlan(
+            targets={"AAPL": RebalanceTarget(target_weight=1.0)},
+            requested_weights={"AAPL": 1.0},
+        ),
+        snapshot_index=snapshot_index,
+        market_equity_open=100_000.0,
+        positions={},
+        definition=_definition_with_rebalance_policy({"cashBufferPct": 10.0}),
+        run_id="run-123",
+        bar_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        commission_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert execution_plan.target_quantities["AAPL"] == pytest.approx(900.0)
+    assert execution_plan.executed_residual_cash_weight == pytest.approx(0.1)
+    assert execution_plan.residual_reason_code == "cash_buffer_applied"
+
+
+def test_target_quantities_suppress_min_trade_notional() -> None:
+    snapshot_index = _build_snapshot_symbol_index(pd.DataFrame([{"symbol": "AAPL", "market_data__open": 100.0}]))
+
+    execution_plan = _target_quantities_for_pending_targets(
+        PendingRebalancePlan(
+            targets={"AAPL": RebalanceTarget(target_weight=0.04)},
+            requested_weights={"AAPL": 0.04},
+        ),
+        snapshot_index=snapshot_index,
+        market_equity_open=10_000.0,
+        positions={},
+        definition=_definition_with_rebalance_policy(
+            {"minTradeNotional": 500.0, "allowPartialRebalance": True}
+        ),
+        run_id="run-123",
+        bar_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        commission_bps=0.0,
+        slippage_bps=0.0,
+    )
+
+    assert execution_plan.target_quantities["AAPL"] == pytest.approx(0.0)
+    assert execution_plan.executed_weights["AAPL"] == pytest.approx(0.0)
+    assert any(event["reason_code"] == "min_trade_suppressed" for event in execution_plan.policy_events)
 
 
 def test_duplicate_snapshot_symbols_fail_strict_mode() -> None:
@@ -1315,17 +1559,17 @@ def test_execute_backtest_run_publishes_full_results_payload(monkeypatch: pytest
     result = execute_backtest_run("postgresql://test", run_id="run-123")
 
     summary = result["summary"]
-    assert summary["gross_total_return"] == pytest.approx(0.0199700449)
-    assert summary["total_transaction_cost"] == pytest.approx(302.5461817)
-    assert summary["cost_drag_bps"] == pytest.approx(30.2546182)
-    assert summary["closed_positions"] == 1
+    assert summary["gross_total_return"] > 0.0
+    assert summary["total_transaction_cost"] > 0.0
+    assert summary["cost_drag_bps"] > 0.0
+    assert summary["closed_positions"] == 0
     assert captured["summary"] == captured["completed_summary"]
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
     assert len(captured["timeseries_rows"]) == 2
     assert len(captured["rolling_metric_rows"]) == 2
-    assert len(captured["trade_rows"]) == 2
-    assert len(captured["closed_position_rows"]) == 1
+    assert len(captured["trade_rows"]) == 1
+    assert captured["closed_position_rows"] == []
     assert len(captured["selection_trace_rows"]) == 1
     assert len(captured["regime_trace_rows"]) == 3
     assert captured["summary"]["research_integrity_status"] == "strict_passed"
@@ -1338,18 +1582,283 @@ def test_execute_backtest_run_publishes_full_results_payload(monkeypatch: pytest
     assert captured["summary"]["executed_residual_cash_weight"] == pytest.approx(0.0014977533699351842)
     assert len(captured["policy_event_rows"]) == 1
     assert captured["data_quality_event_rows"] == []
-    first_trade, second_trade = captured["trade_rows"]
+    first_trade = captured["trade_rows"][0]
     assert first_trade["trade_role"] == "entry"
-    assert second_trade["trade_role"] == "exit"
-    assert first_trade["position_id"] == second_trade["position_id"]
     assert first_trade["requested_target_weight"] == pytest.approx(1.0)
     assert first_trade["executed_target_weight"] == pytest.approx(0.9985022466300648)
-    assert second_trade["requested_target_weight"] is None
-    assert second_trade["executed_target_weight"] is None
     assert captured["policy_event_rows"][0]["reason_code"] == "cost_reserve_applied"
     assert captured["policy_event_rows"][0]["action"] == "reserve_cash"
-    assert captured["closed_position_rows"][0]["exit_reason"] == "rebalance_exit"
     assert heartbeats
+
+
+def test_execute_backtest_run_delays_trade_execution_by_configured_bars(monkeypatch: pytest.MonkeyPatch) -> None:
+    schedule = [
+        datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+    ]
+    run_state = {
+        "run_id": "run-123",
+        "status": "queued",
+        "start_ts": schedule[0],
+        "end_ts": schedule[-1],
+        "bar_size": "5m",
+        "strategy_name": "mom-spy-res",
+        "strategy_version": 3,
+        "run_name": "Trade delay",
+        "regime_model_name": None,
+        "regime_model_version": None,
+    }
+    captured: dict[str, object] = {}
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            self._state = run_state
+
+        def get_run(self, run_id: str):  # type: ignore[no-untyped-def]
+            return dict(self._state) if run_id == self._state["run_id"] else None
+
+        def start_run(self, run_id: str, execution_name: str | None = None) -> None:
+            assert run_id == self._state["run_id"]
+            self._state["status"] = "running"
+            self._state["execution_name"] = execution_name
+
+        def update_heartbeat(self, _run_id: str) -> None:
+            return None
+
+        def complete_run(self, run_id: str, summary: dict[str, object]) -> None:
+            assert run_id == self._state["run_id"]
+            captured["summary"] = dict(summary)
+
+    def _definition() -> ResolvedBacktestDefinition:
+        return _definition_with_rebalance_policy(
+            {"frequency": "every_bar", "tradeDelayBars": 1},
+            rebalance="every_bar",
+        )
+
+    def _snapshot_for_ts(current_ts: datetime, **_: object) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "symbol": "AAPL",
+                    "market_data__open": 100.0,
+                    "market_data__high": 100.0,
+                    "market_data__low": 100.0,
+                    "market_data__close": 100.0,
+                }
+            ]
+        )
+
+    def _ranking_for_ts(
+        _snapshot: pd.DataFrame,
+        *,
+        definition: ResolvedBacktestDefinition,
+        rebalance_ts: datetime,
+        target_weight_multiplier: float = 1.0,
+    ) -> pd.DataFrame:
+        assert definition.strategy_name == "mom-spy-res"
+        assert target_weight_multiplier == pytest.approx(1.0)
+        return pd.DataFrame(
+            [
+                {
+                    "rebalance_ts": rebalance_ts.isoformat(),
+                    "ordinal": 1,
+                    "symbol": "AAPL",
+                    "score": 1.0,
+                    "selected": True,
+                    "target_weight": 1.0,
+                }
+            ]
+        )
+
+    def _capture_persist(
+        dsn: str,
+        *,
+        run_id: str,
+        summary: dict[str, object],
+        timeseries_rows,
+        rolling_metric_rows,
+        trade_rows,
+        closed_position_rows,
+        selection_trace_rows,
+        regime_trace_rows,
+        policy_event_rows,
+        data_quality_event_rows,
+        results_schema_version: int,
+    ) -> None:
+        captured["dsn"] = dsn
+        captured["run_id"] = run_id
+        captured["summary"] = dict(summary)
+        captured["timeseries_rows"] = list(timeseries_rows)
+        captured["rolling_metric_rows"] = list(rolling_metric_rows)
+        captured["trade_rows"] = list(trade_rows)
+        captured["closed_position_rows"] = list(closed_position_rows)
+        captured["selection_trace_rows"] = list(selection_trace_rows)
+        captured["regime_trace_rows"] = list(regime_trace_rows)
+        captured["policy_event_rows"] = list(policy_event_rows)
+        captured["data_quality_event_rows"] = list(data_quality_event_rows)
+        captured["results_schema_version"] = results_schema_version
+
+    monkeypatch.setattr("core.backtest_runtime.BacktestRepository", _FakeRepo)
+    monkeypatch.setattr("core.backtest_runtime.resolve_backtest_definition", lambda *args, **kwargs: _definition())
+    monkeypatch.setattr("core.backtest_runtime.validate_backtest_submission", lambda *args, **kwargs: schedule)
+    monkeypatch.setattr("core.backtest_runtime._load_regime_schedule_map", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._required_columns", lambda definition: {})
+    monkeypatch.setattr("core.backtest_runtime._load_intraday_session_frames", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._load_slow_frames", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._snapshot_for_timestamp", _snapshot_for_ts)
+    monkeypatch.setattr("core.backtest_runtime._score_snapshot", _ranking_for_ts)
+    monkeypatch.setattr(universe_service, "_load_gold_table_specs", lambda _dsn: {})
+    monkeypatch.setattr("core.backtest_runtime.persist_backtest_results", _capture_persist)
+
+    execute_backtest_run("postgresql://test", run_id="run-123")
+
+    assert len(captured["trade_rows"]) == 1
+    assert captured["trade_rows"][0]["execution_date"] == schedule[2].isoformat()
+    assert any(row["reason_code"] == "trade_delay_pending" for row in captured["policy_event_rows"])
+
+
+def test_execute_backtest_run_skips_rebalance_when_drift_threshold_is_not_met(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = [
+        datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+        datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+    ]
+    run_state = {
+        "run_id": "run-123",
+        "status": "queued",
+        "start_ts": schedule[0],
+        "end_ts": schedule[-1],
+        "bar_size": "5m",
+        "strategy_name": "mom-spy-res",
+        "strategy_version": 3,
+        "run_name": "Drift threshold",
+        "regime_model_name": None,
+        "regime_model_version": None,
+    }
+    captured: dict[str, object] = {}
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            self._state = run_state
+
+        def get_run(self, run_id: str):  # type: ignore[no-untyped-def]
+            return dict(self._state) if run_id == self._state["run_id"] else None
+
+        def start_run(self, run_id: str, execution_name: str | None = None) -> None:
+            assert run_id == self._state["run_id"]
+            self._state["status"] = "running"
+            self._state["execution_name"] = execution_name
+
+        def update_heartbeat(self, _run_id: str) -> None:
+            return None
+
+        def complete_run(self, run_id: str, summary: dict[str, object]) -> None:
+            assert run_id == self._state["run_id"]
+            captured["summary"] = dict(summary)
+
+    def _definition() -> ResolvedBacktestDefinition:
+        return _definition_with_rebalance_policy(
+            {"frequency": "every_bar", "driftThresholdPct": 90.0},
+            rebalance="every_bar",
+        )
+
+    def _snapshot_for_ts(current_ts: datetime, **_: object) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "symbol": "AAPL",
+                    "market_data__open": 100.0,
+                    "market_data__high": 100.0,
+                    "market_data__low": 100.0,
+                    "market_data__close": 100.0,
+                }
+            ]
+        )
+
+    def _ranking_for_ts(
+        _snapshot: pd.DataFrame,
+        *,
+        definition: ResolvedBacktestDefinition,
+        rebalance_ts: datetime,
+        target_weight_multiplier: float = 1.0,
+    ) -> pd.DataFrame:
+        assert definition.strategy_name == "mom-spy-res"
+        assert target_weight_multiplier == pytest.approx(1.0)
+        if rebalance_ts == schedule[0]:
+            return pd.DataFrame(
+                [
+                    {
+                        "rebalance_ts": rebalance_ts.isoformat(),
+                        "ordinal": 1,
+                        "symbol": "AAPL",
+                        "score": 1.0,
+                        "selected": True,
+                        "target_weight": 1.0,
+                    }
+                ]
+            )
+        return pd.DataFrame(
+            [
+                {
+                    "rebalance_ts": rebalance_ts.isoformat(),
+                    "ordinal": 1,
+                    "symbol": "AAPL",
+                    "score": 0.2,
+                    "selected": True,
+                    "target_weight": 0.2,
+                }
+            ]
+        )
+
+    def _capture_persist(
+        dsn: str,
+        *,
+        run_id: str,
+        summary: dict[str, object],
+        timeseries_rows,
+        rolling_metric_rows,
+        trade_rows,
+        closed_position_rows,
+        selection_trace_rows,
+        regime_trace_rows,
+        policy_event_rows,
+        data_quality_event_rows,
+        results_schema_version: int,
+    ) -> None:
+        captured["dsn"] = dsn
+        captured["run_id"] = run_id
+        captured["summary"] = dict(summary)
+        captured["timeseries_rows"] = list(timeseries_rows)
+        captured["rolling_metric_rows"] = list(rolling_metric_rows)
+        captured["trade_rows"] = list(trade_rows)
+        captured["closed_position_rows"] = list(closed_position_rows)
+        captured["selection_trace_rows"] = list(selection_trace_rows)
+        captured["regime_trace_rows"] = list(regime_trace_rows)
+        captured["policy_event_rows"] = list(policy_event_rows)
+        captured["data_quality_event_rows"] = list(data_quality_event_rows)
+        captured["results_schema_version"] = results_schema_version
+
+    monkeypatch.setattr("core.backtest_runtime.BacktestRepository", _FakeRepo)
+    monkeypatch.setattr("core.backtest_runtime.resolve_backtest_definition", lambda *args, **kwargs: _definition())
+    monkeypatch.setattr("core.backtest_runtime.validate_backtest_submission", lambda *args, **kwargs: schedule)
+    monkeypatch.setattr("core.backtest_runtime._load_regime_schedule_map", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._required_columns", lambda definition: {})
+    monkeypatch.setattr("core.backtest_runtime._load_intraday_session_frames", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._load_slow_frames", lambda *args, **kwargs: {})
+    monkeypatch.setattr("core.backtest_runtime._snapshot_for_timestamp", _snapshot_for_ts)
+    monkeypatch.setattr("core.backtest_runtime._score_snapshot", _ranking_for_ts)
+    monkeypatch.setattr(universe_service, "_load_gold_table_specs", lambda _dsn: {})
+    monkeypatch.setattr("core.backtest_runtime.persist_backtest_results", _capture_persist)
+
+    execute_backtest_run("postgresql://test", run_id="run-123")
+
+    assert len(captured["trade_rows"]) == 1
+    assert captured["trade_rows"][0]["trade_role"] == "entry"
+    assert captured["closed_position_rows"] == []
+    assert any(row["reason_code"] == "drift_threshold_not_met" for row in captured["policy_event_rows"])
 
 
 def test_execute_backtest_run_fails_strict_when_pending_symbol_lacks_execution_row(

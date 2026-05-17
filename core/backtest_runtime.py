@@ -32,6 +32,10 @@ from asset_allocation_runtime_common.strategy_engine.position_state import Posit
 from asset_allocation_runtime_common.strategy_engine import universe as universe_service
 from asset_allocation_runtime_common.strategy_repository import StrategyRepository
 from asset_allocation_runtime_common.universe_repository import UniverseRepository
+from core.backtest_rebalance_policy import (
+    NormalizedRebalancePolicy,
+    normalize_rebalance_frequency,
+)
 logger = logging.getLogger(__name__)
 
 _PRICE_TABLE = "market_data"
@@ -73,6 +77,10 @@ class PendingRebalancePlan:
     requested_residual_cash_weight: float = 0.0
     residual_reason_code: str | None = None
     blocked_holding_period_symbols: dict[str, float] | None = None
+    preserved_removed_symbols: dict[str, float] | None = None
+    current_weights: dict[str, float] | None = None
+    partial_rebalance_required: bool = False
+    partial_reason_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,15 @@ class TargetExecutionPlan:
     requested_residual_cash_weight: float
     executed_residual_cash_weight: float
     residual_reason_code: str | None = None
+    policy_events: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class ScheduledRebalancePlan:
+    pending_plan: PendingRebalancePlan
+    signal_ts: datetime
+    signal_bar_index: int
+    execute_bar_index: int
 
 
 @dataclass(frozen=True)
@@ -779,6 +796,7 @@ def _empty_ranking_frame() -> pd.DataFrame:
 
 def _validate_strategy_execution_policy(definition: ResolvedBacktestDefinition) -> None:
     strategy_config = definition.strategy_config
+    NormalizedRebalancePolicy.from_definition(definition)
     if not getattr(strategy_config, "longOnly", True):
         raise ValueError("Strategy backtests only support longOnly=true until short accounting is implemented.")
 
@@ -863,18 +881,7 @@ def _holding_period_bars(definition: ResolvedBacktestDefinition) -> int:
 
 
 def _rebalance_frequency(value: str | None) -> str:
-    raw = str(value or "").strip().lower()
-    if raw in {"", "monthly"}:
-        return "monthly"
-    if raw in {"daily", "day", "1d", "d"}:
-        return "daily"
-    if raw in {"weekly", "week", "1wk", "1w", "w"}:
-        return "weekly"
-    if raw in {"monthly", "month", "1mo", "mo"}:
-        return "monthly"
-    if raw in {"quarterly", "quarter", "1q", "q"}:
-        return "quarterly"
-    return raw
+    return normalize_rebalance_frequency(value)
 
 
 def _session_is_cadence_eligible(
@@ -898,6 +905,136 @@ def _session_is_cadence_eligible(
     return False
 
 
+def _bar_is_signal_eligible(
+    *,
+    rebalance_policy: NormalizedRebalancePolicy,
+    session_bar_index: int,
+    global_bar_index: int,
+    session_ts: datetime,
+    last_signal_ts: datetime | None,
+    last_signal_bar_index: int | None,
+) -> bool:
+    if rebalance_policy.frequency == "every_bar":
+        return True
+    if rebalance_policy.frequency == "every_n_bars":
+        if last_signal_bar_index is None:
+            return True
+        return (global_bar_index - last_signal_bar_index) >= int(rebalance_policy.interval_bars or 1)
+    if session_bar_index != 0:
+        return False
+    return _session_is_cadence_eligible(
+        frequency=rebalance_policy.frequency,
+        session_ts=session_ts,
+        last_signal_ts=last_signal_ts,
+    )
+
+
+def _max_requested_weight_drift(pending_plan: PendingRebalancePlan) -> float:
+    current_weights = pending_plan.current_weights or {}
+    symbols = set(current_weights) | set(pending_plan.requested_weights)
+    if not symbols:
+        return 0.0
+    return max(
+        abs(float(pending_plan.requested_weights.get(symbol, 0.0)) - float(current_weights.get(symbol, 0.0)))
+        for symbol in symbols
+    )
+
+
+def _record_pending_plan_policy_events(
+    policy_event_rows: list[dict[str, Any]],
+    *,
+    ts: datetime,
+    pending_plan: PendingRebalancePlan,
+    positions: dict[str, PositionState],
+    definition: ResolvedBacktestDefinition,
+    rebalance_policy: NormalizedRebalancePolicy,
+    signal_bar_index: int,
+    execute_bar_index: int,
+    record_delay_event: bool = True,
+) -> None:
+    if record_delay_event and rebalance_policy.trade_delay_bars > 0:
+        _record_policy_event(
+            policy_event_rows,
+            ts=ts,
+            scope="portfolio",
+            policy_type="rebalance",
+            decision="applied",
+            reason_code="trade_delay_pending",
+            observed_value=float(rebalance_policy.trade_delay_bars),
+            action="delay_rebalance",
+            details={
+                "signalBarIndex": signal_bar_index,
+                "executeBarIndex": execute_bar_index,
+                "tradeDelayBars": rebalance_policy.trade_delay_bars,
+            },
+        )
+    if pending_plan.blocked_holding_period_symbols:
+        for symbol, preserved_weight in pending_plan.blocked_holding_period_symbols.items():
+            position = positions.get(symbol)
+            _record_policy_event(
+                policy_event_rows,
+                ts=ts,
+                scope="position",
+                policy_type="rebalance",
+                decision="blocked",
+                reason_code="holding_period_active",
+                symbol=symbol,
+                position_id=position.position_id if position is not None else None,
+                action="hold_position",
+                requested_target_weight=0.0,
+                executed_target_weight=preserved_weight,
+                details={
+                    "barsHeld": int(position.bars_held) if position is not None else None,
+                    "minimumHoldBars": _holding_period_bars(definition),
+                },
+            )
+    if pending_plan.preserved_removed_symbols:
+        for symbol, preserved_weight in pending_plan.preserved_removed_symbols.items():
+            position = positions.get(symbol)
+            _record_policy_event(
+                policy_event_rows,
+                ts=ts,
+                scope="position",
+                policy_type="rebalance",
+                decision="applied",
+                reason_code="close_removed_positions_disabled",
+                symbol=symbol,
+                position_id=position.position_id if position is not None else None,
+                action="hold_position",
+                requested_target_weight=0.0,
+                executed_target_weight=preserved_weight,
+                details={"closeRemovedPositions": False},
+            )
+
+
+def _record_execution_plan_policy_events(
+    policy_event_rows: list[dict[str, Any]],
+    *,
+    ts: datetime,
+    execution_plan: TargetExecutionPlan,
+) -> None:
+    for event in execution_plan.policy_events:
+        _record_policy_event(
+            policy_event_rows,
+            ts=ts,
+            scope=str(event.get("scope") or "portfolio"),
+            policy_type=str(event.get("policy_type") or "rebalance"),
+            decision=str(event.get("decision") or "applied"),
+            reason_code=str(event.get("reason_code") or "rebalance_policy_event"),
+            symbol=event.get("symbol"),
+            position_id=event.get("position_id"),
+            policy_id=event.get("policy_id"),
+            observed_value=_maybe_float(event.get("observed_value")),
+            threshold_value=_maybe_float(event.get("threshold_value")),
+            action=event.get("action"),
+            requested_target_weight=_maybe_float(event.get("requested_target_weight")),
+            executed_target_weight=_maybe_float(event.get("executed_target_weight")),
+            requested_residual_cash_weight=_maybe_float(event.get("requested_residual_cash_weight")),
+            executed_residual_cash_weight=_maybe_float(event.get("executed_residual_cash_weight")),
+            details=dict(event.get("details") or {}),
+        )
+
+
 def _pending_plan_from_records(
     records: Iterable[dict[str, Any]],
     *,
@@ -905,7 +1042,9 @@ def _pending_plan_from_records(
     snapshot_index: dict[str, pd.Series],
     equity: float,
     definition: ResolvedBacktestDefinition,
+    rebalance_policy: NormalizedRebalancePolicy | None = None,
 ) -> PendingRebalancePlan:
+    normalized_policy = rebalance_policy or NormalizedRebalancePolicy.from_definition(definition)
     requested_weights: dict[str, float] = {}
     targets: dict[str, RebalanceTarget] = {}
     for row in records:
@@ -924,7 +1063,10 @@ def _pending_plan_from_records(
     current_weights = _position_weight_map(positions, snapshot_index=snapshot_index, equity=equity)
     locked_symbols: list[str] = []
     locked_weights: dict[str, float] = {}
+    preserved_removed_weights: dict[str, float] = {}
     residual_reason_code: str | None = None
+    partial_rebalance_required = False
+    partial_reason_codes: list[str] = []
     minimum_hold_bars = _holding_period_bars(definition)
     if minimum_hold_bars > 0:
         for symbol, position in positions.items():
@@ -941,35 +1083,65 @@ def _pending_plan_from_records(
                 target_quantity=float(position.quantity),
             )
 
-    locked_weight = sum(current_weights.get(symbol, 0.0) for symbol in locked_symbols)
-    if locked_weight > 0.0:
-        available_weight = max(0.0, 1.0 - locked_weight)
-        selected_symbols = [symbol for symbol in list(requested_weights) if symbol not in locked_symbols]
-        selected_weight_total = sum(requested_weights[symbol] for symbol in selected_symbols)
-        if selected_weight_total > available_weight + 1e-9 and selected_weight_total > 0.0:
-            scale = available_weight / selected_weight_total
-            for symbol in selected_symbols:
-                scaled_weight = requested_weights[symbol] * scale
-                requested_weights[symbol] = scaled_weight
-                target = targets[symbol]
-                targets[symbol] = RebalanceTarget(
-                    target_weight=scaled_weight,
-                    target_notional=(
-                        float(target.target_notional) * scale if target.target_notional is not None else None
-                    ),
-                    target_quantity=target.target_quantity,
-                )
-            residual_reason_code = "holding_period_active"
+    if not normalized_policy.close_removed_positions:
+        for symbol, position in positions.items():
+            if symbol in targets:
+                continue
+            preserved_weight = float(current_weights.get(symbol, 0.0))
+            preserved_removed_weights[symbol] = preserved_weight
+            requested_weights[symbol] = preserved_weight
+            targets[symbol] = RebalanceTarget(
+                target_weight=preserved_weight,
+                target_quantity=float(position.quantity),
+            )
+
+    preserved_symbols = set(locked_symbols) | set(preserved_removed_weights)
+    preserved_weight = sum(current_weights.get(symbol, 0.0) for symbol in preserved_symbols)
+    available_weight = max(0.0, 1.0 - normalized_policy.cash_buffer_ratio - preserved_weight)
+    selected_symbols = [symbol for symbol in list(requested_weights) if symbol not in preserved_symbols]
+    selected_weight_total = sum(requested_weights[symbol] for symbol in selected_symbols)
+    if selected_weight_total > available_weight + 1e-9 and selected_weight_total > 0.0:
+        scale = available_weight / selected_weight_total
+        for symbol in selected_symbols:
+            scaled_weight = requested_weights[symbol] * scale
+            requested_weights[symbol] = scaled_weight
+            target = targets[symbol]
+            targets[symbol] = RebalanceTarget(
+                target_weight=scaled_weight,
+                target_notional=(
+                    float(target.target_notional) * scale if target.target_notional is not None else None
+                ),
+                target_quantity=target.target_quantity,
+            )
+        if preserved_weight > 0.0:
+            partial_rebalance_required = True
+            if locked_weights:
+                partial_reason_codes.append("holding_period_active")
+            if preserved_removed_weights:
+                partial_reason_codes.append("close_removed_positions_disabled")
+            if locked_weights:
+                residual_reason_code = "holding_period_active"
+            elif preserved_removed_weights:
+                residual_reason_code = "close_removed_positions_disabled"
 
     requested_residual_cash_weight = max(0.0, 1.0 - sum(requested_weights.values()))
     if residual_reason_code is None and requested_residual_cash_weight > 1e-9:
-        residual_reason_code = "insufficient_selected_names"
+        available_after_preservation = max(0.0, 1.0 - normalized_policy.cash_buffer_ratio - preserved_weight)
+        selected_invested_weight = sum(requested_weights.get(symbol, 0.0) for symbol in requested_weights if symbol not in preserved_symbols)
+        if normalized_policy.cash_buffer_ratio > 1e-9 and selected_invested_weight >= available_after_preservation - 1e-9:
+            residual_reason_code = "cash_buffer_applied"
+        else:
+            residual_reason_code = "insufficient_selected_names"
     return PendingRebalancePlan(
         targets=targets,
         requested_weights=requested_weights,
         requested_residual_cash_weight=requested_residual_cash_weight,
         residual_reason_code=residual_reason_code,
         blocked_holding_period_symbols=locked_weights or None,
+        preserved_removed_symbols=preserved_removed_weights or None,
+        current_weights=current_weights,
+        partial_rebalance_required=partial_rebalance_required,
+        partial_reason_codes=tuple(dict.fromkeys(partial_reason_codes)),
     )
 
 
@@ -1154,11 +1326,69 @@ def _target_quantities_for_pending_targets(
     data_quality_event_rows: list[dict[str, Any]],
     commission_bps: float,
     slippage_bps: float,
+    rebalance_policy: NormalizedRebalancePolicy | None = None,
 ) -> TargetExecutionPlan:
+    normalized_policy = rebalance_policy or NormalizedRebalancePolicy.from_definition(definition)
     target_notional_by_symbol: dict[str, float] = {}
     open_prices: dict[str, float] = {}
     strict_mode = _strict_research_integrity(research_integrity_mode)
     current_notional_by_symbol: dict[str, float] = {}
+    current_target_quantities = {symbol: float(position.quantity) for symbol, position in positions.items()}
+    current_weights = pending_plan.current_weights or _position_weight_map(
+        positions,
+        snapshot_index=snapshot_index,
+        equity=market_equity_open,
+    )
+    policy_events: list[dict[str, Any]] = []
+    allocatable_equity = market_equity_open * max(0.0, 1.0 - normalized_policy.cash_buffer_ratio)
+
+    def _turnover_notional(target_notionals: dict[str, float]) -> float:
+        all_symbols = set(target_notionals) | set(current_notional_by_symbol)
+        return float(
+            sum(abs(target_notionals.get(symbol, 0.0) - current_notional_by_symbol.get(symbol, 0.0)) for symbol in all_symbols)
+        )
+
+    def _scaled_toward_current(desired_targets: dict[str, float], scale: float, adjustable_symbols: list[str]) -> dict[str, float]:
+        scaled = dict(desired_targets)
+        for symbol in adjustable_symbols:
+            current_notional = current_notional_by_symbol.get(symbol, 0.0)
+            desired_notional = desired_targets.get(symbol, 0.0)
+            scaled[symbol] = current_notional + ((desired_notional - current_notional) * scale)
+        return scaled
+
+    def _final_cash(target_notionals: dict[str, float]) -> float:
+        turnover_notional = _turnover_notional(target_notionals)
+        return market_equity_open - sum(target_notionals.values()) - (turnover_notional * cost_rate)
+
+    def _skip_execution_plan(
+        reason_code: str,
+        *,
+        observed_value: float | None = None,
+        threshold_value: float | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> TargetExecutionPlan:
+        skipped_events = list(policy_events)
+        skipped_events.append(
+            {
+                "scope": "portfolio",
+                "policy_type": "rebalance",
+                "decision": "blocked",
+                "reason_code": reason_code,
+                "observed_value": observed_value,
+                "threshold_value": threshold_value,
+                "action": "skip_rebalance",
+                "details": details or {},
+            }
+        )
+        return TargetExecutionPlan(
+            target_quantities=current_target_quantities,
+            requested_weights=dict(pending_plan.requested_weights),
+            executed_weights=dict(current_weights),
+            requested_residual_cash_weight=float(pending_plan.requested_residual_cash_weight),
+            executed_residual_cash_weight=max(0.0, 1.0 - sum(current_weights.values())),
+            residual_reason_code=pending_plan.residual_reason_code,
+            policy_events=tuple(skipped_events),
+        )
 
     for symbol, position in positions.items():
         row = _market_row(snapshot_index, symbol)
@@ -1168,6 +1398,9 @@ def _target_quantities_for_pending_targets(
         if open_price is None or open_price <= 0:
             continue
         current_notional_by_symbol[symbol] = float(position.quantity * open_price)
+        if symbol not in pending_plan.targets:
+            target_notional_by_symbol[symbol] = 0.0
+            open_prices[symbol] = open_price
 
     for symbol, target in pending_plan.targets.items():
         row = _market_row(snapshot_index, symbol)
@@ -1210,20 +1443,105 @@ def _target_quantities_for_pending_targets(
         elif target.target_notional is not None:
             target_notional = _apply_position_size_cap(
                 float(target.target_notional),
-                market_equity_open=market_equity_open,
+                market_equity_open=allocatable_equity,
                 definition=definition,
             )
         else:
             target_notional = _apply_position_size_cap(
-                market_equity_open * float(target.target_weight),
-                market_equity_open=market_equity_open,
+                allocatable_equity * float(target.target_weight),
+                market_equity_open=allocatable_equity,
                 definition=definition,
             )
         target_notional_by_symbol[symbol] = target_notional
         open_prices[symbol] = open_price
 
-    total_target_notional = sum(target_notional_by_symbol.values())
-    if total_target_notional > market_equity_open + 1e-6:
+    if normalized_policy.drift_threshold_ratio is not None:
+        drift_filtered_symbols: list[dict[str, Any]] = []
+        candidate_targets = dict(target_notional_by_symbol)
+        for symbol in sorted(set(candidate_targets) | set(current_notional_by_symbol)):
+            requested_target_weight = (
+                candidate_targets.get(symbol, 0.0) / market_equity_open if market_equity_open > 1e-9 else 0.0
+            )
+            current_weight = (
+                current_notional_by_symbol.get(symbol, 0.0) / market_equity_open if market_equity_open > 1e-9 else 0.0
+            )
+            drift = abs(requested_target_weight - current_weight)
+            if drift > normalized_policy.drift_threshold_ratio + 1e-12:
+                continue
+            if abs(candidate_targets.get(symbol, 0.0) - current_notional_by_symbol.get(symbol, 0.0)) <= 1e-9:
+                continue
+            drift_filtered_symbols.append(
+                {
+                    "symbol": symbol,
+                    "driftRatio": drift,
+                    "requestedTargetWeight": requested_target_weight,
+                    "executedTargetWeight": current_weight,
+                    "positionId": positions.get(symbol).position_id if positions.get(symbol) is not None else None,
+                }
+            )
+            candidate_targets[symbol] = current_notional_by_symbol.get(symbol, 0.0)
+        if drift_filtered_symbols:
+            if not normalized_policy.allow_partial_rebalance:
+                blocked_events = list(policy_events)
+                for item in drift_filtered_symbols:
+                    blocked_events.append(
+                        {
+                            "scope": "position",
+                            "policy_type": "rebalance",
+                            "decision": "blocked",
+                            "reason_code": "drift_threshold_not_met",
+                            "symbol": item["symbol"],
+                            "position_id": item["positionId"],
+                            "observed_value": item["driftRatio"],
+                            "threshold_value": normalized_policy.drift_threshold_ratio,
+                            "action": "hold_position",
+                            "requested_target_weight": item["requestedTargetWeight"],
+                            "executed_target_weight": item["executedTargetWeight"],
+                            "details": {
+                                "driftRatio": item["driftRatio"],
+                                "driftThresholdRatio": normalized_policy.drift_threshold_ratio,
+                            },
+                        }
+                    )
+                policy_events = blocked_events
+                return _skip_execution_plan(
+                    "drift_threshold_not_met",
+                    observed_value=max(item["driftRatio"] for item in drift_filtered_symbols),
+                    threshold_value=normalized_policy.drift_threshold_ratio,
+                    details={
+                        "driftThresholdRatio": normalized_policy.drift_threshold_ratio,
+                        "suppressedSymbols": drift_filtered_symbols,
+                    },
+                )
+            executed_target_notional_by_symbol = candidate_targets
+            for item in drift_filtered_symbols:
+                policy_events.append(
+                    {
+                        "scope": "position",
+                        "policy_type": "rebalance",
+                        "decision": "blocked",
+                        "reason_code": "drift_threshold_not_met",
+                        "symbol": item["symbol"],
+                        "position_id": item["positionId"],
+                        "observed_value": item["driftRatio"],
+                        "threshold_value": normalized_policy.drift_threshold_ratio,
+                        "action": "hold_position",
+                        "requested_target_weight": item["requestedTargetWeight"],
+                        "executed_target_weight": item["executedTargetWeight"],
+                        "details": {
+                            "driftRatio": item["driftRatio"],
+                            "driftThresholdRatio": normalized_policy.drift_threshold_ratio,
+                        },
+                    }
+                )
+        else:
+            executed_target_notional_by_symbol = dict(target_notional_by_symbol)
+
+    if normalized_policy.drift_threshold_ratio is None:
+        executed_target_notional_by_symbol = dict(target_notional_by_symbol)
+
+    total_target_notional = sum(executed_target_notional_by_symbol.values())
+    if total_target_notional > allocatable_equity + 1e-6:
         raise ValueError("Long-only position policy target exposure exceeds available strategy capital.")
 
     cost_rate = max(0.0, float(commission_bps + slippage_bps) / 10000.0)
@@ -1231,38 +1549,133 @@ def _target_quantities_for_pending_targets(
         symbol for symbol, target in pending_plan.targets.items() if target.target_quantity is not None and symbol in target_notional_by_symbol
     }
     adjustable_symbols = [symbol for symbol in target_notional_by_symbol if symbol not in exact_quantity_symbols]
-    adjustable_target_notional_total = sum(target_notional_by_symbol[symbol] for symbol in adjustable_symbols)
-
-    def _scaled_targets(scale: float) -> dict[str, float]:
-        scaled = dict(target_notional_by_symbol)
-        for symbol in adjustable_symbols:
-            scaled[symbol] = target_notional_by_symbol[symbol] * scale
-        return scaled
-
-    def _final_cash(target_notionals: dict[str, float]) -> float:
-        turnover_notional = 0.0
-        all_symbols = set(target_notionals) | set(current_notional_by_symbol)
-        for symbol in all_symbols:
-            turnover_notional += abs(target_notionals.get(symbol, 0.0) - current_notional_by_symbol.get(symbol, 0.0))
-        return market_equity_open - sum(target_notionals.values()) - (turnover_notional * cost_rate)
 
     execution_scale = 1.0
-    executed_target_notional_by_symbol = dict(target_notional_by_symbol)
-    if cost_rate > 0.0 and adjustable_target_notional_total > 0.0:
-        if _final_cash(executed_target_notional_by_symbol) < -1e-9:
+
+    if normalized_policy.turnover_cap_ratio is not None:
+        requested_turnover_notional = _turnover_notional(executed_target_notional_by_symbol)
+        turnover_cap_notional = normalized_policy.turnover_cap_ratio * market_equity_open
+        if requested_turnover_notional > turnover_cap_notional + 1e-9:
+            requested_turnover_ratio = (
+                requested_turnover_notional / market_equity_open if market_equity_open > 1e-9 else 0.0
+            )
+            if not normalized_policy.allow_partial_rebalance:
+                return _skip_execution_plan(
+                    "turnover_cap_applied",
+                    observed_value=requested_turnover_ratio,
+                    threshold_value=normalized_policy.turnover_cap_ratio,
+                    details={
+                        "requestedTurnoverRatio": requested_turnover_ratio,
+                        "maxTurnoverRatio": normalized_policy.turnover_cap_ratio,
+                    },
+                )
             low = 0.0
             high = 1.0
+            best_candidate = _scaled_toward_current(executed_target_notional_by_symbol, 0.0, adjustable_symbols)
+            if _turnover_notional(best_candidate) > turnover_cap_notional + 1e-9:
+                return _skip_execution_plan(
+                    "turnover_cap_applied",
+                    observed_value=requested_turnover_ratio,
+                    threshold_value=normalized_policy.turnover_cap_ratio,
+                    details={
+                        "requestedTurnoverRatio": requested_turnover_ratio,
+                        "maxTurnoverRatio": normalized_policy.turnover_cap_ratio,
+                    },
+                )
             for _ in range(60):
-                execution_scale = (low + high) / 2.0
-                candidate = _scaled_targets(execution_scale)
-                if _final_cash(candidate) >= -1e-9:
-                    low = execution_scale
-                    executed_target_notional_by_symbol = candidate
+                scale = (low + high) / 2.0
+                candidate = _scaled_toward_current(executed_target_notional_by_symbol, scale, adjustable_symbols)
+                if _turnover_notional(candidate) <= turnover_cap_notional + 1e-9:
+                    low = scale
+                    best_candidate = candidate
                 else:
-                    high = execution_scale
-            execution_scale = low
-    elif _final_cash(executed_target_notional_by_symbol) < -1e-9:
-        raise ValueError("Fixed rebalance targets exceed available capital after transaction costs.")
+                    high = scale
+            executed_target_notional_by_symbol = best_candidate
+            policy_events.append(
+                {
+                    "scope": "portfolio",
+                    "policy_type": "rebalance",
+                    "decision": "applied",
+                    "reason_code": "turnover_cap_applied",
+                    "observed_value": (
+                        _turnover_notional(executed_target_notional_by_symbol) / market_equity_open
+                        if market_equity_open > 1e-9
+                        else 0.0
+                    ),
+                    "threshold_value": normalized_policy.turnover_cap_ratio,
+                    "action": "scale_targets",
+                    "details": {
+                        "requestedTurnoverRatio": requested_turnover_ratio,
+                        "maxTurnoverRatio": normalized_policy.turnover_cap_ratio,
+                    },
+                }
+            )
+
+    if _final_cash(executed_target_notional_by_symbol) < -1e-9:
+        if cost_rate <= 0.0 or not adjustable_symbols:
+            raise ValueError("Fixed rebalance targets exceed available capital after transaction costs.")
+        if not normalized_policy.allow_partial_rebalance:
+            shortfall = abs(_final_cash(executed_target_notional_by_symbol))
+            return _skip_execution_plan(
+                "cost_reserve_applied",
+                observed_value=shortfall,
+                details={"cashShortfall": shortfall},
+            )
+        low = 0.0
+        high = 1.0
+        best_candidate = _scaled_toward_current(executed_target_notional_by_symbol, 0.0, adjustable_symbols)
+        if _final_cash(best_candidate) < -1e-9:
+            raise ValueError("Fixed rebalance targets exceed available capital after transaction costs.")
+        for _ in range(60):
+            execution_scale = (low + high) / 2.0
+            candidate = _scaled_toward_current(executed_target_notional_by_symbol, execution_scale, adjustable_symbols)
+            if _final_cash(candidate) >= -1e-9:
+                low = execution_scale
+                best_candidate = candidate
+            else:
+                high = execution_scale
+        execution_scale = low
+        executed_target_notional_by_symbol = best_candidate
+    if normalized_policy.min_trade_notional > 0.0:
+        suppressed_symbols: list[dict[str, Any]] = []
+        candidate_targets = dict(executed_target_notional_by_symbol)
+        for symbol in sorted(set(candidate_targets) | set(current_notional_by_symbol)):
+            trade_notional = abs(candidate_targets.get(symbol, 0.0) - current_notional_by_symbol.get(symbol, 0.0))
+            if trade_notional <= 1e-9 or trade_notional + 1e-9 >= normalized_policy.min_trade_notional:
+                continue
+            suppressed_symbols.append(
+                {
+                    "symbol": symbol,
+                    "tradeNotional": trade_notional,
+                }
+            )
+            candidate_targets[symbol] = current_notional_by_symbol.get(symbol, 0.0)
+        if suppressed_symbols:
+            if not normalized_policy.allow_partial_rebalance:
+                return _skip_execution_plan(
+                    "min_trade_suppressed",
+                    observed_value=min(item["tradeNotional"] for item in suppressed_symbols),
+                    threshold_value=normalized_policy.min_trade_notional,
+                    details={
+                        "minTradeNotional": normalized_policy.min_trade_notional,
+                        "suppressedSymbols": suppressed_symbols,
+                    },
+                )
+            executed_target_notional_by_symbol = candidate_targets
+            policy_events.append(
+                {
+                    "scope": "portfolio",
+                    "policy_type": "rebalance",
+                    "decision": "applied",
+                    "reason_code": "min_trade_suppressed",
+                    "threshold_value": normalized_policy.min_trade_notional,
+                    "action": "suppress_trade",
+                    "details": {
+                        "minTradeNotional": normalized_policy.min_trade_notional,
+                        "suppressedSymbols": suppressed_symbols,
+                    },
+                }
+            )
 
     executed_weights = {
         symbol: (target_notional / market_equity_open) if market_equity_open > 1e-9 else 0.0
@@ -1270,6 +1683,8 @@ def _target_quantities_for_pending_targets(
     }
     executed_residual_cash_weight = max(0.0, 1.0 - sum(executed_weights.values()))
     residual_reason_code = pending_plan.residual_reason_code
+    if residual_reason_code is None and normalized_policy.cash_buffer_ratio > 1e-9:
+        residual_reason_code = "cash_buffer_applied"
     if residual_reason_code is None and execution_scale < 1.0 - 1e-9:
         residual_reason_code = "cost_reserve_applied"
 
@@ -1277,7 +1692,7 @@ def _target_quantities_for_pending_targets(
         target_quantities={
             symbol: (
                 float(pending_plan.targets[symbol].target_quantity)
-                if pending_plan.targets[symbol].target_quantity is not None
+                if symbol in pending_plan.targets and pending_plan.targets[symbol].target_quantity is not None
                 else target_notional / open_prices[symbol]
             )
             for symbol, target_notional in executed_target_notional_by_symbol.items()
@@ -1287,6 +1702,7 @@ def _target_quantities_for_pending_targets(
         requested_residual_cash_weight=float(pending_plan.requested_residual_cash_weight),
         executed_residual_cash_weight=float(executed_residual_cash_weight),
         residual_reason_code=residual_reason_code,
+        policy_events=tuple(policy_events),
     )
 
 
@@ -2098,6 +2514,7 @@ def execute_backtest_run(
         regime_model_name=run.get("regime_model_name"),
         regime_model_version=run.get("regime_model_version"),
     )
+    rebalance_policy = NormalizedRebalancePolicy.from_definition(definition)
     schedule = validate_backtest_submission(
         dsn,
         definition=definition,
@@ -2129,11 +2546,10 @@ def execute_backtest_run(
 
     evaluator = ExitRuleEvaluator()
     commission_bps, slippage_bps = _costs_from_raw_config(definition.strategy_config_raw)
-    rebalance_frequency = _rebalance_frequency(definition.strategy_config.rebalance)
     cash = float(definition.strategy_config_raw.get("initialCash") or 100000.0)
     gross_cash = float(cash)
     positions: dict[str, PositionState] = {}
-    pending_plan: PendingRebalancePlan | None = None
+    pending_plans: list[ScheduledRebalancePlan] = []
     selection_trace_rows: list[dict[str, Any]] = []
     regime_trace_rows: list[dict[str, Any]] = []
     policy_event_rows: list[dict[str, Any]] = []
@@ -2146,6 +2562,8 @@ def execute_backtest_run(
     running_peak = cash
     previous_close_by_symbol: dict[str, float] = {}
     last_signal_ts: datetime | None = None
+    last_signal_bar_index: int | None = None
+    global_bar_index = 0
     first_signal_computed = False
     latest_requested_residual_cash_weight = 0.0
     latest_executed_residual_cash_weight = 0.0
@@ -2153,6 +2571,83 @@ def execute_backtest_run(
         "interval_seconds": _heartbeat_interval_seconds(),
         "last_heartbeat_at": None,
     }
+
+    def _enqueue_rebalance_signal(
+        *,
+        current_ts: datetime,
+        snapshot: pd.DataFrame,
+        snapshot_index: dict[str, pd.Series],
+        equity: float,
+        signal_bar_index: int,
+    ) -> None:
+        nonlocal last_signal_ts, last_signal_bar_index
+        ranking = _score_snapshot(
+            snapshot,
+            definition=definition,
+            rebalance_ts=current_ts,
+            target_weight_multiplier=1.0,
+        )
+        ranking_records = ranking.to_dict("records")
+        selection_trace_rows.extend(ranking_records)
+        pending_plan = _pending_plan_from_records(
+            ranking_records,
+            positions=positions,
+            snapshot_index=snapshot_index,
+            equity=equity,
+            definition=definition,
+            rebalance_policy=rebalance_policy,
+        )
+        execute_bar_index = signal_bar_index + 1 + rebalance_policy.trade_delay_bars
+        if pending_plan.partial_rebalance_required and not rebalance_policy.allow_partial_rebalance:
+            _record_pending_plan_policy_events(
+                policy_event_rows,
+                ts=current_ts,
+                pending_plan=pending_plan,
+                positions=positions,
+                definition=definition,
+                rebalance_policy=rebalance_policy,
+                signal_bar_index=signal_bar_index,
+                execute_bar_index=execute_bar_index,
+                record_delay_event=False,
+            )
+            _record_policy_event(
+                policy_event_rows,
+                ts=current_ts,
+                scope="portfolio",
+                policy_type="rebalance",
+                decision="blocked",
+                reason_code="partial_rebalance_disallowed",
+                action="skip_rebalance",
+                observed_value=_max_requested_weight_drift(pending_plan),
+                details={
+                    "triggerReasonCodes": list(pending_plan.partial_reason_codes),
+                    "allowPartialRebalance": rebalance_policy.allow_partial_rebalance,
+                },
+            )
+            last_signal_ts = current_ts
+            last_signal_bar_index = signal_bar_index
+            return
+
+        pending_plans.append(
+            ScheduledRebalancePlan(
+                pending_plan=pending_plan,
+                signal_ts=current_ts,
+                signal_bar_index=signal_bar_index,
+                execute_bar_index=execute_bar_index,
+            )
+        )
+        _record_pending_plan_policy_events(
+            policy_event_rows,
+            ts=current_ts,
+            pending_plan=pending_plan,
+            positions=positions,
+            definition=definition,
+            rebalance_policy=rebalance_policy,
+            signal_bar_index=signal_bar_index,
+            execute_bar_index=execute_bar_index,
+        )
+        last_signal_ts = current_ts
+        last_signal_bar_index = signal_bar_index
 
     _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="run_initialized", force=True)
 
@@ -2246,9 +2741,7 @@ def execute_backtest_run(
                 model_version=definition.regime_model_version,
             )
             rebalance_gate_decision = _gate_decision(
-                definition.strategy_config.rebalancePolicy.regimeGate
-                if definition.strategy_config.rebalancePolicy is not None
-                else None,
+                rebalance_policy.regime_gate,
                 regime_row,
                 model_name=definition.regime_model_name,
                 model_version=definition.regime_model_version,
@@ -2295,25 +2788,16 @@ def execute_backtest_run(
                 }
             )
             if not first_signal_computed:
-                if _gate_is_active(ranking_gate_decision):
-                    initial_ranking = _score_snapshot(
-                        snapshot,
-                        definition=definition,
-                        rebalance_ts=current_ts,
-                        target_weight_multiplier=1.0,
-                    )
-                    initial_ranking_records = initial_ranking.to_dict("records")
-                    selection_trace_rows.extend(initial_ranking_records)
-                    pending_plan = _pending_plan_from_records(
-                        initial_ranking_records,
-                        positions=positions,
+                if _gate_is_active(ranking_gate_decision) and (global_bar_index + 1 + rebalance_policy.trade_delay_bars) < len(schedule):
+                    _enqueue_rebalance_signal(
+                        current_ts=current_ts,
+                        snapshot=snapshot,
                         snapshot_index=snapshot_index,
                         equity=cash,
-                        definition=definition,
+                        signal_bar_index=global_bar_index,
                     )
-                else:
-                    pending_plan = None
                 first_signal_computed = True
+                global_bar_index += 1
                 continue
             total_commission = 0.0
             total_slippage = 0.0
@@ -2352,11 +2836,22 @@ def execute_backtest_run(
                     open_price = position.entry_price
                 market_equity_open += position.quantity * open_price
 
+            due_plan_index = next(
+                (
+                    idx
+                    for idx, scheduled_plan in enumerate(pending_plans)
+                    if scheduled_plan.execute_bar_index <= global_bar_index
+                ),
+                None,
+            )
+            scheduled_plan = pending_plans.pop(due_plan_index) if due_plan_index is not None else None
             execution_plan: TargetExecutionPlan | None = None
-            target_qty_by_symbol: dict[str, float] = {}
-            if pending_plan is not None and _gate_is_active(ranking_gate_decision) and _gate_is_active(rebalance_gate_decision):
+            target_qty_by_symbol: dict[str, float] = {
+                symbol: float(position.quantity) for symbol, position in positions.items()
+            }
+            if scheduled_plan is not None and _gate_is_active(rebalance_gate_decision):
                 execution_plan = _target_quantities_for_pending_targets(
-                    pending_plan,
+                    scheduled_plan.pending_plan,
                     snapshot_index=snapshot_index,
                     market_equity_open=market_equity_open,
                     positions=positions,
@@ -2367,10 +2862,16 @@ def execute_backtest_run(
                     data_quality_event_rows=data_quality_event_rows,
                     commission_bps=commission_bps,
                     slippage_bps=slippage_bps,
+                    rebalance_policy=rebalance_policy,
                 )
                 target_qty_by_symbol = execution_plan.target_quantities
                 latest_requested_residual_cash_weight = execution_plan.requested_residual_cash_weight
                 latest_executed_residual_cash_weight = execution_plan.executed_residual_cash_weight
+                _record_execution_plan_policy_events(
+                    policy_event_rows,
+                    ts=current_ts,
+                    execution_plan=execution_plan,
+                )
                 if execution_plan.residual_reason_code is not None and (
                     execution_plan.requested_residual_cash_weight > 1e-9
                     or execution_plan.executed_residual_cash_weight > 1e-9
@@ -2391,6 +2892,21 @@ def execute_backtest_run(
                             "executedResidualCashWeight": execution_plan.executed_residual_cash_weight,
                         },
                     )
+            elif scheduled_plan is not None:
+                _record_policy_event(
+                    policy_event_rows,
+                    ts=current_ts,
+                    scope="portfolio",
+                    policy_type="rebalance",
+                    decision="blocked",
+                    reason_code=str(rebalance_gate_decision.get("reasonCode") or "rebalance_gate_inactive"),
+                    action="skip_rebalance",
+                    details={
+                        "gateDecision": dict(rebalance_gate_decision),
+                        "signalBarIndex": scheduled_plan.signal_bar_index,
+                        "executeBarIndex": scheduled_plan.execute_bar_index,
+                    },
+                )
 
             all_symbols = sorted(set(positions.keys()) | set(target_qty_by_symbol.keys()))
             planned_trades: list[tuple[str, float, float, float, str | None, str, float | None, float | None]] = []
@@ -2507,8 +3023,6 @@ def execute_backtest_run(
                     previous_close_by_symbol.pop(symbol, None)
                 else:
                     positions[symbol] = updated_position
-
-            pending_plan = None
 
             for symbol, position in list(positions.items()):
                 row = _market_row(snapshot_index, symbol)
@@ -2676,63 +3190,25 @@ def execute_backtest_run(
                     details={"researchIntegrityMode": research_integrity_mode, "portfolio_value": close_equity},
                 )
 
-            has_next_bar = not (
-                session_offset == len(grouped_schedule_items) - 1 and index == len(session_schedule) - 1
-            )
-            should_schedule_signal = (
-                has_next_bar
-                and (
-                    rebalance_frequency == "every_bar"
-                    or (
-                        index == 0
-                        and _session_is_cadence_eligible(
-                            frequency=rebalance_frequency,
-                            session_ts=current_ts,
-                            last_signal_ts=last_signal_ts,
-                        )
-                    )
-                )
+            has_future_execution_slot = (global_bar_index + 1 + rebalance_policy.trade_delay_bars) < len(schedule)
+            should_schedule_signal = has_future_execution_slot and _bar_is_signal_eligible(
+                rebalance_policy=rebalance_policy,
+                session_bar_index=index,
+                global_bar_index=global_bar_index,
+                session_ts=current_ts,
+                last_signal_ts=last_signal_ts,
+                last_signal_bar_index=last_signal_bar_index,
             )
             if should_schedule_signal:
                 if _gate_is_active(ranking_gate_decision):
-                    ranking = _score_snapshot(
-                        snapshot,
-                        definition=definition,
-                        rebalance_ts=current_ts,
-                        target_weight_multiplier=1.0,
-                    )
-                    ranking_records = ranking.to_dict("records")
-                    selection_trace_rows.extend(ranking_records)
-                    pending_plan = _pending_plan_from_records(
-                        ranking_records,
-                        positions=positions,
+                    _enqueue_rebalance_signal(
+                        current_ts=current_ts,
+                        snapshot=snapshot,
                         snapshot_index=snapshot_index,
                         equity=close_equity,
-                        definition=definition,
+                        signal_bar_index=global_bar_index,
                     )
-                    last_signal_ts = current_ts
-                    if pending_plan.blocked_holding_period_symbols:
-                        for symbol, preserved_weight in pending_plan.blocked_holding_period_symbols.items():
-                            position = positions.get(symbol)
-                            _record_policy_event(
-                                policy_event_rows,
-                                ts=current_ts,
-                                scope="position",
-                                policy_type="rebalance",
-                                decision="blocked",
-                                reason_code="holding_period_active",
-                                symbol=symbol,
-                                position_id=position.position_id if position is not None else None,
-                                action="hold_position",
-                                requested_target_weight=0.0,
-                                executed_target_weight=preserved_weight,
-                                details={
-                                    "barsHeld": int(position.bars_held) if position is not None else None,
-                                    "minimumHoldBars": _holding_period_bars(definition),
-                                },
-                            )
-                else:
-                    pending_plan = None
+            global_bar_index += 1
 
     timeseries = pd.DataFrame(timeseries_rows)
     trades = pd.DataFrame(trade_rows)
