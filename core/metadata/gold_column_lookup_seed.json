@@ -3261,6 +3261,83 @@
     },
     {
       "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_adr_pct_20d",
+      "description": "Qullamaggie-style average daily range percentage over the trailing 20 completed sessions.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_volume_ratio_1d_50d",
+      "description": "Qullamaggie-style relative volume ratio comparing the latest session volume to the trailing 50-session baseline.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_range_contraction_5d_20d",
+      "description": "Qullamaggie-style range contraction ratio comparing the prior completed 5-session range to the prior completed 20-session range.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_breakout_close_above_20d_high",
+      "description": "Binary breakout flag showing whether the latest close finished above the prior 20-session high.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_breakout_distance_20d_pct",
+      "description": "Percent distance between the latest close and the prior 20-session breakout level.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_trend_filter",
+      "description": "Binary Qullamaggie trend filter indicating whether the long-trend precondition passed for research ranking.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "market_data",
+      "column_name": "qmom_daily_research_score",
+      "description": "Composite Qullamaggie daily research score used to rank breakout candidates in the gold market surface.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the gold ETL pipeline from canonical market history inputs using the QMom research signal pack.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
       "table_name": "regime_macro_inputs_daily",
       "column_name": "as_of_date",
       "description": "As-of date for the feature row in the gold serving table.",

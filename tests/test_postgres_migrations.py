@@ -444,6 +444,34 @@ def test_gold_market_contract_reconcile_migration_adds_required_columns() -> Non
     assert "SELECT * FROM gold.market_data;" in text
 
 
+def test_gold_market_qmom_migration_adds_research_columns() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0045_add_gold_market_qmom_research_columns.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    for column in (
+        "qmom_adr_pct_20d",
+        "qmom_volume_ratio_1d_50d",
+        "qmom_range_contraction_5d_20d",
+        "qmom_breakout_close_above_20d_high",
+        "qmom_breakout_distance_20d_pct",
+        "qmom_trend_filter",
+        "qmom_daily_research_score",
+    ):
+        assert f"ADD COLUMN IF NOT EXISTS {column} " in text
+
+    assert "Non-executable Qullamaggie-style research score" in text
+    assert "CREATE OR REPLACE VIEW gold.market_data_by_date AS" in text
+    assert "SELECT * FROM gold.market_data;" in text
+
+
 def test_portfolio_regime_activation_gate_migration_adds_attribution_decision_json() -> None:
     repo_root = _repo_root()
     migration = (

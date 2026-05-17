@@ -182,6 +182,13 @@ GOLD_MARKET_OUTPUT_COLUMNS: tuple[str, ...] = (
     "dollar_volume_20d",
     "dollar_volume_z_252d",
     "liquidity_stress_score",
+    "qmom_adr_pct_20d",
+    "qmom_volume_ratio_1d_50d",
+    "qmom_range_contraction_5d_20d",
+    "qmom_breakout_close_above_20d_high",
+    "qmom_breakout_distance_20d_pct",
+    "qmom_trend_filter",
+    "qmom_daily_research_score",
 )
 
 GOLD_EARNINGS_OUTPUT_COLUMNS: tuple[str, ...] = (
@@ -258,6 +265,8 @@ _MARKET_INTEGER_BASE_COLUMNS: tuple[str, ...] = (
     "bars_since_bullish_sweep",
     "bearish_confirm_after_sweep",
     "bullish_confirm_after_sweep",
+    "qmom_breakout_close_above_20d_high",
+    "qmom_trend_filter",
     "is_bull",
     "is_bear",
     "is_dividend_day",

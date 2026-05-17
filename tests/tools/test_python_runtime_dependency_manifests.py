@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tomllib
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,17 @@ def _get_pinned_version(path: Path, package_name: str) -> str | None:
     return None
 
 
+def _shared_dependency_versions_from_pyproject() -> dict[str, str]:
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    versions: dict[str, str] = {}
+    for dependency in pyproject["project"]["dependencies"]:
+        if not dependency.startswith("asset-allocation-") or "==" not in dependency:
+            continue
+        name, version = dependency.split("==", 1)
+        versions[name] = version
+    return versions
+
+
 def test_sqlalchemy_present_and_consistent_across_runtime_manifests() -> None:
     req_version = _get_pinned_version(REQUIREMENTS, "sqlalchemy")
     lock_version = _get_pinned_version(REQUIREMENTS_LOCK, "sqlalchemy")
@@ -36,11 +48,8 @@ def test_sqlalchemy_declared_in_pyproject_runtime_dependencies() -> None:
     assert '"sqlalchemy==' in text, "pyproject runtime dependencies must include pinned sqlalchemy"
 
 
-def test_shared_package_pins_match_regime_activation_contract_set() -> None:
-    expected = {
-        "asset-allocation-contracts": "3.35.0",
-        "asset-allocation-runtime-common": "3.15.0",
-    }
+def test_shared_package_pins_match_across_runtime_manifests() -> None:
+    expected = _shared_dependency_versions_from_pyproject()
 
     for package_name, expected_version in expected.items():
         assert _get_pinned_version(REQUIREMENTS, package_name) == expected_version

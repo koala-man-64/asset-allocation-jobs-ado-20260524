@@ -88,6 +88,13 @@ def test_compute_features_adds_expected_columns():
         "dollar_volume_20d",
         "dollar_volume_z_252d",
         "liquidity_stress_score",
+        "qmom_adr_pct_20d",
+        "qmom_volume_ratio_1d_50d",
+        "qmom_range_contraction_5d_20d",
+        "qmom_breakout_close_above_20d_high",
+        "qmom_breakout_distance_20d_pct",
+        "qmom_trend_filter",
+        "qmom_daily_research_score",
         "pat_doji",
         "atr_14d",
         "ha_open",
@@ -120,6 +127,8 @@ def test_compute_features_basic_sanity_on_monotonic_series():
 
     assert 0.0 <= float(last["volume_pct_rank_252d"]) <= 1.0
     assert float(last["volume_pct_rank_252d"]) > 0.99
+    assert last["qmom_trend_filter"] == 1
+    assert 0.0 <= float(last["qmom_daily_research_score"]) <= 100.0
 
 
 def test_compute_features_marks_dividend_and_split_event_days():
