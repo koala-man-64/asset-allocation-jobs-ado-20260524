@@ -43,7 +43,7 @@
     },
     "regime_macro_inputs_daily": {
       "schema_name": "gold",
-      "source_job": "tasks.regime_data.gold_regime_data",
+      "source_job": "tasks.economic_catalyst_data.gold_economic_catalyst_data",
       "status": "reviewed"
     }
   },

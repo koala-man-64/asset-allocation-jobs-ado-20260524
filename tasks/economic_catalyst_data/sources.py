@@ -133,7 +133,7 @@ def _record_count(payload: Any, *, payload_format: str) -> int:
         rows = payload.get("rows")
         if isinstance(rows, list):
             return len(rows)
-        for key in ("release_dates", "results", "news", "feed", "data", "events"):
+        for key in ("release_dates", "observations", "results", "news", "feed", "data", "events"):
             value = payload.get(key)
             if isinstance(value, list):
                 return len(value)
@@ -314,6 +314,77 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
         offset += limit
         if total_count is not None and offset >= total_count:
             break
+    return batches
+
+
+def _fred_observation_window(config: EconomicCatalystConfig, *, now: datetime) -> tuple[str, str]:
+    start = config.structured_window_start(now=now)
+    end = min(config.future_window_end(now=now), now.astimezone(timezone.utc))
+    return start.date().isoformat(), end.date().isoformat()
+
+
+def _fred_macro_observation_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
+    if not config.fred_api_key:
+        return []
+    url = "https://api.stlouisfed.org/fred/series/observations"
+    client = _http_client(config.http_timeout_seconds)
+    observation_start, observation_end = _fred_observation_window(config, now=now)
+    limit = 1000
+    batches: list[RawSourceBatch] = []
+    for series_id, target_field in constants.FRED_MACRO_OBSERVATION_SERIES.items():
+        offset = 0
+        while True:
+            payload = _request_json(
+                client,
+                url,
+                params={
+                    "api_key": config.fred_api_key,
+                    "file_type": "json",
+                    "series_id": series_id,
+                    "observation_start": observation_start,
+                    "observation_end": observation_end,
+                    "limit": limit,
+                    "offset": offset,
+                    "sort_order": "asc",
+                },
+            )
+            rows = payload.get("observations") if isinstance(payload, dict) else None
+            row_count = len(rows) if isinstance(rows, list) else 0
+            total_count = None
+            if isinstance(payload, dict):
+                try:
+                    total_count = int(payload.get("count"))
+                except (TypeError, ValueError):
+                    total_count = None
+            batch_payload = dict(payload) if isinstance(payload, dict) else payload
+            if isinstance(batch_payload, dict):
+                batch_payload["series_id"] = series_id
+                batch_payload["target_field"] = target_field
+            dataset_name = f"{target_field}_observations"
+            if offset:
+                dataset_name = f"{dataset_name}_offset_{offset}"
+            batches.append(
+                _json_batch(
+                    source_name="fred_macro_observations",
+                    dataset_name=dataset_name,
+                    url=url,
+                    payload=batch_payload,
+                    fetched_at=now,
+                    metadata={
+                        "series_id": series_id,
+                        "target_field": target_field,
+                        "observation_start": observation_start,
+                        "observation_end": observation_end,
+                        "limit": limit,
+                        "offset": offset,
+                    },
+                )
+            )
+            if row_count < limit:
+                break
+            offset += limit
+            if total_count is not None and offset >= total_count:
+                break
     return batches
 
 
@@ -631,6 +702,7 @@ def _nasdaq_table_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
 
 _FETCHERS: dict[str, Callable[[EconomicCatalystConfig, datetime], list[RawSourceBatch]]] = {
     "fred_releases": lambda config, now: _fred_release_batches(config, now=now),
+    "fred_macro_observations": lambda config, now: _fred_macro_observation_batches(config, now=now),
     "bls_release_calendar": lambda config, now: _bls_release_batches(config, now=now),
     "bea_release_schedule": lambda config, now: _bea_schedule_batches(config, now=now),
     "fomc_schedule": lambda config, now: _fomc_schedule_batches(config, now=now),

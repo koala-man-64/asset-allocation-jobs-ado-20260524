@@ -169,6 +169,61 @@ def _blank_frame(columns: Sequence[str]) -> pd.DataFrame:
     return pd.DataFrame(columns=list(columns))
 
 
+def _macro_observation_columns() -> tuple[str, ...]:
+    return tuple(
+        getattr(
+            constants,
+            "MACRO_OBSERVATION_COLUMNS",
+            (
+                "as_of_date",
+                "series_id",
+                "field_name",
+                "value",
+                "realtime_start",
+                "realtime_end",
+                "source_name",
+                "source_updated_at",
+                "ingested_at",
+                "source_blob_name",
+                "bronze_content_hash",
+                "bronze_run_id",
+                "silver_run_id",
+                "source_hash",
+                "raw_identifier",
+            ),
+        )
+    )
+
+
+def _fred_macro_observation_source() -> str:
+    return str(getattr(constants, "FRED_MACRO_OBSERVATION_SOURCE", "fred_macro_observations")).strip()
+
+
+def _fred_macro_series() -> dict[str, str]:
+    configured = getattr(
+        constants,
+        "FRED_MACRO_SERIES",
+        {
+            "DGS2": "rate_2y",
+            "DGS10": "rate_10y",
+            "BAMLH0A0HYM2": "hy_oas",
+        },
+    )
+    if isinstance(configured, dict):
+        output: dict[str, str] = {}
+        for series_id, value in configured.items():
+            if isinstance(value, dict):
+                field_name = value.get("field_name") or value.get("fieldName") or value.get("name")
+            else:
+                field_name = value
+            clean_series = _normalize_text(series_id).upper()
+            clean_field = _normalize_text(field_name)
+            if clean_series and clean_field:
+                output[clean_series] = clean_field
+        return output
+    return {}
+
+
 def _ensure_frame(records: Sequence[dict[str, Any]], columns: Sequence[str]) -> pd.DataFrame:
     if not records:
         return _blank_frame(columns)
@@ -513,6 +568,141 @@ def _parse_fred_batch(batch: dict[str, Any]) -> tuple[list[dict[str, Any]], list
             )
         )
     return events, [], quarantine
+
+
+def _candidate_series_id(batch: dict[str, Any], item: dict[str, Any], payload: dict[str, Any]) -> str:
+    for value in (
+        item.get("series_id"),
+        item.get("seriesId"),
+        payload.get("series_id"),
+        payload.get("seriesId"),
+        batch.get("series_id"),
+        batch.get("seriesId"),
+        batch.get("dataset_name"),
+    ):
+        text = _normalize_text(value).upper()
+        if text:
+            return text
+    return ""
+
+
+def _bronze_run_id_from_blob_name(value: Any) -> str:
+    parts = [part for part in _normalize_text(value).replace("\\", "/").split("/") if part]
+    for index, part in enumerate(parts):
+        if part == "runs" and index + 1 < len(parts):
+            return parts[index + 1]
+    return ""
+
+
+def parse_macro_observation_batches(
+    batches: Sequence[dict[str, Any]],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    source_name = _fred_macro_observation_source()
+    series_map = _fred_macro_series()
+    observations: list[dict[str, Any]] = []
+    quarantine: list[dict[str, Any]] = []
+    for batch in batches:
+        if _normalize_text(batch.get("source_name")) != source_name:
+            continue
+        payload = batch.get("payload") or {}
+        if not isinstance(payload, dict):
+            _append_quarantine(
+                quarantine,
+                source_name=source_name,
+                dataset_name=str(batch.get("dataset_name") or "observations"),
+                record_kind="macro_observation",
+                raw_identifier=batch.get("request_url"),
+                reason="invalid_payload",
+                observed_at=batch.get("fetched_at"),
+                source_updated_at=batch.get("fetched_at"),
+                payload=batch,
+                source_hash=_hash_record(batch),
+            )
+            continue
+
+        ingested_at = _parse_datetime(batch.get("fetched_at") or batch.get("ingested_at"))
+        source_blob_name = _normalize_text(batch.get("__source_blob_name"))
+        bronze_content_hash = _normalize_text(batch.get("content_hash"))
+        bronze_run_id = _normalize_text(batch.get("bronze_run_id")) or _bronze_run_id_from_blob_name(source_blob_name)
+        silver_run_id = _normalize_text(batch.get("silver_run_id"))
+        items = payload.get("observations") or payload.get("data") or []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            series_id = _candidate_series_id(batch, item, payload)
+            field_name = series_map.get(series_id)
+            raw_identifier = ":".join(
+                part
+                for part in (
+                    series_id,
+                    _normalize_text(item.get("date")),
+                    _normalize_text(item.get("realtime_start")),
+                    _normalize_text(item.get("realtime_end")),
+                )
+                if part
+            )
+            as_of = _parse_date_only(item.get("date"))
+            value = _coerce_float(item.get("value"))
+            realtime_start = _parse_date_only(item.get("realtime_start"))
+            realtime_end = _parse_date_only(item.get("realtime_end"))
+            source_updated_at = _parse_datetime(
+                item.get("source_updated_at") or item.get("updated_at") or batch.get("source_updated_at") or batch.get("fetched_at")
+            )
+            if not field_name:
+                _append_quarantine(
+                    quarantine,
+                    source_name=source_name,
+                    dataset_name=str(batch.get("dataset_name") or "observations"),
+                    record_kind="macro_observation",
+                    raw_identifier=raw_identifier or series_id,
+                    reason="unsupported_series_id",
+                    observed_at=batch.get("fetched_at"),
+                    source_updated_at=source_updated_at,
+                    payload=item,
+                    source_hash=_hash_record(batch.get("content_hash"), item),
+                )
+                continue
+            if as_of is None or value is None:
+                _append_quarantine(
+                    quarantine,
+                    source_name=source_name,
+                    dataset_name=str(batch.get("dataset_name") or series_id or "observations"),
+                    record_kind="macro_observation",
+                    raw_identifier=raw_identifier or series_id,
+                    reason="invalid_observation_value_or_date",
+                    observed_at=batch.get("fetched_at"),
+                    source_updated_at=source_updated_at,
+                    payload=item,
+                    source_hash=_hash_record(batch.get("content_hash"), item),
+                )
+                continue
+
+            observations.append(
+                {
+                    "as_of_date": as_of.date(),
+                    "series_id": series_id,
+                    "field_name": field_name,
+                    "value": value,
+                    "realtime_start": realtime_start.date() if realtime_start is not None else pd.NA,
+                    "realtime_end": realtime_end.date() if realtime_end is not None else pd.NA,
+                    "source_name": source_name,
+                    "source_updated_at": source_updated_at,
+                    "ingested_at": ingested_at,
+                    "source_blob_name": source_blob_name,
+                    "bronze_content_hash": bronze_content_hash,
+                    "bronze_run_id": bronze_run_id,
+                    "silver_run_id": silver_run_id,
+                    "source_hash": _hash_record(source_name, series_id, as_of.date(), value, realtime_start, realtime_end),
+                    "raw_identifier": raw_identifier or f"{series_id}:{as_of.date()}",
+                }
+            )
+    return _ensure_frame(observations, _macro_observation_columns()), _ensure_frame(quarantine, constants.QUARANTINE_COLUMNS)
+
+
+def _parse_fred_macro_observations_batch(
+    batch: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    return [], [], []
 
 
 def _parse_bls_batch(batch: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1024,6 +1214,7 @@ def _parse_alpha_vantage_headlines(batch: dict[str, Any]) -> tuple[list[dict[str
 
 _PARSERS: dict[str, Any] = {
     "fred_releases": _parse_fred_batch,
+    _fred_macro_observation_source(): _parse_fred_macro_observations_batch,
     "bls_release_calendar": _parse_bls_batch,
     "bea_release_schedule": _parse_bea_batch,
     "fomc_schedule": _parse_fomc_batch,
@@ -1085,6 +1276,128 @@ def parse_raw_batches_to_source_frames(
         _ensure_frame(source_headlines, constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
         _ensure_frame(quarantine, constants.QUARANTINE_COLUMNS),
     )
+
+
+def dedupe_macro_observations(
+    *,
+    existing_macro_observations: pd.DataFrame,
+    new_macro_observations: pd.DataFrame,
+) -> pd.DataFrame:
+    deduped, _quarantine = dedupe_macro_observations_with_quarantine(
+        existing_macro_observations=existing_macro_observations,
+        new_macro_observations=new_macro_observations,
+    )
+    return deduped
+
+
+def _macro_key_part(value: Any) -> str:
+    if value is None or value is pd.NA:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except TypeError:
+        pass
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return _normalize_text(value)
+
+
+def _macro_dedupe_key(row: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        _macro_key_part(row.get(column))
+        for column in ("source_name", "series_id", "as_of_date", "field_name", "realtime_start", "realtime_end")
+    )
+
+
+def _macro_value_key(value: Any) -> str:
+    coerced = _coerce_float(value)
+    return repr(coerced) if coerced is not None else ""
+
+
+def dedupe_macro_observations_with_quarantine(
+    *,
+    existing_macro_observations: pd.DataFrame,
+    new_macro_observations: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    columns = _macro_observation_columns()
+    frames = [
+        frame
+        for frame in (existing_macro_observations, new_macro_observations)
+        if frame is not None and not frame.empty
+    ]
+    combined = pd.concat(frames, ignore_index=True, sort=False) if frames else _blank_frame(columns)
+    if combined.empty:
+        return _blank_frame(columns), _blank_frame(constants.QUARANTINE_COLUMNS)
+    for column in columns:
+        if column not in combined.columns:
+            combined[column] = pd.NA
+    combined["as_of_date"] = pd.to_datetime(combined["as_of_date"], errors="coerce").dt.date
+    combined["realtime_start"] = pd.to_datetime(combined["realtime_start"], errors="coerce").dt.date
+    combined["realtime_end"] = pd.to_datetime(combined["realtime_end"], errors="coerce").dt.date
+    combined["source_updated_at"] = pd.to_datetime(combined["source_updated_at"], utc=True, errors="coerce")
+    combined["ingested_at"] = pd.to_datetime(combined["ingested_at"], utc=True, errors="coerce")
+    combined["value"] = pd.to_numeric(combined["value"], errors="coerce")
+    combined = combined.dropna(subset=["source_name", "as_of_date", "series_id", "field_name", "value"])
+    if combined.empty:
+        return _blank_frame(columns), _blank_frame(constants.QUARANTINE_COLUMNS)
+    dedupe_key = ["source_name", "series_id", "as_of_date", "field_name", "realtime_start", "realtime_end"]
+
+    records = combined.to_dict("records")
+    indices_by_key: dict[tuple[str, ...], list[int]] = {}
+    for index, row in enumerate(records):
+        indices_by_key.setdefault(_macro_dedupe_key(row), []).append(index)
+
+    conflict_indices: set[int] = set()
+    quarantine: list[dict[str, Any]] = []
+    for indices in indices_by_key.values():
+        if len(indices) <= 1:
+            continue
+        values = {_macro_value_key(records[index].get("value")) for index in indices}
+        if len(values) <= 1:
+            continue
+        conflict_indices.update(indices)
+        for index in indices:
+            row = records[index]
+            _append_quarantine(
+                quarantine,
+                source_name=row.get("source_name") or _fred_macro_observation_source(),
+                dataset_name=row.get("field_name") or row.get("series_id") or "macro_observations",
+                record_kind="macro_observation",
+                raw_identifier=row.get("raw_identifier") or ":".join(_macro_dedupe_key(row)),
+                reason="conflicting_duplicate_macro_observation",
+                observed_at=row.get("ingested_at"),
+                source_updated_at=row.get("source_updated_at"),
+                payload=row,
+                source_hash=row.get("source_hash"),
+            )
+
+    if conflict_indices:
+        combined = combined.drop(index=combined.index[list(conflict_indices)])
+    if combined.empty:
+        return _blank_frame(columns), _ensure_frame(quarantine, constants.QUARANTINE_COLUMNS)
+
+    combined = (
+        combined.sort_values(
+            [
+                "source_name",
+                "series_id",
+                "as_of_date",
+                "field_name",
+                "realtime_start",
+                "realtime_end",
+                "source_updated_at",
+                "ingested_at",
+                "source_blob_name",
+                "raw_identifier",
+            ],
+            na_position="first",
+        )
+        .drop_duplicates(subset=dedupe_key, keep="last")
+        .sort_values(["as_of_date", "series_id", "field_name", "realtime_start", "realtime_end"])
+        .reset_index(drop=True)
+    )
+    return combined.loc[:, list(columns)].copy(), _ensure_frame(quarantine, constants.QUARANTINE_COLUMNS)
 
 
 def _event_identity(row: dict[str, Any]) -> str:

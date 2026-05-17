@@ -199,6 +199,38 @@ def test_load_market_series_queries_canonical_and_provider_aliases(monkeypatch: 
     assert set(market_series["symbol"]) == set(REGIME_REQUIRED_MARKET_SYMBOLS)
 
 
+def test_load_macro_inputs_supplements_rates_event_flag_from_catalyst_entity_daily(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed_queries: list[str] = []
+
+    def _fake_read_sql_query(sql: str, _conn: object, params=None):
+        del params
+        executed_queries.append(sql)
+        if "FROM gold.regime_macro_inputs_daily" in sql:
+            return pd.DataFrame([_macro_row("2026-03-20", rates_event_flag=pd.NA)])
+        if "FROM gold.economic_catalyst_entity_daily" in sql:
+            return pd.DataFrame(
+                [
+                    {
+                        "as_of_date": "2026-03-20",
+                        "rates_event_flag": True,
+                    }
+                ]
+            )
+        raise AssertionError(f"Unexpected query: {sql}")
+
+    monkeypatch.setattr(regime_job, "connect", lambda _dsn: _FakeConnection(_FakeCursor()))
+    monkeypatch.setattr(regime_job.pd, "read_sql_query", _fake_read_sql_query)
+
+    macro_inputs = regime_job._load_macro_inputs("postgresql://test")
+
+    assert len(macro_inputs) == 1
+    assert bool(macro_inputs.iloc[0]["rates_event_flag"]) is True
+    assert any("FROM gold.regime_macro_inputs_daily" in query for query in executed_queries)
+    assert any("FROM gold.economic_catalyst_entity_daily" in query for query in executed_queries)
+
+
 def test_validate_required_market_series_reports_missing_symbols() -> None:
     frame = pd.DataFrame(
         [

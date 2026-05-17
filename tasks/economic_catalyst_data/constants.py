@@ -42,6 +42,7 @@ ENTITY_TYPE_VALUES: Final[frozenset[str]] = frozenset(
 OFFICIAL_SOURCES: Final[frozenset[str]] = frozenset(
     {
         "fred_releases",
+        "fred_macro_observations",
         "bls_release_calendar",
         "bea_release_schedule",
         "fomc_schedule",
@@ -57,6 +58,7 @@ HEADLINE_SOURCES: Final[frozenset[str]] = frozenset(
 )
 ALL_SOURCES: Final[tuple[str, ...]] = (
     "fred_releases",
+    "fred_macro_observations",
     "bls_release_calendar",
     "bea_release_schedule",
     "fomc_schedule",
@@ -71,6 +73,7 @@ ALL_SOURCES: Final[tuple[str, ...]] = (
 )
 DEFAULT_SOURCE_CADENCE_MINUTES: Final[dict[str, int]] = {
     "fred_releases": 60,
+    "fred_macro_observations": 1440,
     "bls_release_calendar": 1440,
     "bea_release_schedule": 1440,
     "fomc_schedule": 1440,
@@ -288,6 +291,7 @@ INTERNAL_SOURCE_HEADLINE_COLUMNS: Final[tuple[str, ...]] = (
 
 SOURCE_PRIORITY: Final[dict[str, int]] = {
     "fred_releases": 10,
+    "fred_macro_observations": 10,
     "bls_release_calendar": 10,
     "bea_release_schedule": 10,
     "fomc_schedule": 10,
@@ -300,6 +304,41 @@ SOURCE_PRIORITY: Final[dict[str, int]] = {
     "alpaca_news": 20,
     "alpha_vantage_news": 30,
 }
+
+FRED_MACRO_OBSERVATION_SOURCE: Final[str] = "fred_macro_observations"
+FRED_MACRO_OBSERVATION_SERIES: Final[dict[str, str]] = {
+    "DGS2": "rate_2y",
+    "DGS10": "rate_10y",
+    "BAMLH0A0HYM2": "hy_oas",
+}
+FRED_MACRO_SERIES: Final[dict[str, str]] = FRED_MACRO_OBSERVATION_SERIES
+MACRO_OBSERVATION_COLUMNS: Final[tuple[str, ...]] = (
+    "as_of_date",
+    "series_id",
+    "field_name",
+    "value",
+    "realtime_start",
+    "realtime_end",
+    "source_name",
+    "source_updated_at",
+    "ingested_at",
+    "source_blob_name",
+    "bronze_content_hash",
+    "bronze_run_id",
+    "silver_run_id",
+    "source_hash",
+    "raw_identifier",
+)
+REGIME_MACRO_INPUT_COLUMNS: Final[tuple[str, ...]] = (
+    "as_of_date",
+    "rate_2y",
+    "rate_10y",
+    "curve_2s10s",
+    "hy_oas",
+    "hy_oas_z_20d",
+    "rates_event_flag",
+    "computed_at",
+)
 
 
 def bronze_run_prefix(run_id: str) -> str:

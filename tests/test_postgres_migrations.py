@@ -330,6 +330,13 @@ def test_default_regime_multilabel_cutover_migration_normalizes_tables_and_polic
     text = migration.read_text(encoding="utf-8")
 
     assert "CREATE TABLE IF NOT EXISTS gold.regime_macro_inputs_daily" in text
+    assert "rate_2y DOUBLE PRECISION" in text
+    assert "rate_10y DOUBLE PRECISION" in text
+    assert "curve_2s10s DOUBLE PRECISION" in text
+    assert "hy_oas DOUBLE PRECISION" in text
+    assert "hy_oas_z_20d DOUBLE PRECISION" in text
+    assert "rates_event_flag BOOLEAN" in text
+    assert "computed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()" in text
     assert "ADD COLUMN IF NOT EXISTS qqq_close DOUBLE PRECISION" in text
     assert "ADD COLUMN IF NOT EXISTS rsi_14d DOUBLE PRECISION" in text
     assert "ADD PRIMARY KEY (as_of_date, model_name, model_version, regime_code)" in text

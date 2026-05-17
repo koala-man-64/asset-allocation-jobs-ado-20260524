@@ -29,6 +29,210 @@ def _format_counts(counts: dict[str, int]) -> str:
     return ",".join(f"{key}={counts[key]}" for key in sorted(counts)) or "none"
 
 
+def _format_optional(value: object) -> str:
+    text = str(value or "").strip()
+    return text or "none"
+
+
+def _empty_regime_macro_inputs() -> pd.DataFrame:
+    return pd.DataFrame(columns=list(constants.REGIME_MACRO_INPUT_COLUMNS))
+
+
+def _numeric_series(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame.columns:
+        return pd.Series(0.0, index=frame.index, dtype="float64")
+    return pd.to_numeric(frame[column], errors="coerce").fillna(0.0)
+
+
+def _latest_macro_observations(macro_observations: pd.DataFrame) -> pd.DataFrame:
+    if macro_observations is None or macro_observations.empty:
+        return pd.DataFrame(columns=list(constants.MACRO_OBSERVATION_COLUMNS))
+
+    frame = macro_observations.copy()
+    allowed_fields = set(constants.FRED_MACRO_OBSERVATION_SERIES.values())
+    frame["as_of_date"] = pd.to_datetime(frame.get("as_of_date"), errors="coerce").dt.date
+    frame["field_name"] = frame.get("field_name").astype("string").str.strip()
+    frame["value"] = pd.to_numeric(frame.get("value"), errors="coerce")
+    frame = frame[
+        frame["as_of_date"].notna()
+        & frame["field_name"].isin(allowed_fields)
+        & frame["value"].notna()
+    ].copy()
+    if frame.empty:
+        return frame
+
+    frame["_realtime_end_sort"] = pd.to_datetime(frame.get("realtime_end"), errors="coerce")
+    frame["_source_updated_sort"] = pd.to_datetime(frame.get("source_updated_at"), errors="coerce", utc=True)
+    frame["_ingested_sort"] = pd.to_datetime(frame.get("ingested_at"), errors="coerce", utc=True)
+    frame = (
+        frame.sort_values(
+            [
+                "as_of_date",
+                "field_name",
+                "_realtime_end_sort",
+                "_source_updated_sort",
+                "_ingested_sort",
+                "source_blob_name",
+                "source_hash",
+            ],
+            kind="mergesort",
+        )
+        .drop_duplicates(subset=["as_of_date", "field_name"], keep="last")
+        .drop(columns=["_realtime_end_sort", "_source_updated_sort", "_ingested_sort"], errors="ignore")
+    )
+    return frame
+
+
+def _rates_event_flags(entity_daily: pd.DataFrame) -> pd.DataFrame:
+    if entity_daily is None or entity_daily.empty:
+        return pd.DataFrame(columns=["as_of_date", "rates_event_flag"])
+
+    frame = entity_daily.copy()
+    frame["as_of_date"] = pd.to_datetime(frame.get("as_of_date"), errors="coerce").dt.date
+    frame = frame.dropna(subset=["as_of_date"])
+    if frame.empty:
+        return pd.DataFrame(columns=["as_of_date", "rates_event_flag"])
+
+    rates_events = _numeric_series(frame, "rates_event_count") > 0
+    policy_events = _numeric_series(frame, "policy_event_count") > 0
+    frame["rates_event_flag"] = rates_events | policy_events
+    return (
+        frame.groupby("as_of_date", as_index=False)["rates_event_flag"]
+        .max()
+        .loc[:, ["as_of_date", "rates_event_flag"]]
+    )
+
+
+def summarize_regime_macro_inputs(frame: pd.DataFrame) -> dict[str, object]:
+    monitored_columns = (
+        "rate_2y",
+        "rate_10y",
+        "curve_2s10s",
+        "hy_oas",
+        "hy_oas_z_20d",
+        "rates_event_flag",
+    )
+    if frame is None:
+        frame = _empty_regime_macro_inputs()
+
+    missing_columns = [column for column in monitored_columns if column not in frame.columns]
+    non_null_rows: dict[str, int] = {}
+    for column in monitored_columns:
+        if column in frame.columns:
+            non_null_rows[column] = int(frame[column].notna().sum())
+        else:
+            non_null_rows[column] = 0
+
+    rows = int(len(frame))
+    if rows == 0:
+        status = "empty"
+        complete_rows = 0
+        date_min = None
+        date_max = None
+        rates_event_days = 0
+    else:
+        required_present = [column for column in monitored_columns if column in frame.columns]
+        if required_present:
+            complete_rows = int(frame.loc[:, required_present].notna().all(axis=1).sum())
+        else:
+            complete_rows = 0
+
+        dates = pd.to_datetime(frame.get("as_of_date"), errors="coerce").dropna()
+        date_min = dates.min().date().isoformat() if not dates.empty else None
+        date_max = dates.max().date().isoformat() if not dates.empty else None
+        if "rates_event_flag" in frame.columns:
+            rates_event_days = int(frame["rates_event_flag"].astype("boolean").fillna(False).sum())
+        else:
+            rates_event_days = 0
+        status = "ready" if complete_rows > 0 and not missing_columns else "partial"
+
+    return {
+        "status": status,
+        "rows": rows,
+        "completeRows": complete_rows,
+        "dateMin": date_min,
+        "dateMax": date_max,
+        "ratesEventDays": rates_event_days,
+        "missingColumns": missing_columns,
+        "nonNullRows": non_null_rows,
+    }
+
+
+def _format_regime_macro_coverage(coverage: dict[str, object]) -> str:
+    non_null_rows = coverage.get("nonNullRows")
+    non_null_text = (
+        _format_counts({str(key): int(value) for key, value in non_null_rows.items()})
+        if isinstance(non_null_rows, dict)
+        else "none"
+    )
+    missing_columns = coverage.get("missingColumns")
+    missing_text = ",".join(str(item) for item in missing_columns) if isinstance(missing_columns, list) else ""
+    return (
+        f"status={_format_optional(coverage.get('status'))} "
+        f"rows={int(coverage.get('rows') or 0)} "
+        f"complete_rows={int(coverage.get('completeRows') or 0)} "
+        f"date_min={_format_optional(coverage.get('dateMin'))} "
+        f"date_max={_format_optional(coverage.get('dateMax'))} "
+        f"rates_event_days={int(coverage.get('ratesEventDays') or 0)} "
+        f"non_null={non_null_text} "
+        f"missing_columns={missing_text or 'none'}"
+    )
+
+
+def build_regime_macro_inputs_daily(
+    *,
+    macro_observations: pd.DataFrame,
+    entity_daily: pd.DataFrame,
+    computed_at: datetime | None = None,
+) -> pd.DataFrame:
+    latest = _latest_macro_observations(macro_observations)
+    if latest.empty:
+        macro_frame = pd.DataFrame(columns=["as_of_date", *constants.FRED_MACRO_OBSERVATION_SERIES.values()])
+    else:
+        macro_frame = (
+            latest.pivot_table(
+                index="as_of_date",
+                columns="field_name",
+                values="value",
+                aggfunc="last",
+            )
+            .reset_index()
+            .rename_axis(columns=None)
+        )
+
+    for column in constants.FRED_MACRO_OBSERVATION_SERIES.values():
+        if column not in macro_frame.columns:
+            macro_frame[column] = pd.NA
+
+    if macro_frame.empty:
+        return _empty_regime_macro_inputs()
+
+    macro_frame["rate_2y"] = pd.to_numeric(macro_frame["rate_2y"], errors="coerce")
+    macro_frame["rate_10y"] = pd.to_numeric(macro_frame["rate_10y"], errors="coerce")
+    macro_frame["hy_oas"] = pd.to_numeric(macro_frame["hy_oas"], errors="coerce")
+    macro_frame["curve_2s10s"] = macro_frame["rate_10y"] - macro_frame["rate_2y"]
+    macro_frame = macro_frame.sort_values("as_of_date").reset_index(drop=True)
+
+    hy_oas = pd.to_numeric(macro_frame["hy_oas"], errors="coerce")
+    hy_mean_20 = hy_oas.rolling(window=20, min_periods=20).mean()
+    hy_std_20 = hy_oas.rolling(window=20, min_periods=20).std(ddof=1)
+    macro_frame["hy_oas_z_20d"] = (hy_oas - hy_mean_20) / hy_std_20.replace(0.0, pd.NA)
+
+    rates_flags = _rates_event_flags(entity_daily)
+    if not rates_flags.empty:
+        macro_frame = macro_frame.merge(rates_flags, on="as_of_date", how="left")
+    elif "rates_event_flag" not in macro_frame.columns:
+        macro_frame["rates_event_flag"] = False
+    macro_frame["rates_event_flag"] = macro_frame["rates_event_flag"].astype("boolean").fillna(False).astype(bool)
+    macro_frame = macro_frame.sort_values("as_of_date").reset_index(drop=True)
+
+    macro_frame["computed_at"] = computed_at or datetime.now(timezone.utc)
+    for column in constants.REGIME_MACRO_INPUT_COLUMNS:
+        if column not in macro_frame.columns:
+            macro_frame[column] = pd.NA
+    return macro_frame.loc[:, list(constants.REGIME_MACRO_INPUT_COLUMNS)].copy()
+
+
 def main() -> int:
     mdc.log_environment_diagnostics()
     config = EconomicCatalystConfig.from_env()
@@ -60,20 +264,36 @@ def main() -> int:
         path=constants.silver_table_path("mentions"),
         columns=constants.MENTION_COLUMNS,
     )
+    macro_observations = load_parquet_snapshot(
+        client=silver_client,
+        path=constants.silver_table_path("macro_observations"),
+        columns=constants.MACRO_OBSERVATION_COLUMNS,
+    )
     entity_daily = build_entity_daily(events=events, headlines=headlines, mentions=mentions)
+    regime_macro_inputs_daily = build_regime_macro_inputs_daily(
+        macro_observations=macro_observations,
+        entity_daily=entity_daily,
+    )
+    regime_macro_coverage = summarize_regime_macro_inputs(regime_macro_inputs_daily)
     input_counts = {
         "events": int(len(events)),
         "event_versions": int(len(event_versions)),
         "headlines": int(len(headlines)),
         "headline_versions": int(len(headline_versions)),
+        "macro_observations": int(len(macro_observations)),
         "mentions": int(len(mentions)),
     }
     output_counts = dict(input_counts)
     output_counts["entity_daily"] = int(len(entity_daily))
+    output_counts["regime_macro_inputs_daily"] = int(len(regime_macro_inputs_daily))
     mdc.write_line(
         "gold_economic_catalyst_inputs "
         f"silver_container={config.silver_container} gold_container={config.gold_container} "
         f"rows={_format_counts(input_counts)}"
+    )
+    mdc.write_line(
+        "gold_economic_catalyst_regime_macro_coverage "
+        f"{_format_regime_macro_coverage(regime_macro_coverage)}"
     )
 
     for table_name, frame in (
@@ -82,7 +302,9 @@ def main() -> int:
         ("headlines", headlines),
         ("headline_versions", headline_versions),
         ("mentions", mentions),
+        ("macro_observations", macro_observations),
         ("entity_daily", entity_daily),
+        ("regime_macro_inputs_daily", regime_macro_inputs_daily),
     ):
         write_parquet_snapshot(client=gold_client, path=constants.gold_table_path(table_name), frame=frame)
     mdc.write_line(
@@ -92,7 +314,16 @@ def main() -> int:
         + ",".join(f"{table_name}={constants.gold_table_path(table_name)}" for table_name in sorted(output_counts))
     )
 
-    source_commit = _source_commit(events, event_versions, headlines, headline_versions, mentions, entity_daily)
+    source_commit = _source_commit(
+        events,
+        event_versions,
+        headlines,
+        headline_versions,
+        mentions,
+        macro_observations,
+        entity_daily,
+        regime_macro_inputs_daily,
+    )
     write_domain_artifact(
         client=gold_client,
         layer="gold",
@@ -104,9 +335,11 @@ def main() -> int:
             "headlines": headlines,
             "headline_versions": headline_versions,
             "mentions": mentions,
+            "macro_observations": macro_observations,
             "entity_daily": entity_daily,
+            "regime_macro_inputs_daily": regime_macro_inputs_daily,
         },
-        extra_metadata={"sourceCommit": source_commit},
+        extra_metadata={"sourceCommit": source_commit, "regimeMacroCoverage": regime_macro_coverage},
     )
 
     dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
@@ -123,6 +356,7 @@ def main() -> int:
             headline_versions=headline_versions,
             mentions=mentions,
             entity_daily=entity_daily,
+            regime_macro_inputs_daily=regime_macro_inputs_daily,
         )
         source_state_upserts = 0
         for dataset_name, frame in (
@@ -131,11 +365,17 @@ def main() -> int:
             ("headlines", headlines),
             ("headline_versions", headline_versions),
             ("mentions", mentions),
+            ("macro_observations", macro_observations),
             ("entity_daily", entity_daily),
+            ("regime_macro_inputs_daily", regime_macro_inputs_daily),
         ):
             last_effective_at = None
             if not frame.empty and "effective_at" in frame.columns:
                 parsed = pd.to_datetime(frame["effective_at"], errors="coerce", utc=True).dropna()
+                if not parsed.empty:
+                    last_effective_at = parsed.max().to_pydatetime()
+            if last_effective_at is None and not frame.empty and "as_of_date" in frame.columns:
+                parsed = pd.to_datetime(frame["as_of_date"], errors="coerce", utc=True).dropna()
                 if not parsed.empty:
                     last_effective_at = parsed.max().to_pydatetime()
             last_published_at = None
@@ -173,15 +413,22 @@ def main() -> int:
             "event_version_rows": int(len(event_versions)),
             "headline_rows": int(len(headlines)),
             "headline_version_rows": int(len(headline_versions)),
+            "macro_observation_rows": int(len(macro_observations)),
             "mention_rows": int(len(mentions)),
             "entity_daily_rows": int(len(entity_daily)),
+            "regime_macro_inputs_daily_rows": int(len(regime_macro_inputs_daily)),
+            "regime_macro_coverage_status": str(regime_macro_coverage["status"]),
+            "regime_macro_complete_rows": int(regime_macro_coverage["completeRows"]),
+            "regime_macro_latest_date": regime_macro_coverage["dateMax"],
             "postgres_applied": bool(dsn),
         },
     )
     mdc.write_line(
         "Economic catalyst gold complete: "
         f"events={len(events)} event_versions={len(event_versions)} headlines={len(headlines)} "
-        f"headline_versions={len(headline_versions)} mentions={len(mentions)} entity_daily={len(entity_daily)} "
+        f"headline_versions={len(headline_versions)} macro_observations={len(macro_observations)} "
+        f"mentions={len(mentions)} entity_daily={len(entity_daily)} "
+        f"regime_macro_inputs_daily={len(regime_macro_inputs_daily)} "
         f"postgres_applied={str(bool(dsn)).lower()}"
     )
     return 0

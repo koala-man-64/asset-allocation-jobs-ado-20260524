@@ -9,7 +9,37 @@ import pandas as pd
 from asset_allocation_runtime_common.market_data import core as mdc
 
 from tasks.economic_catalyst_data import constants
-from tasks.economic_catalyst_data.transform import dedupe_source_frames, read_parquet_frame
+from tasks.economic_catalyst_data.transform import (
+    dedupe_macro_observations_with_quarantine,
+    dedupe_source_frames,
+    read_parquet_frame,
+)
+
+
+def _macro_observation_columns() -> tuple[str, ...]:
+    return tuple(
+        getattr(
+            constants,
+            "MACRO_OBSERVATION_COLUMNS",
+            (
+                "as_of_date",
+                "series_id",
+                "field_name",
+                "value",
+                "realtime_start",
+                "realtime_end",
+                "source_name",
+                "source_updated_at",
+                "ingested_at",
+                "source_blob_name",
+                "bronze_content_hash",
+                "bronze_run_id",
+                "silver_run_id",
+                "source_hash",
+                "raw_identifier",
+            ),
+        )
+    )
 
 
 def computed_at_iso() -> str:
@@ -93,6 +123,7 @@ def write_staged_checkpoint(
     source_events: pd.DataFrame,
     source_headlines: pd.DataFrame,
     quarantine: pd.DataFrame,
+    macro_observations: pd.DataFrame | None = None,
 ) -> str:
     if client is None:
         raise ValueError("Storage client is required.")
@@ -105,10 +136,12 @@ def write_staged_checkpoint(
         "rows": {
             "sourceEvents": int(len(source_events)) if source_events is not None else 0,
             "sourceHeadlines": int(len(source_headlines)) if source_headlines is not None else 0,
+            "macroObservations": int(len(macro_observations)) if macro_observations is not None else 0,
             "quarantine": int(len(quarantine)) if quarantine is not None else 0,
         },
         "sourceEvents": _frame_records(source_events),
         "sourceHeadlines": _frame_records(source_headlines),
+        "macroObservations": _frame_records(macro_observations),
         "quarantine": _frame_records(quarantine),
     }
     mdc.save_json_content(payload, path, client=client)
@@ -177,6 +210,93 @@ def load_staged_checkpoint_frames(
         new_quarantine=combined_quarantine,
     )
     return deduped_source_events, deduped_source_headlines, deduped_quarantine, staged_paths
+
+
+def load_staged_checkpoint_frames_with_macro(
+    *,
+    client: Any,
+    blob_infos: Sequence[dict[str, Any]] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
+    if client is None:
+        return (
+            _empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+            _empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+            _empty_frame(_macro_observation_columns()),
+            _empty_frame(constants.QUARANTINE_COLUMNS),
+            [],
+        )
+
+    staged_blob_infos = list(blob_infos) if blob_infos is not None else list_staged_checkpoint_blob_infos(client=client)
+    source_event_frames: list[pd.DataFrame] = []
+    source_headline_frames: list[pd.DataFrame] = []
+    macro_observation_frames: list[pd.DataFrame] = []
+    quarantine_frames: list[pd.DataFrame] = []
+    staged_paths: list[str] = []
+    for blob in staged_blob_infos:
+        path = str(blob.get("name") or "").strip()
+        if not path:
+            continue
+        raw = mdc.read_raw_bytes(path, client=client)
+        if not raw:
+            raise RuntimeError(f"Failed to load staged checkpoint payload: path={path}")
+        try:
+            payload = json.loads(bytes(raw).decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to parse staged checkpoint payload path={path}: {type(exc).__name__}: {exc}") from exc
+        staged_paths.append(path)
+        source_event_frames.append(
+            _frame_from_records(payload.get("sourceEvents"), columns=constants.INTERNAL_SOURCE_EVENT_COLUMNS)
+        )
+        source_headline_frames.append(
+            _frame_from_records(payload.get("sourceHeadlines"), columns=constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)
+        )
+        macro_observation_frames.append(
+            _frame_from_records(payload.get("macroObservations"), columns=_macro_observation_columns())
+        )
+        quarantine_frames.append(_frame_from_records(payload.get("quarantine"), columns=constants.QUARANTINE_COLUMNS))
+
+    combined_source_events = (
+        pd.concat(source_event_frames, ignore_index=True, sort=False)
+        if source_event_frames
+        else _empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS)
+    )
+    combined_source_headlines = (
+        pd.concat(source_headline_frames, ignore_index=True, sort=False)
+        if source_headline_frames
+        else _empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)
+    )
+    combined_macro_observations = (
+        pd.concat(macro_observation_frames, ignore_index=True, sort=False)
+        if macro_observation_frames
+        else _empty_frame(_macro_observation_columns())
+    )
+    combined_quarantine = (
+        pd.concat(quarantine_frames, ignore_index=True, sort=False)
+        if quarantine_frames
+        else _empty_frame(constants.QUARANTINE_COLUMNS)
+    )
+    deduped_source_events, deduped_source_headlines, deduped_quarantine = dedupe_source_frames(
+        existing_source_events=_empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+        existing_source_headlines=_empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+        existing_quarantine=_empty_frame(constants.QUARANTINE_COLUMNS),
+        new_source_events=combined_source_events,
+        new_source_headlines=combined_source_headlines,
+        new_quarantine=combined_quarantine,
+    )
+    deduped_macro_observations, macro_quarantine = dedupe_macro_observations_with_quarantine(
+        existing_macro_observations=_empty_frame(_macro_observation_columns()),
+        new_macro_observations=combined_macro_observations,
+    )
+    if not macro_quarantine.empty:
+        _events, _headlines, deduped_quarantine = dedupe_source_frames(
+            existing_source_events=_empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+            existing_source_headlines=_empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+            existing_quarantine=deduped_quarantine,
+            new_source_events=_empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+            new_source_headlines=_empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+            new_quarantine=macro_quarantine,
+        )
+    return deduped_source_events, deduped_source_headlines, deduped_macro_observations, deduped_quarantine, staged_paths
 
 
 def clear_staged_checkpoint_payloads(*, client: Any) -> int:

@@ -41,14 +41,16 @@ from tasks.economic_catalyst_data.storage import (
     list_staged_checkpoint_blob_infos,
     load_blob_infos,
     load_parquet_snapshot,
-    load_staged_checkpoint_frames,
+    load_staged_checkpoint_frames_with_macro,
     write_staged_checkpoint,
     write_domain_artifact,
     write_parquet_snapshot,
 )
 from tasks.economic_catalyst_data.transform import (
     canonicalize_source_state,
+    dedupe_macro_observations_with_quarantine,
     dedupe_source_frames,
+    parse_macro_observation_batches,
     parse_raw_batches_to_source_frames,
 )
 
@@ -157,16 +159,44 @@ def _force_full_rebuild_enabled() -> bool:
     return _env_bool("SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD", default=False)
 
 
+def _macro_observation_columns() -> tuple[str, ...]:
+    return tuple(
+        getattr(
+            constants,
+            "MACRO_OBSERVATION_COLUMNS",
+            (
+                "as_of_date",
+                "series_id",
+                "field_name",
+                "value",
+                "realtime_start",
+                "realtime_end",
+                "source_name",
+                "source_updated_at",
+                "ingested_at",
+                "source_blob_name",
+                "bronze_content_hash",
+                "bronze_run_id",
+                "silver_run_id",
+                "source_hash",
+                "raw_identifier",
+            ),
+        )
+    )
+
+
 def _published_output_paths() -> list[str]:
     return [
         constants.silver_state_table_path("source_events_raw"),
         constants.silver_state_table_path("source_headlines_raw"),
+        constants.silver_state_table_path("macro_observations_raw"),
         constants.silver_state_table_path("quarantine"),
         constants.silver_table_path("events"),
         constants.silver_table_path("event_versions"),
         constants.silver_table_path("headlines"),
         constants.silver_table_path("headline_versions"),
         constants.silver_table_path("mentions"),
+        constants.silver_table_path("macro_observations"),
     ]
 
 
@@ -407,7 +437,7 @@ def _processed_state_record_for_batch(*, batch: dict[str, Any], output_paths: Se
     payload = {
         key: value
         for key, value in batch.items()
-        if key not in {"__source_blob_name", "fetched_at", "ingested_at", "run_id"}
+        if key not in {"__source_blob_name", "fetched_at", "ingested_at", "run_id", "silver_run_id"}
     }
     return build_processed_state_record(
         domain=_PROCESSED_STATE_DOMAIN,
@@ -467,6 +497,7 @@ def _write_silver_outputs(
     silver_client: Any,
     source_events: pd.DataFrame,
     source_headlines: pd.DataFrame,
+    macro_observations: pd.DataFrame,
     quarantine: pd.DataFrame,
     extra_metadata: dict[str, Any],
 ) -> dict[str, pd.DataFrame]:
@@ -488,12 +519,20 @@ def _write_silver_outputs(
     )
     write_parquet_snapshot(
         client=silver_client,
+        path=constants.silver_state_table_path("macro_observations_raw"),
+        frame=macro_observations,
+    )
+    write_parquet_snapshot(
+        client=silver_client,
         path=constants.silver_state_table_path("quarantine"),
         frame=quarantine,
     )
 
-    for table_name in ("events", "event_versions", "headlines", "headline_versions", "mentions", "quarantine"):
-        frame = canonical[table_name] if table_name != "quarantine" else quarantine
+    for table_name in ("events", "event_versions", "headlines", "headline_versions", "mentions", "macro_observations", "quarantine"):
+        if table_name == "macro_observations":
+            frame = macro_observations
+        else:
+            frame = canonical[table_name] if table_name != "quarantine" else quarantine
         write_parquet_snapshot(client=silver_client, path=constants.silver_table_path(table_name), frame=frame)
 
     write_domain_artifact(
@@ -509,6 +548,7 @@ def _write_silver_outputs(
             "headlines": canonical["headlines"],
             "headline_versions": canonical["headline_versions"],
             "mentions": canonical["mentions"],
+            "macro_observations": macro_observations,
             "quarantine": quarantine,
         },
         extra_metadata=extra_metadata,
@@ -676,6 +716,7 @@ def main() -> int:
         source_blob_name = str(batch.get("__source_blob_name") or blob_name).strip()
         if source_blob_name:
             batch["__source_blob_name"] = source_blob_name
+        batch["silver_run_id"] = str(os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME") or "").strip()
         parsed_blob_count += 1
         current_state = _processed_state_record_for_batch(batch=batch, output_paths=output_paths)
         if processed_state_index is not None:
@@ -732,11 +773,15 @@ def main() -> int:
                 continue
 
         new_source_events, new_source_headlines, new_quarantine = parse_raw_batches_to_source_frames([batch])
+        new_macro_observations, macro_quarantine = parse_macro_observation_batches([batch])
+        if not macro_quarantine.empty:
+            new_quarantine = pd.concat([new_quarantine, macro_quarantine], ignore_index=True, sort=False)
         staged_path = write_staged_checkpoint(
             client=silver_client,
             source_blob_name=source_blob_name or blob_name,
             source_events=new_source_events,
             source_headlines=new_source_headlines,
+            macro_observations=new_macro_observations,
             quarantine=new_quarantine,
         )
         staged_blob_paths_seen.add(staged_path)
@@ -794,6 +839,7 @@ def main() -> int:
             f"staged_backlog_blob_count={len(staged_blob_paths_seen)} "
             f"remaining_candidate_blob_count={remaining_after_checkpoint} "
             f"source_event_rows={len(new_source_events)} source_headline_rows={len(new_source_headlines)} "
+            f"macro_observation_rows={len(new_macro_observations)} "
             f"quarantine_rows={len(new_quarantine)}"
         )
 
@@ -807,6 +853,7 @@ def main() -> int:
     downstream_trigger_allowed = False
     source_events = pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_EVENT_COLUMNS))
     source_headlines = pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS))
+    macro_observations = pd.DataFrame(columns=list(_macro_observation_columns()))
     quarantine = pd.DataFrame(columns=list(constants.QUARANTINE_COLUMNS))
     canonical: dict[str, pd.DataFrame] | None = None
 
@@ -822,12 +869,17 @@ def main() -> int:
             path=constants.silver_state_table_path("source_headlines_raw"),
             columns=constants.INTERNAL_SOURCE_HEADLINE_COLUMNS,
         )
+        macro_observations = load_parquet_snapshot(
+            client=silver_client,
+            path=constants.silver_state_table_path("macro_observations_raw"),
+            columns=_macro_observation_columns(),
+        )
         quarantine = load_parquet_snapshot(
             client=silver_client,
             path=constants.silver_state_table_path("quarantine"),
             columns=constants.QUARANTINE_COLUMNS,
         )
-        staged_source_events, staged_source_headlines, staged_quarantine, staged_paths = load_staged_checkpoint_frames(
+        staged_source_events, staged_source_headlines, staged_macro_observations, staged_quarantine, staged_paths = load_staged_checkpoint_frames_with_macro(
             client=silver_client,
             blob_infos=staged_blob_infos_after,
         )
@@ -839,10 +891,24 @@ def main() -> int:
             new_source_headlines=staged_source_headlines,
             new_quarantine=staged_quarantine,
         )
+        macro_observations, macro_conflict_quarantine = dedupe_macro_observations_with_quarantine(
+            existing_macro_observations=macro_observations,
+            new_macro_observations=staged_macro_observations,
+        )
+        if not macro_conflict_quarantine.empty:
+            _events, _headlines, quarantine = dedupe_source_frames(
+                existing_source_events=pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_EVENT_COLUMNS)),
+                existing_source_headlines=pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)),
+                existing_quarantine=quarantine,
+                new_source_events=pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_EVENT_COLUMNS)),
+                new_source_headlines=pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)),
+                new_quarantine=macro_conflict_quarantine,
+            )
         canonical = _write_silver_outputs(
             silver_client=silver_client,
             source_events=source_events,
             source_headlines=source_headlines,
+            macro_observations=macro_observations,
             quarantine=quarantine,
             extra_metadata={
                 "status": _RUN_STATUS_PUBLISHED,
@@ -855,6 +921,7 @@ def main() -> int:
                 "candidateSourceBytes": dict(candidate_source_bytes),
                 "bootstrapMode": bootstrap_mode,
                 "parsedBlobCount": parsed_blob_count,
+                "macroObservationRows": len(macro_observations),
                 "skippedBlobCount": skipped,
                 "skippedProcessedState": processed_state_stats["entities_skipped_state"],
                 "maxBlobsPerRun": max_blobs_per_run,
@@ -873,6 +940,7 @@ def main() -> int:
             f"deleted_staged_blob_count={deleted_staged_blob_count} "
             f"publication_duration_seconds={publication_duration_seconds:.2f} "
             f"source_event_rows={len(source_events)} source_headline_rows={len(source_headlines)} "
+            f"macro_observation_rows={len(macro_observations)} "
             f"event_rows={len(canonical['events'])} headline_rows={len(canonical['headlines'])} "
             f"quarantine_rows={len(quarantine)}"
         )
@@ -925,6 +993,7 @@ def main() -> int:
             {
                 "source_event_rows": int(len(source_events)),
                 "source_headline_rows": int(len(source_headlines)),
+                "macro_observation_rows": int(len(macro_observations)),
                 "event_rows": int(len(canonical["events"])),
                 "headline_rows": int(len(canonical["headlines"])),
                 "quarantine_rows": int(len(quarantine)),

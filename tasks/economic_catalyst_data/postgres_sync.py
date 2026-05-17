@@ -36,6 +36,11 @@ APPLY_CONFIGS: tuple[ApplyConfig, ...] = (
         constants.ENTITY_DAILY_COLUMNS,
         ("as_of_date", "entity_type", "entity_key"),
     ),
+    ApplyConfig(
+        "gold.regime_macro_inputs_daily",
+        constants.REGIME_MACRO_INPUT_COLUMNS,
+        ("as_of_date",),
+    ),
 )
 
 
@@ -191,6 +196,7 @@ def replace_postgres_tables(
     headline_versions: pd.DataFrame,
     mentions: pd.DataFrame,
     entity_daily: pd.DataFrame,
+    regime_macro_inputs_daily: pd.DataFrame,
 ) -> None:
     frames = {
         "gold.economic_catalyst_events": events,
@@ -199,6 +205,7 @@ def replace_postgres_tables(
         "gold.economic_catalyst_headline_versions": headline_versions,
         "gold.economic_catalyst_mentions": mentions,
         "gold.economic_catalyst_entity_daily": entity_daily,
+        "gold.regime_macro_inputs_daily": regime_macro_inputs_daily,
     }
     with connect(dsn) as conn:
         with conn.cursor() as cur:

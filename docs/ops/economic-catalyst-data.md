@@ -19,6 +19,8 @@ The `economic_catalyst_data` domain ingests official macro calendars, structured
 - Gold serving snapshots: `${AZURE_CONTAINER_GOLD}/${AZURE_FOLDER_ECONOMIC_CATALYST}/*.parquet`
 - Domain metadata artifact: `${AZURE_FOLDER_ECONOMIC_CATALYST}/_metadata/domain.json`
 
+Macro observation design for FRED regime-input source series is documented in [`economic-catalyst-macro-observations.md`](economic-catalyst-macro-observations.md). That lane covers Bronze raw FRED landing, Silver normalized macro observations, the Gold daily macro frame, and `gold.regime_macro_inputs_daily` Postgres serving.
+
 ## Cadence
 
 - Bronze job runs every 30 minutes on weekdays with `replicaRetryLimit: 3`.
@@ -37,6 +39,7 @@ The `economic_catalyst_data` domain ingests official macro calendars, structured
 - `gold.economic_catalyst_headline_versions`
 - `gold.economic_catalyst_mentions`
 - `gold.economic_catalyst_entity_daily`
+- `gold.regime_macro_inputs_daily`
 
 Serving views:
 
@@ -64,3 +67,6 @@ Serving views:
 - Failed Bronze runs do not update the `bronze_economic_catalyst_data` last-success marker, so downstream monitoring should use the latest manifest and job exit code instead of assuming a fresh success watermark.
 - Expect quarantine rows when a source payload cannot be normalized or reconciled. Quarantined rows stay out of Gold and Postgres.
 - Gold uses staged Postgres apply. The serving replica advances only after all target tables apply successfully.
+- Gold emits `gold_economic_catalyst_regime_macro_coverage` before Postgres apply. Treat `status=empty` as a hard
+  blocker for `gold-regime-job`; treat `status=partial` as acceptable only when `complete_rows` is still outside the
+  intended regime validation window, such as the first 19 observations before `hy_oas_z_20d` exists.

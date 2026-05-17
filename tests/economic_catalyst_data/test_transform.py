@@ -184,3 +184,154 @@ def test_build_entity_daily_treats_nat_effective_at_as_missing() -> None:
     assert symbol_bucket["event_count"] == 1
     assert symbol_bucket["last_published_at"] == published_at
     assert pd.isna(symbol_bucket["last_effective_at"])
+
+
+def test_parse_macro_observation_batches_normalizes_fred_values_and_quarantines_missing() -> None:
+    observations, quarantine = transform.parse_macro_observation_batches(
+        [
+            {
+                "source_name": "fred_macro_observations",
+                "dataset_name": "DGS2",
+                "fetched_at": "2026-05-17T07:00:00Z",
+                "content_hash": "bronze-hash-1",
+                "__source_blob_name": "economic-catalyst/runs/run-1/raw/fred_macro_observations/rate_2y_observations.json",
+                "silver_run_id": "silver-run-1",
+                "payload": {
+                    "observations": [
+                        {
+                            "realtime_start": "2026-05-15",
+                            "realtime_end": "2026-05-15",
+                            "date": "2026-05-15",
+                            "value": "4.12",
+                        },
+                        {
+                            "realtime_start": "2026-05-16",
+                            "realtime_end": "2026-05-16",
+                            "date": "2026-05-16",
+                            "value": ".",
+                        },
+                    ]
+                },
+            }
+        ]
+    )
+
+    assert len(observations) == 1
+    row = observations.iloc[0]
+    assert row["as_of_date"] == datetime(2026, 5, 15).date()
+    assert row["series_id"] == "DGS2"
+    assert row["field_name"] == "rate_2y"
+    assert row["value"] == pytest.approx(4.12)
+    assert row["source_name"] == "fred_macro_observations"
+    assert row["source_blob_name"] == "economic-catalyst/runs/run-1/raw/fred_macro_observations/rate_2y_observations.json"
+    assert row["bronze_content_hash"] == "bronze-hash-1"
+    assert row["bronze_run_id"] == "run-1"
+    assert row["silver_run_id"] == "silver-run-1"
+    assert len(quarantine) == 1
+    assert quarantine.iloc[0]["reason"] == "invalid_observation_value_or_date"
+
+
+def test_dedupe_macro_observations_preserves_realtime_vintages_and_compacts_exact_duplicates() -> None:
+    columns = transform._macro_observation_columns()
+    existing = _frame(
+        [
+            {
+                "as_of_date": "2026-05-15",
+                "series_id": "DGS10",
+                "field_name": "rate_10y",
+                "value": 4.3,
+                "realtime_end": "2026-05-15",
+                "source_updated_at": "2026-05-15T12:00:00Z",
+                "ingested_at": "2026-05-15T12:01:00Z",
+                "source_hash": "old",
+                "raw_identifier": "old",
+                "source_name": "fred_macro_observations",
+            }
+        ],
+        columns,
+    )
+    new = _frame(
+        [
+            {
+                "as_of_date": "2026-05-15",
+                "series_id": "DGS10",
+                "field_name": "rate_10y",
+                "value": 4.35,
+                "realtime_end": "2026-05-16",
+                "source_updated_at": "2026-05-16T12:00:00Z",
+                "ingested_at": "2026-05-16T12:01:00Z",
+                "source_hash": "new",
+                "raw_identifier": "new",
+                "source_name": "fred_macro_observations",
+                "silver_run_id": "silver-run-1",
+            },
+            {
+                "as_of_date": "2026-05-15",
+                "series_id": "DGS10",
+                "field_name": "rate_10y",
+                "value": 4.35,
+                "realtime_end": "2026-05-16",
+                "source_updated_at": "2026-05-16T13:00:00Z",
+                "ingested_at": "2026-05-16T13:01:00Z",
+                "source_hash": "newer",
+                "raw_identifier": "newer",
+                "source_name": "fred_macro_observations",
+                "silver_run_id": "silver-run-1",
+            }
+        ],
+        columns,
+    )
+
+    deduped, quarantine = transform.dedupe_macro_observations_with_quarantine(
+        existing_macro_observations=existing,
+        new_macro_observations=new,
+    )
+
+    assert len(deduped) == 2
+    assert deduped["source_hash"].tolist() == ["old", "newer"]
+    assert deduped.iloc[1]["value"] == pytest.approx(4.35)
+    assert quarantine.empty
+
+
+def test_dedupe_macro_observations_quarantines_conflicting_duplicate_keys() -> None:
+    columns = transform._macro_observation_columns()
+    conflicting = _frame(
+        [
+            {
+                "as_of_date": "2026-05-15",
+                "series_id": "DGS10",
+                "field_name": "rate_10y",
+                "value": 4.35,
+                "realtime_end": "2026-05-16",
+                "source_updated_at": "2026-05-16T12:00:00Z",
+                "ingested_at": "2026-05-16T12:01:00Z",
+                "source_hash": "new",
+                "raw_identifier": "new",
+                "source_name": "fred_macro_observations",
+                "silver_run_id": "silver-run-1",
+            },
+            {
+                "as_of_date": "2026-05-15",
+                "series_id": "DGS10",
+                "field_name": "rate_10y",
+                "value": 4.36,
+                "realtime_end": "2026-05-16",
+                "source_updated_at": "2026-05-16T13:00:00Z",
+                "ingested_at": "2026-05-16T13:01:00Z",
+                "source_hash": "newer",
+                "raw_identifier": "newer",
+                "source_name": "fred_macro_observations",
+                "silver_run_id": "silver-run-1",
+            },
+        ],
+        columns,
+    )
+
+    deduped, quarantine = transform.dedupe_macro_observations_with_quarantine(
+        existing_macro_observations=pd.DataFrame(columns=list(columns)),
+        new_macro_observations=conflicting,
+    )
+
+    assert deduped.empty
+    assert len(quarantine) == 2
+    assert set(quarantine["reason"]) == {"conflicting_duplicate_macro_observation"}

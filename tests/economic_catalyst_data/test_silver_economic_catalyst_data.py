@@ -62,17 +62,48 @@ class _FakeBronzeClient:
         return [dict(blob) for blob in self._blobs if not prefix or str(blob.get("name") or "").startswith(prefix)]
 
 
-def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
-    staged_payloads: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]] = {}
+def _macro_columns() -> tuple[str, ...]:
+    return tuple(
+        getattr(
+            constants,
+            "MACRO_OBSERVATION_COLUMNS",
+            (
+                "as_of_date",
+                "series_id",
+                "field_name",
+                "value",
+                "realtime_start",
+                "realtime_end",
+                "source_name",
+                "source_updated_at",
+                "ingested_at",
+                "source_blob_name",
+                "bronze_content_hash",
+                "bronze_run_id",
+                "silver_run_id",
+                "source_hash",
+                "raw_identifier",
+            ),
+        )
+    )
+
+
+def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
+    staged_payloads: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]] = {}
 
     def _list_staged(*, client):
         del client
         return [{"name": path} for path in sorted(staged_payloads)]
 
-    def _write_staged(*, client, source_blob_name, source_events, source_headlines, quarantine):
+    def _write_staged(*, client, source_blob_name, source_events, source_headlines, quarantine, macro_observations=None):
         del client
         path = constants.silver_staged_blob_path(source_blob_name)
-        staged_payloads[path] = (source_events.copy(), source_headlines.copy(), quarantine.copy())
+        staged_payloads[path] = (
+            source_events.copy(),
+            source_headlines.copy(),
+            (macro_observations.copy() if macro_observations is not None else pd.DataFrame(columns=list(_macro_columns()))),
+            quarantine.copy(),
+        )
         return path
 
     def _load_staged(*, client, blob_infos=None):
@@ -84,7 +115,7 @@ def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.
         ]
         event_frames = [staged_payloads[path][0] for path in selected_paths if path in staged_payloads]
         headline_frames = [staged_payloads[path][1] for path in selected_paths if path in staged_payloads]
-        quarantine_frames = [staged_payloads[path][2] for path in selected_paths if path in staged_payloads]
+        quarantine_frames = [staged_payloads[path][3] for path in selected_paths if path in staged_payloads]
         return (
             pd.concat(event_frames, ignore_index=True, sort=False)
             if event_frames
@@ -92,6 +123,33 @@ def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.
             pd.concat(headline_frames, ignore_index=True, sort=False)
             if headline_frames
             else pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)),
+            pd.concat(quarantine_frames, ignore_index=True, sort=False)
+            if quarantine_frames
+            else pd.DataFrame(columns=list(constants.QUARANTINE_COLUMNS)),
+            selected_paths,
+        )
+
+    def _load_staged_with_macro(*, client, blob_infos=None):
+        del client
+        selected_paths = [
+            str(blob.get("name") or "").strip()
+            for blob in (blob_infos if blob_infos is not None else _list_staged(client=None))
+            if str(blob.get("name") or "").strip()
+        ]
+        event_frames = [staged_payloads[path][0] for path in selected_paths if path in staged_payloads]
+        headline_frames = [staged_payloads[path][1] for path in selected_paths if path in staged_payloads]
+        macro_frames = [staged_payloads[path][2] for path in selected_paths if path in staged_payloads]
+        quarantine_frames = [staged_payloads[path][3] for path in selected_paths if path in staged_payloads]
+        return (
+            pd.concat(event_frames, ignore_index=True, sort=False)
+            if event_frames
+            else pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_EVENT_COLUMNS)),
+            pd.concat(headline_frames, ignore_index=True, sort=False)
+            if headline_frames
+            else pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)),
+            pd.concat(macro_frames, ignore_index=True, sort=False)
+            if macro_frames
+            else pd.DataFrame(columns=list(_macro_columns())),
             pd.concat(quarantine_frames, ignore_index=True, sort=False)
             if quarantine_frames
             else pd.DataFrame(columns=list(constants.QUARANTINE_COLUMNS)),
@@ -106,7 +164,7 @@ def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.
 
     monkeypatch.setattr(silver, "list_staged_checkpoint_blob_infos", _list_staged)
     monkeypatch.setattr(silver, "write_staged_checkpoint", _write_staged)
-    monkeypatch.setattr(silver, "load_staged_checkpoint_frames", _load_staged)
+    monkeypatch.setattr(silver, "load_staged_checkpoint_frames_with_macro", _load_staged_with_macro)
     monkeypatch.setattr(silver, "clear_staged_checkpoint_payloads", _clear_staged)
     return staged_payloads
 
@@ -331,14 +389,36 @@ def test_storage_staged_checkpoint_roundtrip_and_clear(monkeypatch) -> None:
         source_blob_name="economic-catalyst/runs/new/raw/fred_releases/release_dates.json",
         source_events=pd.DataFrame([{"source_record_id": "event-1"}]),
         source_headlines=pd.DataFrame([{"source_record_id": "headline-1"}]),
+        macro_observations=pd.DataFrame(
+            [
+                {
+                    "as_of_date": "2026-05-15",
+                    "series_id": "DGS2",
+                    "field_name": "rate_2y",
+                    "value": 4.12,
+                    "source_name": "fred_macro_observations",
+                    "source_hash": "macro-hash",
+                    "raw_identifier": "DGS2:2026-05-15",
+                }
+            ]
+        ),
         quarantine=pd.DataFrame([{"source_name": "fred_releases"}]),
     )
 
     source_events, source_headlines, quarantine, staged_paths = storage.load_staged_checkpoint_frames(client=client)
+    (
+        _source_events_with_macro,
+        _source_headlines_with_macro,
+        macro_observations,
+        _quarantine_with_macro,
+        staged_paths_with_macro,
+    ) = storage.load_staged_checkpoint_frames_with_macro(client=client)
 
     assert staged_paths == [path]
+    assert staged_paths_with_macro == [path]
     assert list(source_events["source_record_id"].dropna()) == ["event-1"]
     assert list(source_headlines["source_record_id"].dropna()) == ["headline-1"]
+    assert list(macro_observations["series_id"].dropna()) == ["DGS2"]
     assert list(quarantine["source_name"].dropna()) == ["fred_releases"]
     assert storage.clear_staged_checkpoint_payloads(client=client) == 1
     assert store == {}
@@ -711,6 +791,7 @@ def test_main_resumes_existing_staged_backlog_without_reprocessing_raw(monkeypat
     staged_payloads["economic-catalyst/_state/staged/existing.json"] = (
         pd.DataFrame([{"source_record_id": "event-1"}]),
         pd.DataFrame(columns=["source_record_id"]),
+        pd.DataFrame(columns=list(_macro_columns())),
         pd.DataFrame(columns=["source_name"]),
     )
 

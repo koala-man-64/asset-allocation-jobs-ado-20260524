@@ -111,6 +111,8 @@ def test_replace_postgres_tables_uses_staged_apply_for_all_serving_tables(monkey
             "INSERT INTO gold.economic_catalyst_mentions AS target": 1,
             "DELETE FROM gold.economic_catalyst_entity_daily AS target": 1,
             "INSERT INTO gold.economic_catalyst_entity_daily AS target": 1,
+            "DELETE FROM gold.regime_macro_inputs_daily AS target": 1,
+            "INSERT INTO gold.regime_macro_inputs_daily AS target": 1,
         },
     )
     copied_tables: list[str] = []
@@ -238,6 +240,19 @@ def test_replace_postgres_tables_uses_staged_apply_for_all_serving_tables(monkey
             "ingested_at": pd.Timestamp("2026-04-18T12:05:00Z"),
         },
     )
+    regime_macro_inputs_daily = _frame(
+        constants.REGIME_MACRO_INPUT_COLUMNS,
+        {
+            "as_of_date": pd.Timestamp("2026-04-18").date(),
+            "rate_2y": 4.7,
+            "rate_10y": 4.3,
+            "curve_2s10s": -0.4,
+            "hy_oas": 3.2,
+            "hy_oas_z_20d": 1.4,
+            "rates_event_flag": True,
+            "computed_at": pd.Timestamp("2026-04-18T12:06:00Z"),
+        },
+    )
 
     postgres_sync.replace_postgres_tables(
         "postgresql://test",
@@ -247,6 +262,7 @@ def test_replace_postgres_tables_uses_staged_apply_for_all_serving_tables(monkey
         headline_versions=headline_version,
         mentions=mention,
         entity_daily=entity_daily,
+        regime_macro_inputs_daily=regime_macro_inputs_daily,
     )
 
     assert copied_tables == [
@@ -256,9 +272,12 @@ def test_replace_postgres_tables_uses_staged_apply_for_all_serving_tables(monkey
         "pg_temp.economic_catalyst_stage_economic_catalyst_headline_versions",
         "pg_temp.economic_catalyst_stage_economic_catalyst_mentions",
         "pg_temp.economic_catalyst_stage_economic_catalyst_entity_daily",
+        "pg_temp.economic_catalyst_stage_regime_macro_inputs_daily",
     ]
     assert any("DELETE FROM gold.economic_catalyst_events AS target" in sql for sql, _ in cursor.executed)
     assert any("DELETE FROM gold.economic_catalyst_entity_daily AS target" in sql for sql, _ in cursor.executed)
+    assert any("DELETE FROM gold.regime_macro_inputs_daily AS target" in sql for sql, _ in cursor.executed)
     assert any("INSERT INTO gold.economic_catalyst_headline_versions AS target" in sql for sql, _ in cursor.executed)
+    assert any("INSERT INTO gold.regime_macro_inputs_daily AS target" in sql for sql, _ in cursor.executed)
     assert all("TRUNCATE TABLE gold.economic_catalyst_events" not in sql for sql, _ in cursor.executed)
-    assert sum("economic_catalyst_postgres_apply_stats" in message for message in messages) == 6
+    assert sum("economic_catalyst_postgres_apply_stats" in message for message in messages) == 7

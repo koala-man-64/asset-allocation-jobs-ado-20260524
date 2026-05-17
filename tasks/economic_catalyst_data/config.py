@@ -277,6 +277,7 @@ class EconomicCatalystConfig:
         sources: list[str] = []
         if self.fred_api_key:
             sources.append("fred_releases")
+            sources.append("fred_macro_observations")
         sources.extend(
             source_name
             for source_name, configured in (
@@ -319,6 +320,8 @@ class EconomicCatalystConfig:
         errors: dict[str, str] = {}
         for source_name in selected:
             if source_name == "fred_releases" and not self.fred_api_key:
+                errors[source_name] = "FRED_API_KEY is not configured."
+            elif source_name == "fred_macro_observations" and not self.fred_api_key:
                 errors[source_name] = "FRED_API_KEY is not configured."
             elif source_name == "bls_release_calendar" and not self.bls_ics_url:
                 errors[source_name] = "ECONOMIC_CATALYST_BLS_ICS_URL is not configured."

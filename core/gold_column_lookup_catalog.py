@@ -21,7 +21,7 @@ TABLE_SOURCE_JOBS: Dict[str, str] = {
     "finance_data": "tasks.finance_data.gold_finance_data",
     "earnings_data": "tasks.earnings_data.gold_earnings_data",
     "price_target_data": "tasks.price_target_data.gold_price_target_data",
-    "regime_macro_inputs_daily": "tasks.regime_data.gold_regime_data",
+    "regime_macro_inputs_daily": "tasks.economic_catalyst_data.gold_economic_catalyst_data",
     "regime_inputs_daily": "tasks.regime_data.gold_regime_data",
     "regime_history": "tasks.regime_data.gold_regime_data",
     "regime_latest": "tasks.regime_data.gold_regime_data",

@@ -147,6 +147,15 @@ def test_fetch_requested_sources_rejects_selected_source_missing_config() -> Non
         )
 
 
+def test_fetch_requested_sources_rejects_fred_macro_observations_missing_config() -> None:
+    with pytest.raises(RuntimeError, match="fred_macro_observations: FRED_API_KEY is not configured"):
+        fetch_requested_sources(
+            _config(fred_api_key=""),
+            now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+            source_names=("fred_macro_observations",),
+        )
+
+
 def test_fetch_requested_sources_sanitizes_failure_details(monkeypatch) -> None:
     def _failing_fetcher(config: EconomicCatalystConfig, now: datetime) -> list[RawSourceBatch]:
         raise RuntimeError("GET https://example.com/feed?api_key=secret-token failed with Bearer abc123")
@@ -248,14 +257,21 @@ def test_economic_catalyst_sources_support_enabled_and_disabled_envs(monkeypatch
     assert config.configured_sources() == ("fred_releases", "alpha_vantage_news")
 
 
+def test_fred_macro_observations_requires_fred_api_key_for_configured_sources() -> None:
+    assert "fred_macro_observations" not in _config(fred_api_key="").configured_sources()
+    assert "fred_macro_observations" in _config(fred_api_key="fred").configured_sources()
+
+
 def test_economic_catalyst_source_cadence_envs_override_defaults(monkeypatch) -> None:
     monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_FRED_RELEASES_MINUTES", "120")
+    monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_FRED_MACRO_OBSERVATIONS_MINUTES", "360")
     monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_BLS_RELEASE_CALENDAR_MINUTES", "0")
     monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
 
     config = EconomicCatalystConfig.from_env()
 
     assert config.source_cadence_minutes_for("fred_releases") == 120
+    assert config.source_cadence_minutes_for("fred_macro_observations") == 360
     assert config.source_cadence_minutes_for("bls_release_calendar") == 1
     assert config.source_cadence_minutes_for("unknown_source") == 60
 
@@ -302,6 +318,101 @@ def test_fred_release_batches_paginates_wide_backfill_ranges(monkeypatch) -> Non
     assert [batch.dataset_name for batch in batches] == ["release_dates", "release_dates_offset_1000"]
     assert all(batch.metadata["window_start"] == "2024-01-01" for batch in batches)
     assert all(batch.metadata["window_end"] == "2024-12-31" for batch in batches)
+
+
+def test_fred_macro_observation_batches_fetches_target_series_with_stable_metadata(monkeypatch) -> None:
+    captured: list[dict[str, object]] = []
+
+    def _request_json(_client, _url, *, headers=None, params=None):
+        del headers
+        captured.append(dict(params or {}))
+        return {
+            "count": 1,
+            "observations": [
+                {
+                    "date": "2026-05-15",
+                    "value": "4.00",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(source_module, "_request_json", _request_json)
+
+    batches = source_module._fred_macro_observation_batches(
+        _config(fred_api_key="fred"),
+        now=datetime(2026, 5, 17, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert [batch.source_name for batch in batches] == ["fred_macro_observations"] * 3
+    assert [batch.dataset_name for batch in batches] == [
+        "rate_2y_observations",
+        "rate_10y_observations",
+        "hy_oas_observations",
+    ]
+    assert [batch.metadata["series_id"] for batch in batches] == ["DGS2", "DGS10", "BAMLH0A0HYM2"]
+    assert [batch.metadata["target_field"] for batch in batches] == ["rate_2y", "rate_10y", "hy_oas"]
+    assert [batch.payload["series_id"] for batch in batches] == ["DGS2", "DGS10", "BAMLH0A0HYM2"]
+    assert [batch.payload["target_field"] for batch in batches] == ["rate_2y", "rate_10y", "hy_oas"]
+    assert all(batch.request_url == "https://api.stlouisfed.org/fred/series/observations" for batch in batches)
+    assert all(batch.metadata["observation_start"] == "2026-02-16" for batch in batches)
+    assert all(batch.metadata["observation_end"] == "2026-05-17" for batch in batches)
+    assert [params["series_id"] for params in captured] == ["DGS2", "DGS10", "BAMLH0A0HYM2"]
+    assert all(params["api_key"] == "fred" for params in captured)
+    assert all(params["limit"] == 1000 and params["offset"] == 0 for params in captured)
+
+
+def test_fred_macro_observation_batches_paginates_each_series_safely(monkeypatch) -> None:
+    captured: list[tuple[str, int]] = []
+
+    def _request_json(_client, _url, *, headers=None, params=None):
+        del headers
+        series_id = str(params["series_id"])
+        offset = int(params["offset"])
+        captured.append((series_id, offset))
+        if series_id == "DGS2" and offset == 0:
+            return {"count": 1001, "observations": [{"date": str(index), "value": "1"} for index in range(1000)]}
+        return {"count": 1001 if series_id == "DGS2" else 1, "observations": [{"date": "tail", "value": "2"}]}
+
+    monkeypatch.setattr(source_module, "_request_json", _request_json)
+
+    batches = source_module._fred_macro_observation_batches(
+        _config(fred_api_key="fred"),
+        now=datetime(2026, 5, 17, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert captured == [("DGS2", 0), ("DGS2", 1000), ("DGS10", 0), ("BAMLH0A0HYM2", 0)]
+    assert [batch.dataset_name for batch in batches] == [
+        "rate_2y_observations",
+        "rate_2y_observations_offset_1000",
+        "rate_10y_observations",
+        "hy_oas_observations",
+    ]
+    assert batches[1].metadata["offset"] == 1000
+
+
+def test_fred_macro_observation_batches_uses_historical_backfill_window(monkeypatch) -> None:
+    captured_windows: list[tuple[str, str]] = []
+
+    def _request_json(_client, _url, *, headers=None, params=None):
+        del headers
+        captured_windows.append((str(params["observation_start"]), str(params["observation_end"])))
+        return {"count": 0, "observations": []}
+
+    monkeypatch.setattr(source_module, "_request_json", _request_json)
+    config = _config(
+        fred_api_key="fred",
+        job_mode="historical_backfill",
+        backfill_start_at=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        backfill_end_at=datetime(2024, 3, 1, tzinfo=timezone.utc),
+    )
+
+    batches = source_module._fred_macro_observation_batches(
+        config,
+        now=datetime(2026, 5, 17, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert len(batches) == 3
+    assert captured_windows == [("2024-01-01", "2024-03-01")] * 3
 
 
 def test_headline_backfill_windows_split_large_ranges() -> None:

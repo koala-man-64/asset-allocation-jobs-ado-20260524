@@ -79,6 +79,7 @@ ECONOMIC_CATALYST_DISABLED_SOURCES,deploy_var,variable,deploy_config,true,Option
 ECONOMIC_CATALYST_DISABLE_DEDUPE,deploy_var,variable,deploy_config,true,Set true to force Bronze to write every fetched economic catalyst batch even when contentHash is unchanged.
 ECONOMIC_CATALYST_DISABLE_CADENCE,deploy_var,variable,deploy_config,true,Set true to use legacy full/hot-window source selection instead of source-specific cadences.
 ECONOMIC_CATALYST_CADENCE_FRED_RELEASES_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for FRED economic catalyst release dates.
+ECONOMIC_CATALYST_CADENCE_FRED_MACRO_OBSERVATIONS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for FRED macro observation series used by regime inputs.
 ECONOMIC_CATALYST_CADENCE_BLS_RELEASE_CALENDAR_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for the BLS release calendar.
 ECONOMIC_CATALYST_CADENCE_BEA_RELEASE_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for the BEA release schedule.
 ECONOMIC_CATALYST_CADENCE_FOMC_SCHEDULE_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for FOMC schedule sources.

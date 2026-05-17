@@ -45,7 +45,7 @@ The signal metadata is typed and limited to the published regime window, row cou
 
 `gold-regime-job` requires `POSTGRES_DSN`, `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_CONTAINER_GOLD`, `AZURE_CONTAINER_COMMON`, `ASSET_ALLOCATION_API_BASE_URL`, `ASSET_ALLOCATION_API_SCOPE`, and `ASSET_ALLOCATION_API_TIMEOUT_SECONDS`. It also renders `GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS`, `GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS`, and `STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS` so deployed behavior matches the documented defaults.
 
-Before scheduled regime publication, upstream jobs must have made `gold.market_data`, `gold.regime_macro_inputs_daily`, and `gold.economic_catalyst_entity_daily` readable in Postgres. After publication, the downstream contract is the durable reconcile signal plus the scheduled `results-reconcile-job`; do not restore direct job chaining.
+Before scheduled regime publication, upstream jobs must have made `gold.market_data`, `gold.regime_macro_inputs_daily`, and `gold.economic_catalyst_entity_daily` readable in Postgres. The economic catalyst Gold job should report `gold_economic_catalyst_regime_macro_coverage status=ready` or a non-zero `complete_rows` count for the intended validation window before operators manually start regime publication. After publication, the downstream contract is the durable reconcile signal plus the scheduled `results-reconcile-job`; do not restore direct job chaining.
 
 ## Rollback
 
