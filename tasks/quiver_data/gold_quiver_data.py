@@ -46,14 +46,7 @@ def main() -> int:
             _load_feature_source(client=silver_client, dataset_family="political_trading")
         ),
         "government_contracts": build_government_contract_features(
-            pd.concat(
-                [
-                    _load_feature_source(client=silver_client, dataset_family="government_contracts"),
-                    _load_feature_source(client=silver_client, dataset_family="government_contracts_all"),
-                ],
-                ignore_index=True,
-                sort=False,
-            )
+            _load_feature_source(client=silver_client, dataset_family="government_contracts")
         ),
     }
 

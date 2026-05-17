@@ -126,8 +126,6 @@ SOURCE_DATASETS: Final[tuple[tuple[str, str], ...]] = (
     ("house_trading_historical", "political_trading"),
     ("government_contracts_live", "government_contracts"),
     ("government_contracts_historical", "government_contracts"),
-    ("government_contracts_all_live", "government_contracts_all"),
-    ("government_contracts_all_historical", "government_contracts_all"),
     ("insiders_live_all", "insider_trading"),
     ("insiders_live", "insider_trading"),
     ("wall_street_bets_live", "wall_street_bets"),
@@ -135,11 +133,7 @@ SOURCE_DATASETS: Final[tuple[tuple[str, str], ...]] = (
     ("wall_street_bets_historical", "wall_street_bets"),
     ("patents_live", "patents"),
     ("patents_historical", "patents"),
-    ("sec13f_live", "institutional_holdings"),
     ("sec13fchanges_live", "institutional_holding_changes"),
-    ("lobbying_live", "lobbying"),
-    ("lobbying_historical", "lobbying"),
-    ("etf_holdings_live", "etf_holdings"),
     ("congress_holdings_live", "congress_holdings"),
 )
 

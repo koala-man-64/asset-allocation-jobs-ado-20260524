@@ -42,7 +42,7 @@ from tasks.quiver_data.transform import merge_normalized_frames, normalize_bronz
 
 _WATERMARK_KEY = "quiver_bronze_raw"
 _PROCESSED_STATE_DOMAIN = "quiver"
-_PROCESSED_STATE_PROCESSOR_VERSION = "silver-quiver-v1"
+_PROCESSED_STATE_PROCESSOR_VERSION = "silver-quiver-v2"
 
 
 def _candidate_blob_infos(*, client, watermarks: dict[str, object], last_success) -> tuple[list[dict], int]:
@@ -94,6 +94,7 @@ def main() -> int:
     for batch in batches:
         frame = normalize_bronze_batch(batch)
         source_blob_name = str(batch.get("__source_blob_name") or "").strip()
+        should_rewrite_existing = False
         if frame.empty:
             if source_blob_name:
                 source_dataset = str(batch.get("source_dataset") or "").strip()
@@ -157,6 +158,7 @@ def main() -> int:
             )
             if not should_process:
                 continue
+            should_rewrite_existing = True
         existing = load_parquet_snapshot(client=silver_client, path=path)
         if "source_hash" in frame.columns and existing is not None and not existing.empty and "source_hash" in existing.columns:
             existing_hashes = {
@@ -169,7 +171,7 @@ def main() -> int:
                 for value in frame["source_hash"].dropna().astype(str).tolist()
                 if str(value).strip()
             }.difference(existing_hashes)
-            if not new_hashes:
+            if not new_hashes and not should_rewrite_existing:
                 processed_state_updates.append(current_state)
                 continue
         merged = merge_normalized_frames(existing, frame)

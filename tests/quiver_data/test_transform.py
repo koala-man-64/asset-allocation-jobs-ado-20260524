@@ -87,6 +87,23 @@ def test_normalize_bronze_batch_uses_patent_date_and_symbol_rules() -> None:
     assert row["patent"] == "Example"
 
 
+def test_normalize_bronze_batch_derives_government_contract_dates_from_fiscal_quarter() -> None:
+    frame = normalize_bronze_batch(
+        {
+            "source_dataset": "government_contracts_live",
+            "dataset_family": "government_contracts",
+            "ingested_at": "2026-04-02T12:00:00Z",
+            "rows": [{"Ticker": "LMT", "Qtr": "Q1", "Year": 2026, "Amount": "$12,500"}],
+        }
+    )
+
+    row = frame.iloc[0]
+    assert row["symbol"] == "LMT"
+    assert row["public_availability_time"].startswith("2025-10-01")
+    assert row["vendor_event_time"].startswith("2025-10-01")
+    assert row["amount_numeric"] == 12500.0
+
+
 def test_feature_safe_frame_drops_forward_looking_columns() -> None:
     safe = feature_safe_frame(pd.DataFrame([{"symbol": "AAPL", "price_change": 0.2, "net_signal": 1.0}]))
     assert list(safe.columns) == ["symbol", "net_signal"]
@@ -147,6 +164,22 @@ def test_build_government_contract_features_flags_large_awards() -> None:
     )
     features = build_government_contract_features(frame)
 
+    assert features.iloc[0]["large_award_flag_30d"] == 1
+
+
+def test_government_contract_summary_rows_can_build_features_after_normalization() -> None:
+    normalized = normalize_bronze_batch(
+        {
+            "source_dataset": "government_contracts_live",
+            "dataset_family": "government_contracts",
+            "rows": [{"Ticker": "RTX", "Qtr": 3, "Year": 2026, "Amount": "50000000"}],
+        }
+    )
+
+    features = build_government_contract_features(normalized)
+
+    assert not features.empty
+    assert features.iloc[0]["as_of_date"] == "2026-04-01"
     assert features.iloc[0]["large_award_flag_30d"] == 1
 
 

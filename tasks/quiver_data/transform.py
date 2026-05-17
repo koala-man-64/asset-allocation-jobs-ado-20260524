@@ -91,6 +91,35 @@ def _field_value(raw: dict[str, Any], snake: dict[str, Any], field_name: str) ->
     return snake.get(normalize_key(field_name))
 
 
+def _parse_quarter_number(value: object) -> int | None:
+    text = str(value or "").strip().upper().removeprefix("Q")
+    if not text:
+        return None
+    try:
+        quarter = int(float(text))
+    except Exception:
+        return None
+    return quarter if quarter in {1, 2, 3, 4} else None
+
+
+def _government_contract_quarter_start_timestamp(raw: dict[str, Any], snake: dict[str, Any]) -> str | None:
+    quarter = _parse_quarter_number(raw.get("Qtr") or snake.get("qtr"))
+    year_value = raw.get("Year") or snake.get("year")
+    if quarter is None or year_value is None:
+        return None
+    try:
+        fiscal_year = int(float(str(year_value).strip()))
+    except Exception:
+        return None
+    quarter_starts = {
+        1: pd.Timestamp(year=fiscal_year - 1, month=10, day=1, tz="UTC"),
+        2: pd.Timestamp(year=fiscal_year, month=1, day=1, tz="UTC"),
+        3: pd.Timestamp(year=fiscal_year, month=4, day=1, tz="UTC"),
+        4: pd.Timestamp(year=fiscal_year, month=7, day=1, tz="UTC"),
+    }
+    return quarter_starts[quarter].isoformat()
+
+
 def normalize_bronze_batch(batch: dict[str, Any]) -> pd.DataFrame:
     source_dataset = str(batch.get("source_dataset") or "").strip()
     dataset_family = str(batch.get("dataset_family") or "").strip()
@@ -118,14 +147,19 @@ def normalize_bronze_batch(batch: dict[str, Any]) -> pd.DataFrame:
             or snake.get("date")
             or snake.get("transaction_date")
         )
+        coarse_government_contract_time = (
+            _government_contract_quarter_start_timestamp(raw, snake) if dataset_family == "government_contracts" else None
+        )
         amount_source = raw.get("Range") or raw.get("Amount") or snake.get("range") or snake.get("amount")
         normalized = {
             "dataset_family": dataset_family,
             "source_dataset": source_dataset,
             "symbol": symbol,
             "bucket": bucket,
-            "vendor_event_time": parse_timestamp(event_value),
-            "public_availability_time": parse_timestamp(public_value) or parse_timestamp(event_value),
+            "vendor_event_time": parse_timestamp(event_value) or coarse_government_contract_time,
+            "public_availability_time": (
+                parse_timestamp(public_value) or parse_timestamp(event_value) or coarse_government_contract_time
+            ),
             "ingested_at": ingested_at,
             "amount_mid_usd": range_midpoint(amount_source),
             "source_hash": _stable_hash(raw),

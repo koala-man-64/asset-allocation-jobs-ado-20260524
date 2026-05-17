@@ -136,7 +136,10 @@ def test_build_requests_incremental_includes_global_and_rotating_ticker_feeds() 
     assert ("patents_live", None) in ids
     assert ("insiders_live", "AAPL") in ids
     assert ("sec13fchanges_live", "MSFT") in ids
-    assert ("etf_holdings_live", "MSFT") in ids
+    assert ("government_contracts_all_live", None) not in ids
+    assert ("lobbying_live", None) not in ids
+    assert ("sec13f_live", "MSFT") not in ids
+    assert ("etf_holdings_live", "MSFT") not in ids
     assert ("congress_trading_historical", "AAPL") not in ids
 
 
@@ -151,8 +154,8 @@ def test_build_requests_historical_backfill_only_includes_historical_ticker_feed
     ids = [(request.source_dataset, request.requested_symbol) for request in requests]
     assert ("wall_street_bets_historical_all", None) in ids
     assert ("congress_trading_historical", "AAPL") in ids
-    assert ("government_contracts_all_historical", "MSFT") in ids
-    assert ("lobbying_historical", "MSFT") in ids
+    assert ("government_contracts_all_historical", "MSFT") not in ids
+    assert ("lobbying_historical", "MSFT") not in ids
     assert ("wall_street_bets_historical", "AAPL") in ids
     assert ("patents_historical", "MSFT") in ids
     assert ("congress_trading_live", None) not in ids
@@ -191,30 +194,6 @@ def test_historical_backfill_has_no_delta_start(monkeypatch: pytest.MonkeyPatch)
     assert bronze._resolve_incremental_delta_start_date(_config(job_mode="historical_backfill")) is None
 
 
-def test_government_contracts_all_live_passes_delta_date_to_gateway() -> None:
-    client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
-        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-05-14"}],
-    }
-    request = _request_by_id(
-        _build_requests(
-            client,
-            _config(page_size=100, max_pages_per_request=500),
-            selected_symbols=(),
-            delta_start_date=date(2026, 5, 8),
-        ),
-        "government_contracts_all_live",
-        None,
-    )
-
-    result = request.fetch()
-
-    calls = [call[1] for call in client.calls if call[0] == "get_live_gov_contracts_all"]
-    assert calls == [{"date": "2026-05-08", "page": 1, "page_size": 100}]
-    assert result.metadata["deltaStartDate"] == "2026-05-08"
-    assert result.metadata["cursorKey"] == "government_contracts_all_live:date=2026-05-08"
-
-
 def test_paginated_request_fetches_until_short_page() -> None:
     client = _FakeClient()
     client.pages["get_live_insiders"] = {
@@ -235,12 +214,12 @@ def test_paginated_request_fetches_until_short_page() -> None:
 
 def test_paginated_request_stops_on_empty_first_page() -> None:
     client = _FakeClient()
-    request = _request_by_id(_build_requests(client, _config(page_size=2), selected_symbols=()), "government_contracts_all_live", None)
+    request = _request_by_id(_build_requests(client, _config(page_size=2), selected_symbols=()), "insiders_live_all", None)
 
     result = request.fetch()
 
     assert result.rows == []
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [1]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [1]
     assert result.metadata["pagesFetched"] == 1
     assert result.metadata["rowsFetched"] == 0
     assert result.metadata["stopReason"] == "empty_page"
@@ -260,26 +239,31 @@ def test_non_paginated_request_is_called_once() -> None:
     assert result.metadata["stopReason"] == "single_request"
 
 
-def test_non_cursor_paginated_request_raises_when_page_cap_is_full() -> None:
+def test_ticker_paginated_request_raises_when_page_cap_is_full() -> None:
     client = _FakeClient()
-    client.pages["get_live_sec13f"] = {
+    client.pages["get_live_sec13f_changes"] = {
         1: [{"Ticker": "AAPL", "id": 1}],
         2: [{"Ticker": "AAPL", "id": 2}],
         3: [{"Ticker": "AAPL", "id": 3}],
     }
     config = _config(page_size=1, max_pages_per_request=2)
     request = bronze._paginated_request(
-        "sec13f_live",
-        "institutional_holdings",
+        "sec13fchanges_live",
+        "institutional_holding_changes",
         "AAPL",
         config,
-        lambda page: client.get_live_sec13f(ticker="AAPL", today=config.sec13f_today_only, page=page, page_size=config.page_size),
+        lambda page: client.get_live_sec13f_changes(
+            ticker="AAPL",
+            today=config.sec13f_today_only,
+            page=page,
+            page_size=config.page_size,
+        ),
     )
 
     with pytest.raises(PaginationLimitExceeded) as exc_info:
         request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_sec13f"] == [1, 2]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_sec13f_changes"] == [1, 2]
     assert exc_info.value.metadata["pagesFetched"] == 2
     assert exc_info.value.metadata["rowsFetched"] == 2
     assert exc_info.value.metadata["stopReason"] == "max_pages_reached"
@@ -289,25 +273,25 @@ def test_non_cursor_paginated_request_raises_when_page_cap_is_full() -> None:
 
 def test_cursor_paginated_request_persists_partial_rows_when_page_cap_guard_is_hit() -> None:
     client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
-        3: [{"Ticker": "AAPL", "id": 3, "action_date": "2026-01-03"}],
-        4: [{"Ticker": "MSFT", "id": 4, "action_date": "2026-01-02"}],
-        5: [{"Ticker": "GOOG", "id": 5, "action_date": "2026-01-01"}],
+    client.pages["get_live_insiders"] = {
+        3: [{"Ticker": "AAPL", "id": 3, "Date": "2026-01-03"}],
+        4: [{"Ticker": "MSFT", "id": 4, "Date": "2026-01-02"}],
+        5: [{"Ticker": "GOOG", "id": 5, "Date": "2026-01-01"}],
     }
     request = _request_by_id(
         _build_requests(
             client,
             _config(page_size=1, max_pages_per_request=2, min_event_date=date(2020, 1, 1)),
             selected_symbols=(),
-            paginated_cursors={"government_contracts_all_live": {"next_page": 3}},
+            paginated_cursors={"insiders_live_all": {"next_page": 3}},
         ),
-        "government_contracts_all_live",
+        "insiders_live_all",
         None,
     )
 
     result = request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [3, 4]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [3, 4]
     assert [row["id"] for row in result.rows] == [3, 4]
     assert result.metadata["startPage"] == 3
     assert result.metadata["lastPageFetched"] == 4
@@ -316,8 +300,8 @@ def test_cursor_paginated_request_persists_partial_rows_when_page_cap_guard_is_h
     assert result.metadata["rowsFetched"] == 2
     assert result.metadata["stopReason"] == "max_pages_reached"
     assert result.metadata["capHit"] is True
-    assert result.metadata["cursorKey"] == "government_contracts_all_live"
-    assert result.metadata["dateStopField"] == "action_date"
+    assert result.metadata["cursorKey"] == "insiders_live_all"
+    assert result.metadata["dateStopField"] == "Date"
     assert result.metadata["minEventDate"] == "2020-01-01"
     assert result.metadata["oldestEventDate"] == "2026-01-02"
     assert result.metadata["dateTargetHit"] is False
@@ -325,7 +309,7 @@ def test_cursor_paginated_request_persists_partial_rows_when_page_cap_guard_is_h
 
 def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> None:
     client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
+    client.pages["get_live_insiders"] = {
         7: [{"Ticker": "AAPL", "id": 7}, {"Ticker": "MSFT", "id": 8}],
         8: [{"Ticker": "GOOG", "id": 9}],
     }
@@ -334,15 +318,15 @@ def test_cursor_paginated_request_resets_cursor_on_short_page_completion() -> No
             client,
             _config(page_size=2, max_pages_per_request=5),
             selected_symbols=(),
-            paginated_cursors={"government_contracts_all_live": {"next_page": 7}},
+            paginated_cursors={"insiders_live_all": {"next_page": 7}},
         ),
-        "government_contracts_all_live",
+        "insiders_live_all",
         None,
     )
 
     result = request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [7, 8]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [7, 8]
     assert result.metadata["stopReason"] == "short_page"
     assert result.metadata["capHit"] is False
     assert result.metadata["nextPage"] == 1
@@ -354,73 +338,49 @@ def test_cursor_paginated_request_resets_out_of_range_saved_cursor_before_reques
     warnings: list[str] = []
     monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
     client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
-        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-01-01"}],
+    client.pages["get_live_insiders"] = {
+        1: [{"Ticker": "AAPL", "id": 1, "Date": "2026-01-01"}],
     }
     request = _request_by_id(
         _build_requests(
             client,
             _config(page_size=2, max_pages_per_request=5, min_event_date=date(2020, 1, 1)),
             selected_symbols=(),
-            paginated_cursors={"government_contracts_all_live": {"next_page": 10001}},
+            paginated_cursors={"insiders_live_all": {"next_page": 10001}},
         ),
-        "government_contracts_all_live",
+        "insiders_live_all",
         None,
     )
 
     result = request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [1]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [1]
     assert result.metadata["startPage"] == 1
     assert result.metadata["nextPage"] == 1
     assert result.metadata["providerMaxPage"] == 10000
     assert any("saved_next_page=10001" in message for message in warnings)
 
 
-def test_delta_window_cursor_ignores_stale_saved_page_from_old_window() -> None:
-    client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
-        1: [{"Ticker": "AAPL", "id": 1, "action_date": "2026-05-14"}],
-    }
-    request = _request_by_id(
-        _build_requests(
-            client,
-            _config(page_size=2, max_pages_per_request=5),
-            selected_symbols=(),
-            paginated_cursors={"government_contracts_all_live": {"next_page": 4501}},
-            delta_start_date=date(2026, 5, 8),
-        ),
-        "government_contracts_all_live",
-        None,
-    )
-
-    result = request.fetch()
-
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [1]
-    assert result.metadata["startPage"] == 1
-    assert result.metadata["cursorKey"] == "government_contracts_all_live:date=2026-05-08"
-
-
 def test_cursor_paginated_request_resets_cursor_at_provider_page_limit() -> None:
     client = _FakeClient()
-    client.pages["get_live_gov_contracts_all"] = {
-        9999: [{"Ticker": "AAPL", "id": 9999, "action_date": "2026-01-02"}],
-        10000: [{"Ticker": "MSFT", "id": 10000, "action_date": "2026-01-01"}],
+    client.pages["get_live_insiders"] = {
+        9999: [{"Ticker": "AAPL", "id": 9999, "Date": "2026-01-02"}],
+        10000: [{"Ticker": "MSFT", "id": 10000, "Date": "2026-01-01"}],
     }
     request = _request_by_id(
         _build_requests(
             client,
             _config(page_size=1, max_pages_per_request=2, min_event_date=date(2020, 1, 1)),
             selected_symbols=(),
-            paginated_cursors={"government_contracts_all_live": {"next_page": 9999}},
+            paginated_cursors={"insiders_live_all": {"next_page": 9999}},
         ),
-        "government_contracts_all_live",
+        "insiders_live_all",
         None,
     )
 
     result = request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_gov_contracts_all"] == [9999, 10000]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [9999, 10000]
     assert [row["id"] for row in result.rows] == [9999, 10000]
     assert result.metadata["stopReason"] == "provider_page_limit_reached"
     assert result.metadata["capHit"] is True
@@ -431,7 +391,7 @@ def test_cursor_paginated_request_resets_cursor_at_provider_page_limit() -> None
 
 def test_cursor_paginated_request_resets_cursor_when_min_event_date_is_reached() -> None:
     client = _FakeClient()
-    client.pages["get_live_lobbying"] = {
+    client.pages["get_live_insiders"] = {
         7: [{"Ticker": "AAPL", "id": 7, "Date": "2020-01-02"}],
         8: [{"Ticker": "MSFT", "id": 8, "Date": "2020-01-01"}],
         9: [{"Ticker": "GOOG", "id": 9, "Date": "2019-12-31"}],
@@ -441,15 +401,15 @@ def test_cursor_paginated_request_resets_cursor_when_min_event_date_is_reached()
             client,
             _config(page_size=1, max_pages_per_request=5, min_event_date=date(2020, 1, 1)),
             selected_symbols=(),
-            paginated_cursors={"lobbying_live": {"next_page": 7}},
+            paginated_cursors={"insiders_live_all": {"next_page": 7}},
         ),
-        "lobbying_live",
+        "insiders_live_all",
         None,
     )
 
     result = request.fetch()
 
-    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_lobbying"] == [7, 8]
+    assert [call[1]["page"] for call in client.calls if call[0] == "get_live_insiders" and "ticker" not in call[1]] == [7, 8]
     assert [row["id"] for row in result.rows] == [7, 8]
     assert result.metadata["stopReason"] == "date_target_reached"
     assert result.metadata["capHit"] is False
@@ -572,19 +532,18 @@ def _success_request(dataset: str, symbol: str | None = None) -> QuiverSourceReq
 def _cursor_success_request(
     *,
     next_page: int = 501,
-    cursor_key: str = "government_contracts_all_live",
-    delta_start_date: str | None = None,
+    cursor_key: str = "insiders_live_all",
 ) -> QuiverSourceRequest:
     return QuiverSourceRequest(
-        source_dataset="government_contracts_all_live",
-        dataset_family="government_contracts_all",
+        source_dataset="insiders_live_all",
+        dataset_family="insider_trading",
         requested_symbol=None,
         paginated=True,
         fetch=lambda: RequestFetchResult(
             rows=[{"Ticker": "AAPL", "value": 1}],
             metadata={
-                "sourceDataset": "government_contracts_all_live",
-                "datasetFamily": "government_contracts_all",
+                "sourceDataset": "insiders_live_all",
+                "datasetFamily": "insider_trading",
                 "requestedSymbol": None,
                 "paginated": True,
                 "pagesFetched": 500,
@@ -597,19 +556,17 @@ def _cursor_success_request(
                 "lastPageFetched": 500,
                 "nextPage": next_page,
                 "cursorKey": cursor_key,
-                "deltaStartDate": delta_start_date,
                 "minEventDate": "2020-01-01",
                 "oldestEventDate": "2025-05-16",
                 "dateTargetHit": False,
-                "dateStopField": "action_date",
+                "dateStopField": "Date",
                 "datedRowsFetched": 50000,
             },
         ),
         start_page=1,
         allow_partial_on_page_cap=True,
         cursor_key=cursor_key,
-        date_stop_field="action_date",
-        delta_start_date=date.fromisoformat(delta_start_date) if delta_start_date else None,
+        date_stop_field="Date",
     )
 
 
@@ -740,8 +697,8 @@ def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: 
     assert result["exit_code"] == 0
     assert paginated_updates == [
         {
-            "government_contracts_all_live": {
-                "source_dataset": "government_contracts_all_live",
+            "insiders_live_all": {
+                "source_dataset": "insiders_live_all",
                 "job_mode": "incremental",
                 "run_id": "run-1",
                 "next_page": 501,
@@ -755,35 +712,13 @@ def test_main_advances_paginated_cursor_after_successful_artifacts(monkeypatch: 
                 "delta_start_date": None,
                 "oldest_event_date": "2025-05-16",
                 "date_target_hit": False,
-                "date_stop_field": "action_date",
+                "date_stop_field": "Date",
                 "dated_rows_fetched": 50000,
-                "updated_at": paginated_updates[0]["government_contracts_all_live"]["updated_at"],
+                "updated_at": paginated_updates[0]["insiders_live_all"]["updated_at"],
             }
         }
     ]
     assert any("page budget reached" in message for message in result["warnings"])
-
-
-def test_main_delta_page_cap_does_not_advance_last_success_but_saves_cursor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cursor_key = "government_contracts_all_live:date=2026-05-08"
-    result = _run_quiver_main_with_requests(
-        monkeypatch,
-        [_cursor_success_request(next_page=501, cursor_key=cursor_key, delta_start_date="2026-05-08")],
-    )
-
-    paginated_updates = [
-        payload
-        for key, payload in result["saved_watermarks"]
-        if key == bronze._paginated_cursor_watermark_key("incremental")
-    ]
-    assert result["exit_code"] == 1
-    assert result["saved_success"] == []
-    assert paginated_updates
-    assert paginated_updates[0][cursor_key]["next_page"] == 501
-    assert paginated_updates[0][cursor_key]["delta_start_date"] == "2026-05-08"
-    assert any("scheduled delta window incomplete" in message for message in result["saved_json"][1][0]["failures"])
 
 
 def test_main_does_not_advance_paginated_cursor_after_raw_persist_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -22,7 +22,6 @@ from tasks.quiver_data.universe import resolve_symbol_universe
 
 _CURSOR_KEY_PREFIX = "quiver_bronze_cursor"
 _PAGINATED_CURSOR_KEY_PREFIX = "quiver_bronze_paginated_cursor"
-_GOV_CONTRACTS_ALL_LIVE_DATASET = "government_contracts_all_live"
 _QUIVER_PROVIDER_MAX_PAGE = 10_000
 _UNIVERSE_SOURCE = "core_symbols"
 
@@ -672,43 +671,12 @@ def _build_incremental_live_requests(
     delta_start_date: date | None = None,
 ) -> list[QuiverSourceRequest]:
     cursor_items = paginated_cursors or {}
-    gov_contracts_all_cursor_key = _paginated_cursor_key(
-        _GOV_CONTRACTS_ALL_LIVE_DATASET,
-        delta_start_date=delta_start_date,
-    )
+    del delta_start_date
     return [
         _single_request("congress_trading_live", "political_trading", None, lambda: client.get_live_congress_trading()),
         _single_request("senate_trading_live", "political_trading", None, lambda: client.get_live_senate_trading()),
         _single_request("house_trading_live", "political_trading", None, lambda: client.get_live_house_trading()),
         _single_request("government_contracts_live", "government_contracts", None, lambda: client.get_live_gov_contracts()),
-        _paginated_request(
-            _GOV_CONTRACTS_ALL_LIVE_DATASET,
-            "government_contracts_all",
-            None,
-            config,
-            lambda page: client.get_live_gov_contracts_all(
-                date=delta_start_date.isoformat() if delta_start_date else None,
-                page=page,
-                page_size=config.page_size,
-            ),
-            start_page=_paginated_cursor_start_page(
-                cursor_items,
-                gov_contracts_all_cursor_key,
-            ),
-            allow_partial_on_page_cap=True,
-            cursor_key=gov_contracts_all_cursor_key,
-            delta_start_date=delta_start_date,
-        ),
-        _paginated_request(
-            "lobbying_live",
-            "lobbying",
-            None,
-            config,
-            lambda page: client.get_live_lobbying(page=page, page_size=config.page_size),
-            start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("lobbying_live")),
-            allow_partial_on_page_cap=True,
-            cursor_key=_paginated_cursor_key("lobbying_live"),
-        ),
         _single_request("congress_holdings_live", "congress_holdings", None, lambda: client.get_live_congress_holdings()),
         _paginated_request(
             "insiders_live_all",
@@ -752,21 +720,6 @@ def _build_incremental_ticker_requests(
                     cursor_key=_paginated_cursor_key("insiders_live", ticker),
                 ),
                 _paginated_request(
-                    "sec13f_live",
-                    "institutional_holdings",
-                    ticker,
-                    config,
-                    lambda page, ticker=ticker: client.get_live_sec13f(
-                        ticker=ticker,
-                        today=config.sec13f_today_only,
-                        page=page,
-                        page_size=config.page_size,
-                    ),
-                    start_page=_paginated_cursor_start_page(cursor_items, _paginated_cursor_key("sec13f_live", ticker)),
-                    allow_partial_on_page_cap=True,
-                    cursor_key=_paginated_cursor_key("sec13f_live", ticker),
-                ),
-                _paginated_request(
                     "sec13fchanges_live",
                     "institutional_holding_changes",
                     ticker,
@@ -781,7 +734,6 @@ def _build_incremental_ticker_requests(
                     allow_partial_on_page_cap=True,
                     cursor_key=_paginated_cursor_key("sec13fchanges_live", ticker),
                 ),
-                _single_request("etf_holdings_live", "etf_holdings", ticker, lambda ticker=ticker: client.get_live_etf_holdings(ticker=ticker)),
             ]
         )
     return requests
@@ -822,23 +774,6 @@ def _build_historical_backfill_requests(
                     "government_contracts",
                     ticker,
                     lambda ticker=ticker: client.get_historical_gov_contracts(ticker=ticker),
-                ),
-                _single_request(
-                    "government_contracts_all_historical",
-                    "government_contracts_all",
-                    ticker,
-                    lambda ticker=ticker: client.get_historical_gov_contracts_all(ticker=ticker),
-                ),
-                _paginated_request(
-                    "lobbying_historical",
-                    "lobbying",
-                    ticker,
-                    config,
-                    lambda page, ticker=ticker: client.get_historical_lobbying(
-                        ticker=ticker,
-                        page=page,
-                        page_size=config.page_size,
-                    ),
                 ),
                 _single_request(
                     "wall_street_bets_historical",
@@ -901,7 +836,6 @@ def main(config: QuiverDataConfig | None = None) -> int:
     provider_requests_attempted = 0
     provider_request_failures = 0
     fatal_failures = 0
-    delta_page_cap_hit = False
     failed_requested_symbols: set[str] = set()
 
     try:
@@ -928,12 +862,6 @@ def main(config: QuiverDataConfig | None = None) -> int:
                     )
                     mdc.write_warning(message)
                     warnings.append(message)
-                    if (
-                        result.metadata.get("sourceDataset") == _GOV_CONTRACTS_ALL_LIVE_DATASET
-                        and result.metadata.get("deltaStartDate")
-                    ):
-                        delta_page_cap_hit = True
-                        failures.append(f"{message}; scheduled delta window incomplete")
             except QuiverRequestFetchError as exc:
                 provider_request_failures += 1
                 request_fetches.append(dict(exc.metadata))
@@ -998,7 +926,7 @@ def main(config: QuiverDataConfig | None = None) -> int:
         gateway_client.close()
 
     status_decision = resolve_provider_gated_job_run_status(
-        fatal_failure_count=fatal_failures + (1 if delta_page_cap_hit else 0),
+        fatal_failure_count=fatal_failures,
         provider_call_count=provider_requests_attempted,
         retryable_provider_failure_count=provider_request_failures,
         warning_count=len(warnings),
@@ -1055,7 +983,6 @@ def main(config: QuiverDataConfig | None = None) -> int:
         f"provider_calls_attempted={provider_requests_attempted} "
         f"provider_retryable_failures={provider_request_failures} "
         f"fatal_failures={fatal_failures} "
-        f"delta_page_cap_hit={str(delta_page_cap_hit).lower()} "
         f"all_provider_calls_failed={str(status_decision.all_provider_calls_failed).lower()} "
         f"warning_count={status_decision.warning_count} "
         f"job_status={status}"
