@@ -17,9 +17,9 @@ from core.backtest_runtime import (
     _apply_trade_to_position,
     _build_intraday_frames_by_timestamp,
     _build_snapshot_symbol_index,
+    _gate_decision,
     _pending_plan_from_records,
     _prepare_slow_snapshot_frames,
-    _regime_activation_multiplier,
     _snapshot_for_timestamp,
     execute_backtest_run,
     _market_row,
@@ -728,27 +728,8 @@ def test_validate_backtest_submission_rejects_regime_coverage_gaps(monkeypatch: 
 
 
 def test_regime_context_surfaces_primary_regime_and_signals_observationally() -> None:
-    policy = StrategyConfig.model_validate(
-        {
-            "universeConfigName": "large-cap-quality",
-            "rebalance": "weekly",
-            "longOnly": True,
-            "topN": 2,
-            "lookbackWindow": 20,
-            "holdingPeriod": 5,
-            "costModel": "default",
-            "rankingSchemaName": "quality",
-            "intrabarConflictPolicy": "stop_first",
-            "regimePolicy": {
-                "modelName": "default-regime",
-                "mode": "observe_only",
-            },
-            "exits": [],
-        }
-    ).regimePolicy
-
     confirmed = _regime_context_for_session(
-        policy,
+        {"modelName": "default-regime", "modelVersion": 1},
         {
             "active_regimes": ["trending_down", "high_volatility"],
             "signals": [
@@ -766,94 +747,44 @@ def test_regime_context_surfaces_primary_regime_and_signals_observationally() ->
     assert confirmed["halt_flag"] is False
 
 
-def test_regime_activation_gate_multiplier_zeroes_blocked_backtest_targets() -> None:
-    policy = StrategyConfig.model_validate(
-        {
-            "universeConfigName": "large-cap-quality",
-            "rebalance": "weekly",
-            "longOnly": True,
-            "topN": 2,
-            "lookbackWindow": 20,
-            "holdingPeriod": 5,
-            "costModel": "default",
-            "rankingSchemaName": "quality",
-            "intrabarConflictPolicy": "stop_first",
-            "regimePolicy": {
-                "modelName": "default-regime",
-                "modelVersion": 1,
-                "mode": "activation_gate",
-                "activation": {
-                    "allowedRegimes": ["trending_up"],
-                    "blockedRegimes": ["liquidity_stress"],
-                    "honorModelHalt": True,
-                    "blockWhenUnclassified": True,
-                    "inactiveAction": "target_zero",
-                },
-            },
-            "exits": [],
-        }
-    ).regimePolicy
-    policy_events: list[dict[str, object]] = []
+def test_regime_gate_decision_activates_and_blocks_expected_regimes() -> None:
+    gate = {
+        "activeInRegimes": ["trending_up"],
+        "inactiveInRegimes": ["liquidity_stress"],
+    }
 
-    active_multiplier = _regime_activation_multiplier(
-        policy,
+    active_decision = _gate_decision(
+        gate,
         {"active_regimes": ["trending_up"], "halt_flag": False},
-        current_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
-        policy_event_rows=policy_events,
+        model_name="default-regime",
+        model_version=1,
     )
-    blocked_multiplier = _regime_activation_multiplier(
-        policy,
+    blocked_decision = _gate_decision(
+        gate,
         {"active_regimes": ["liquidity_stress"], "halt_flag": False},
-        current_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
-        policy_event_rows=policy_events,
+        model_name="default-regime",
+        model_version=1,
     )
 
-    assert active_multiplier == pytest.approx(1.0)
-    assert blocked_multiplier == pytest.approx(0.0)
-    assert policy_events[0]["reason_code"] == "allowed_regime"
-    assert policy_events[1]["reason_code"] == "blocked_regime"
-    assert policy_events[1]["action"] == "target_zero"
+    assert active_decision["state"] == "active"
+    assert active_decision["reasonCode"] == "allowed_regime"
+    assert active_decision["targetWeightMultiplier"] == pytest.approx(1.0)
+    assert blocked_decision["state"] == "inactive"
+    assert blocked_decision["reasonCode"] == "blocked_regime"
+    assert blocked_decision["targetWeightMultiplier"] == pytest.approx(0.0)
 
 
-def test_regime_activation_gate_blocks_missing_backtest_snapshot() -> None:
-    policy = StrategyConfig.model_validate(
-        {
-            "universeConfigName": "large-cap-quality",
-            "rebalance": "weekly",
-            "longOnly": True,
-            "topN": 2,
-            "lookbackWindow": 20,
-            "holdingPeriod": 5,
-            "costModel": "default",
-            "rankingSchemaName": "quality",
-            "intrabarConflictPolicy": "stop_first",
-            "regimePolicy": {
-                "modelName": "default-regime",
-                "modelVersion": 1,
-                "mode": "activation_gate",
-                "activation": {
-                    "allowedRegimes": ["trending_up"],
-                    "blockedRegimes": [],
-                    "honorModelHalt": True,
-                    "blockWhenUnclassified": True,
-                    "inactiveAction": "target_zero",
-                },
-            },
-            "exits": [],
-        }
-    ).regimePolicy
-    policy_events: list[dict[str, object]] = []
+def test_regime_gate_decision_blocks_missing_backtest_snapshot() -> None:
+    decision = _gate_decision(
+        {"activeInRegimes": ["trending_up"]},
+        None,
+        model_name="default-regime",
+        model_version=1,
+    )
 
-    with pytest.raises(ValueError, match="gold-regime output is missing or incomplete"):
-        _regime_activation_multiplier(
-            policy,
-            None,
-            current_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
-            policy_event_rows=policy_events,
-        )
-
-    assert policy_events[0]["decision"] == "blocked"
-    assert policy_events[0]["reason_code"] == "missing_regime_snapshot"
+    assert decision["state"] == "inactive"
+    assert decision["reasonCode"] == "missing_regime_snapshot"
+    assert decision["targetWeightMultiplier"] == pytest.approx(0.0)
 
 
 def test_strategy_config_rejects_legacy_default_regime_policy() -> None:
@@ -1391,8 +1322,8 @@ def test_execute_backtest_run_publishes_full_results_payload(monkeypatch: pytest
     assert captured["summary"] == captured["completed_summary"]
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
-    assert len(captured["timeseries_rows"]) == 3
-    assert len(captured["rolling_metric_rows"]) == 3
+    assert len(captured["timeseries_rows"]) == 2
+    assert len(captured["rolling_metric_rows"]) == 2
     assert len(captured["trade_rows"]) == 2
     assert len(captured["closed_position_rows"]) == 1
     assert len(captured["selection_trace_rows"]) == 1

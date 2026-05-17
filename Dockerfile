@@ -5,8 +5,8 @@ FROM python:3.14-slim-bookworm@sha256:a3974109d36f164ca70024bc0d0828ac706e4ccda8
 WORKDIR /app
 RUN addgroup --system app && adduser --system --ingroup app app
 
-ARG CONTRACTS_VERSION=3.33.0
-ARG RUNTIME_COMMON_VERSION=3.14.0
+ARG CONTRACTS_VERSION=3.35.0
+ARG RUNTIME_COMMON_VERSION=3.15.0
 
 COPY requirements.lock.txt ./
 RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \
@@ -24,7 +24,8 @@ COPY core/ core/
 COPY massive_provider/ massive_provider/
 COPY monitoring/ monitoring/
 COPY tasks/ tasks/
-RUN pip install --no-cache-dir .
+RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \
+    pip install --no-cache-dir .
 
 USER app
 CMD ["python", "-c", "print('asset-allocation task image: specify a job command (e.g., python -m tasks.market_data.bronze_market_data)')"]

@@ -116,6 +116,10 @@ def test_jobs_dockerfile_does_not_copy_sibling_repos() -> None:
         "RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \\\n"
         "    pip install --no-cache-dir -r requirements.lock.txt"
     ) in text
+    assert (
+        "RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \\\n"
+        "    pip install --no-cache-dir ."
+    ) in text
 
 
 def test_jobs_dockerfile_shared_package_defaults_match_repo_pins() -> None:

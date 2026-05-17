@@ -22,7 +22,7 @@ from asset_allocation_runtime_common.ranking_engine import service as ranking_se
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
 from asset_allocation_runtime_common.domain.regime import (
     DEFAULT_REGIME_MODEL_NAME,
-    RegimePolicy,
+    evaluate_regime_gate,
 )
 from asset_allocation_runtime_common.regime_repository import RegimeRepository
 from asset_allocation_runtime_common.ranking_repository import RankingRepository
@@ -184,14 +184,6 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
-
-
-def _evaluate_regime_activation_gate(policy: RegimePolicy, regime_row: dict[str, Any] | None) -> Any:
-    from asset_allocation_runtime_common.domain.regime import evaluate_regime_activation
-
-    return evaluate_regime_activation(policy, regime_row)
-
-
 def _assert_no_duplicate_snapshot_symbols(
     snapshot: pd.DataFrame,
     *,
@@ -1534,19 +1526,28 @@ def _resolve_regime_revision(
     regime_model_name: str | None = None,
     regime_model_version: int | None = None,
 ) -> tuple[str | None, int | None, dict[str, Any] | None]:
-    policy = strategy_config.regimePolicy
-    if policy is None:
+    source = strategy_config.regimeSource
+    legacy_policy = strategy_config.regimePolicy
+    if source is None and legacy_policy is None:
         return None, None, None
 
-    resolved_name = str(regime_model_name or policy.modelName or DEFAULT_REGIME_MODEL_NAME).strip()
+    resolved_name = str(
+        regime_model_name
+        or getattr(source, "modelName", None)
+        or getattr(legacy_policy, "modelName", None)
+        or DEFAULT_REGIME_MODEL_NAME
+    ).strip()
     if not resolved_name:
         resolved_name = DEFAULT_REGIME_MODEL_NAME
-    mode = str(getattr(policy, "mode", "observe_only") or "observe_only").strip() or "observe_only"
-    if mode not in {"observe_only", "activation_gate"}:
-        raise ValueError(f"Unsupported regimePolicy.mode={mode!r}.")
 
     repo = RegimeRepository(dsn)
-    resolved_version = regime_model_version if regime_model_version is not None else getattr(policy, "modelVersion", None)
+    resolved_version = (
+        regime_model_version
+        if regime_model_version is not None
+        else getattr(source, "modelVersion", None)
+        if source is not None
+        else getattr(legacy_policy, "modelVersion", None)
+    )
     revision = (
         repo.get_regime_model_revision(resolved_name, version=resolved_version)
         if resolved_version is not None
@@ -1747,10 +1748,10 @@ def _load_regime_schedule_map(
 
 
 def _regime_context_for_session(
-    policy: RegimePolicy | None,
+    regime_source: Any,
     regime_row: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    if policy is None or not regime_row:
+    if regime_source is None or not regime_row:
         return {
             "primary_regime_code": None,
             "halt_flag": False,
@@ -1794,44 +1795,25 @@ def _decision_payload(decision: Any) -> dict[str, Any]:
     return {}
 
 
-def _record_regime_activation_decision(
-    policy_event_rows: list[dict[str, Any]],
+def _gate_decision(
+    gate: Any,
+    regime_row: dict[str, Any] | None,
     *,
-    ts: datetime,
-    decision: dict[str, Any],
-) -> None:
-    _record_policy_event(
-        policy_event_rows,
-        ts=ts,
-        scope="strategy",
-        policy_type="regime",
-        decision="blocked" if decision.get("state") == "unknown" else "applied",
-        reason_code=str(decision.get("reasonCode") or "unknown"),
-        observed_value=float(decision.get("targetWeightMultiplier") or 0.0),
-        threshold_value=None,
-        action=str(decision.get("inactiveAction") or "none"),
-        details=decision,
+    model_name: str | None,
+    model_version: int | None,
+) -> dict[str, Any]:
+    return _decision_payload(
+        evaluate_regime_gate(
+            gate,
+            regime_row,
+            model_name=model_name,
+            model_version=model_version,
+        )
     )
 
 
-def _regime_activation_multiplier(
-    policy: RegimePolicy | None,
-    regime_row: dict[str, Any] | None,
-    *,
-    current_ts: datetime,
-    policy_event_rows: list[dict[str, Any]],
-) -> float:
-    if policy is None or str(getattr(policy, "mode", "observe_only") or "observe_only") != "activation_gate":
-        return 1.0
-    decision = _decision_payload(_evaluate_regime_activation_gate(policy, regime_row))
-    _record_regime_activation_decision(policy_event_rows, ts=current_ts, decision=decision)
-    if decision.get("state") == "unknown":
-        raise ValueError(
-            "Regime activation gate could not evaluate because gold-regime output is missing or incomplete."
-        )
-    return float(decision.get("targetWeightMultiplier") if decision.get("targetWeightMultiplier") is not None else 1.0)
-
-
+def _gate_is_active(decision: dict[str, Any]) -> bool:
+    return str(decision.get("state") or "").strip() == "active"
 def _execute_trade(
     *,
     trades: list[dict[str, Any]],
@@ -2164,6 +2146,7 @@ def execute_backtest_run(
     running_peak = cash
     previous_close_by_symbol: dict[str, float] = {}
     last_signal_ts: datetime | None = None
+    first_signal_computed = False
     latest_requested_residual_cash_weight = 0.0
     latest_executed_residual_cash_weight = 0.0
     heartbeat_state: dict[str, Any] = {
@@ -2255,7 +2238,33 @@ def execute_backtest_run(
             price_bar_cache: dict[str, PriceBar] = {}
             _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="bar_loop")
             regime_row = regime_schedule_map.get(session_date)
-            regime_context = _regime_context_for_session(definition.strategy_config.regimePolicy, regime_row)
+            regime_context = _regime_context_for_session(definition.strategy_config.regimeSource, regime_row)
+            ranking_gate_decision = _gate_decision(
+                definition.ranking_schema.regimeGate,
+                regime_row,
+                model_name=definition.regime_model_name,
+                model_version=definition.regime_model_version,
+            )
+            rebalance_gate_decision = _gate_decision(
+                definition.strategy_config.rebalancePolicy.regimeGate
+                if definition.strategy_config.rebalancePolicy is not None
+                else None,
+                regime_row,
+                model_name=definition.regime_model_name,
+                model_version=definition.regime_model_version,
+            )
+            risk_gate_decision = _gate_decision(
+                definition.strategy_config.riskRegimeGate,
+                regime_row,
+                model_name=definition.regime_model_name,
+                model_version=definition.regime_model_version,
+            )
+            exit_gate_decision = _gate_decision(
+                definition.strategy_config.exitRegimeGate,
+                regime_row,
+                model_name=definition.regime_model_name,
+                model_version=definition.regime_model_version,
+            )
             regime_trace_rows.append(
                 {
                     "date": current_ts.isoformat(),
@@ -2277,8 +2286,35 @@ def execute_backtest_run(
                     "halt_reason": regime_context["halt_reason"],
                     "active_regimes": list(regime_context["active_regimes"]),
                     "signals": list(regime_context["signals"]),
+                    "component_gates": {
+                        "ranking": ranking_gate_decision,
+                        "rebalance": rebalance_gate_decision,
+                        "risk": risk_gate_decision,
+                        "exit": exit_gate_decision,
+                    },
                 }
             )
+            if not first_signal_computed:
+                if _gate_is_active(ranking_gate_decision):
+                    initial_ranking = _score_snapshot(
+                        snapshot,
+                        definition=definition,
+                        rebalance_ts=current_ts,
+                        target_weight_multiplier=1.0,
+                    )
+                    initial_ranking_records = initial_ranking.to_dict("records")
+                    selection_trace_rows.extend(initial_ranking_records)
+                    pending_plan = _pending_plan_from_records(
+                        initial_ranking_records,
+                        positions=positions,
+                        snapshot_index=snapshot_index,
+                        equity=cash,
+                        definition=definition,
+                    )
+                else:
+                    pending_plan = None
+                first_signal_computed = True
+                continue
             total_commission = 0.0
             total_slippage = 0.0
             trade_count = 0
@@ -2318,7 +2354,7 @@ def execute_backtest_run(
 
             execution_plan: TargetExecutionPlan | None = None
             target_qty_by_symbol: dict[str, float] = {}
-            if pending_plan is not None:
+            if pending_plan is not None and _gate_is_active(ranking_gate_decision) and _gate_is_active(rebalance_gate_decision):
                 execution_plan = _target_quantities_for_pending_targets(
                     pending_plan,
                     snapshot_index=snapshot_index,
@@ -2506,6 +2542,9 @@ def execute_backtest_run(
                         field_name="ohlc",
                         details={"researchIntegrityMode": research_integrity_mode},
                     )
+                if not _gate_is_active(exit_gate_decision):
+                    previous_close_by_symbol[symbol] = bar.close or previous_close_by_symbol.get(symbol, position.entry_price)
+                    continue
                 evaluation = evaluator.evaluate_bar(definition.strategy_config, position, bar)
                 advanced_position = evaluation.position_state
                 positions[symbol] = advanced_position
@@ -2655,48 +2694,45 @@ def execute_backtest_run(
                 )
             )
             if should_schedule_signal:
-                target_multiplier = _regime_activation_multiplier(
-                    definition.strategy_config.regimePolicy,
-                    regime_row,
-                    current_ts=current_ts,
-                    policy_event_rows=policy_event_rows,
-                )
-                ranking = _score_snapshot(
-                    snapshot,
-                    definition=definition,
-                    rebalance_ts=current_ts,
-                    target_weight_multiplier=target_multiplier,
-                )
-                ranking_records = ranking.to_dict("records")
-                selection_trace_rows.extend(ranking_records)
-                pending_plan = _pending_plan_from_records(
-                    ranking_records,
-                    positions=positions,
-                    snapshot_index=snapshot_index,
-                    equity=close_equity,
-                    definition=definition,
-                )
-                last_signal_ts = current_ts
-                if pending_plan.blocked_holding_period_symbols:
-                    for symbol, preserved_weight in pending_plan.blocked_holding_period_symbols.items():
-                        position = positions.get(symbol)
-                        _record_policy_event(
-                            policy_event_rows,
-                            ts=current_ts,
-                            scope="position",
-                            policy_type="rebalance",
-                            decision="blocked",
-                            reason_code="holding_period_active",
-                            symbol=symbol,
-                            position_id=position.position_id if position is not None else None,
-                            action="hold_position",
-                            requested_target_weight=0.0,
-                            executed_target_weight=preserved_weight,
-                            details={
-                                "barsHeld": int(position.bars_held) if position is not None else None,
-                                "minimumHoldBars": _holding_period_bars(definition),
-                            },
-                        )
+                if _gate_is_active(ranking_gate_decision):
+                    ranking = _score_snapshot(
+                        snapshot,
+                        definition=definition,
+                        rebalance_ts=current_ts,
+                        target_weight_multiplier=1.0,
+                    )
+                    ranking_records = ranking.to_dict("records")
+                    selection_trace_rows.extend(ranking_records)
+                    pending_plan = _pending_plan_from_records(
+                        ranking_records,
+                        positions=positions,
+                        snapshot_index=snapshot_index,
+                        equity=close_equity,
+                        definition=definition,
+                    )
+                    last_signal_ts = current_ts
+                    if pending_plan.blocked_holding_period_symbols:
+                        for symbol, preserved_weight in pending_plan.blocked_holding_period_symbols.items():
+                            position = positions.get(symbol)
+                            _record_policy_event(
+                                policy_event_rows,
+                                ts=current_ts,
+                                scope="position",
+                                policy_type="rebalance",
+                                decision="blocked",
+                                reason_code="holding_period_active",
+                                symbol=symbol,
+                                position_id=position.position_id if position is not None else None,
+                                action="hold_position",
+                                requested_target_weight=0.0,
+                                executed_target_weight=preserved_weight,
+                                details={
+                                    "barsHeld": int(position.bars_held) if position is not None else None,
+                                    "minimumHoldBars": _holding_period_bars(definition),
+                                },
+                            )
+                else:
+                    pending_plan = None
 
     timeseries = pd.DataFrame(timeseries_rows)
     trades = pd.DataFrame(trade_rows)

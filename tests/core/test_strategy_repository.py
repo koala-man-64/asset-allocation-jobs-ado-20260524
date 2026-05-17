@@ -69,6 +69,7 @@ def test_get_strategy_reads_http_detail_and_normalizes_config() -> None:
         "config": {
             "rebalance": "monthly",
             "regimePolicy": {"modelName": "steady"},
+            "regimeSource": {"modelName": "steady", "modelVersion": None},
             "exits": [{"kind": "take_profit", "threshold": 0.2}],
         },
     }
@@ -152,6 +153,7 @@ def test_get_strategy_revision_preserves_pins_and_resolved_snapshots() -> None:
     assert result is not None
     assert result["config"]["rankingSchemaVersion"] == 7
     assert result["config"]["regimePolicy"]["modelVersion"] == 3
+    assert result["config"]["regimeSource"] == {"modelName": "default-regime", "modelVersion": 3}
     strategy_config = StrategyConfig.model_validate(result["config"])
     assert strategy_config.universeConfigVersion == 5
     assert strategy_config.regimePolicy is not None
