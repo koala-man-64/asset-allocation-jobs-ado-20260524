@@ -140,6 +140,7 @@ stages:
               set -euo pipefail
               . "$(Pipeline.Workspace)/jobs-quality-venv/bin/activate"
               python -m ruff check .
+              python scripts/run_quality_gate.py test-backtesting-runtime
               python -m pytest -q
               python scripts/workflows/validate_shared_dependency_compatibility.py
             displayName: Run validation

@@ -38,8 +38,8 @@ def test_sqlalchemy_declared_in_pyproject_runtime_dependencies() -> None:
 
 def test_shared_package_pins_match_regime_activation_contract_set() -> None:
     expected = {
-        "asset-allocation-contracts": "3.29.0",
-        "asset-allocation-runtime-common": "3.13.0",
+        "asset-allocation-contracts": "3.33.0",
+        "asset-allocation-runtime-common": "3.14.0",
     }
 
     for package_name, expected_version in expected.items():

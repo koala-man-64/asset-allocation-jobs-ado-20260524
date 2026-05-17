@@ -12,8 +12,8 @@ System health and the UI must use the API metadata fields, not the job name or m
 - Update this file in every repo PR that changes scope, interfaces, status, or test evidence.
 
 ## Program Status
-- Overall status: Implemented locally; shared jobs package pins resolve from the package index; pending commit, drift gate, control-plane migration rollout, and release choreography
-- QA gate: No-go until control-plane migrations are applied and release choreography is complete. Jobs shared dependency compatibility is green for `asset-allocation-contracts==3.15.2` and `asset-allocation-runtime-common==3.5.7` in a clean Python 3.14 environment.
+- Overall status: Implemented locally for the rebalance remediation v8 lane; dedicated jobs runtime gate is green, but the shared package publish gate is still red because `asset-allocation-contracts==3.33.0` and `asset-allocation-runtime-common==3.14.0` are not yet published to the package index.
+- QA gate: No-go until control-plane migration `0057_backtest_rebalance_read_surface_v8.sql` is applied and the `3.33.0` / `3.14.0` shared package pair is published. Local runtime verification is green; package-index compatibility intentionally fails until release.
 - Program type: Cross-repo coordinated remediation
 - Routing decision: This is a contracts-repo-first change.
 - Repos in scope: `asset-allocation-contracts`, `asset-allocation-control-plane`, `asset-allocation-runtime-common`, `asset-allocation-jobs`
@@ -22,6 +22,10 @@ System health and the UI must use the API metadata fields, not the job name or m
 
 | Workstream | Repo | Status | PR / Branch | Test Evidence | Blockers / Notes |
 | --- | --- | --- | --- | --- | --- |
+| Rebalance target/result v8 contracts | `asset-allocation-contracts` | Implemented locally | `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-contracts` | `python -m pytest -q tests/python/test_contract_models.py` -> `123 passed`; schema/TS artifacts regenerated | Publish `asset-allocation-contracts==3.33.0` before downstream package-index gates can pass |
+| Rebalance v8 persistence | `asset-allocation-runtime-common` | Implemented locally | `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-runtime-common` | `python -m pytest -q tests/python/test_backtest_results.py` -> `1 passed` | Publish `asset-allocation-runtime-common==3.14.0` after contracts `3.33.0` |
+| Rebalance v8 control-plane read surface | `asset-allocation-control-plane` | Implemented locally | `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-control-plane` | `python -m pytest -q tests/api/test_backtests_endpoints.py tests/test_postgres_migrations.py` -> `69 passed`; OpenAPI artifact regenerated | Apply additive migration `0057_backtest_rebalance_read_surface_v8.sql` before rollout |
+| Rebalance cadence/runtime hardening | `asset-allocation-jobs` | Implemented locally | `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-jobs` | `python scripts/run_quality_gate.py test-backtesting-runtime` -> `41 passed`; targeted workflow/pin tests pass except the expected publish gate | `python scripts/workflows/validate_shared_dependency_compatibility.py` fails until `3.33.0` / `3.14.0` are published |
 | Contracts v4 fields | `asset-allocation-contracts` | Implemented locally | Uncommitted workspace | Pending re-run after local v4 edits | Package publication and downstream version adoption still pending |
 | Control-plane readiness endpoint | `asset-allocation-control-plane` | Implemented locally | Uncommitted workspace | `29 passed`, reconcile smoke `1 passed`, targeted `ruff` passed | Uses local response synthesis until published contracts package is consumed |
 | Runtime-common v4 persistence | `asset-allocation-runtime-common` | Implemented locally | Uncommitted workspace | Pending re-run after local v4 edits | Package publication still pending |
@@ -36,6 +40,48 @@ System health and the UI must use the API metadata fields, not the job name or m
 | Research-safe vNext jobs runtime | `asset-allocation-jobs` | Implemented locally | `agent/codex/backtest-runtime-remediation-20260503/asset-allocation-jobs` | `python -m pytest -q` -> `950 passed, 3 skipped`; shared dependency compatibility revalidated on `3.15.2` / `3.5.7` | Remaining blockers are drift gate, control-plane migration rollout, and release choreography |
 
 ## Execution Log
+
+### 2026-05-16
+- Parent work item: `202`
+- Child tracking tasks: `987` contracts release, `988` runtime-common release, `989` control-plane migration/read adoption, `990` jobs runtime hardening/gate repair.
+- Cross-repo order: `asset-allocation-contracts` first, then `asset-allocation-runtime-common`, then `asset-allocation-control-plane`, then `asset-allocation-jobs`.
+- Target release pair: `asset-allocation-contracts==3.33.0` and `asset-allocation-runtime-common==3.14.0`.
+- Trading posture unchanged: `research_only`, `simple_bps`, `not_tca_grade`, `longOnly`.
+- Release status: local source changes and runtime verification are complete, but index-based compatibility is still blocked because the target shared package pair is not published yet.
+
+- Repo: `asset-allocation-contracts`
+- Branch / PR: `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-contracts`
+- Summary: Added additive requested-vs-executed target semantics to backtest trades and policy events, added requested/executed residual cash summary fields, added result links for policy events and data-quality events, bumped schema default/version to `8`, regenerated JSON schema and TypeScript artifacts, and bumped the Python package version to `3.33.0`.
+- Test evidence:
+  - `python python/scripts/export_schemas.py` -> passed
+  - `python -m pytest -q tests/python/test_contract_models.py` -> `123 passed`
+- Blockers: publish `asset-allocation-contracts==3.33.0`.
+
+- Repo: `asset-allocation-runtime-common`
+- Branch / PR: `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-runtime-common`
+- Summary: Bumped `BACKTEST_RESULTS_SCHEMA_VERSION` to `8`, persisted requested/executed target fields in trade/policy rows, persisted requested/executed residual cash summary fields, and bumped the package version to `3.14.0` with dependency `asset-allocation-contracts==3.33.0`.
+- Test evidence:
+  - `python -m pytest -q tests/python/test_backtest_results.py` -> `1 passed`
+- Blockers: publish after contracts `3.33.0`.
+
+- Repo: `asset-allocation-control-plane`
+- Branch / PR: `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-control-plane`
+- Summary: Added migration `0057_backtest_rebalance_read_surface_v8.sql`, extended backtest summary/trade/policy-event reads, added `GET /api/backtests/{run_id}/data-quality-events`, extended result links to policy/data-quality routes, aligned fallback shared-contract compatibility models, updated dependency pins to `3.33.0` / `3.14.0`, and regenerated `api/contracts/control-plane.openapi.json`.
+- Test evidence:
+  - `python scripts/automation/export_contract_artifacts.py` -> passed
+  - `python -m pytest -q tests/api/test_backtests_endpoints.py tests/test_postgres_migrations.py` -> `69 passed`
+- Blockers: apply migration `0057_backtest_rebalance_read_surface_v8.sql` before rollout and consume published shared packages.
+
+- Repo: `asset-allocation-jobs`
+- Branch / PR: `agent/codex/AB202-backtesting-rebalance-20260516/asset-allocation-jobs`
+- Summary: Lazy-loaded regime activation imports, enforced rebalance cadence by session frequency, enforced holding-period preservation across dropped names and partial resizes, reserved two-sided transaction costs before target quantity finalization, rejected negative target weights/notionals before cash mutation, strict-failed duplicate same-bar snapshot symbols, added frame-load heartbeat phases, surfaced requested/executed residual cash and target-weight telemetry, updated the dedicated CI/runtime gate, hardened active-environment shared dependency validation, and aligned jobs pins/docs to `3.33.0` / `3.14.0`.
+- Test evidence:
+  - `python -m pytest -q tests/test_workflow_scripts.py tests/test_azure_quality_pipeline.py tests/tools/test_python_runtime_dependency_manifests.py tests/tasks/test_backtesting_worker.py` -> `92 passed`
+  - `python -m pytest -q tests/core/test_backtest_runtime.py tests/tasks/test_backtesting_worker.py` -> `41 passed`
+  - `python scripts/run_quality_gate.py test-backtesting-runtime` -> `41 passed`
+  - `python -m pytest -q tests/test_multirepo_dependency_contract.py::test_project_dependency_pins_resolve_from_configured_package_index` -> failed as expected because `asset-allocation-contracts==3.33.0` is not yet published
+  - `python scripts/workflows/validate_shared_dependency_compatibility.py` -> failed as expected until `asset-allocation-contracts==3.33.0` and `asset-allocation-runtime-common==3.14.0` are published
+- Blockers: shared package publish gate is the remaining red check in this repo.
 
 ### 2026-05-03
 - Cross-repo order: `asset-allocation-contracts` v7 contract first, then `asset-allocation-runtime-common` persistence, then `asset-allocation-control-plane` migration/read adoption, then `asset-allocation-jobs` runtime and pin adoption.

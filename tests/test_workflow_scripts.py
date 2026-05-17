@@ -138,6 +138,10 @@ def test_validate_repo_shared_dependency_compatibility_uses_pyproject_pins(
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module.importlib.metadata, "version", lambda package_name: {
+        "asset-allocation-contracts": CURRENT_CONTRACTS_VERSION,
+        "asset-allocation-runtime-common": CURRENT_RUNTIME_COMMON_VERSION,
+    }[package_name])
 
     versions = module.validate_repo_shared_dependency_compatibility(repo_root=tmp_path, python_exe="/python")
 
@@ -154,6 +158,46 @@ def test_validate_repo_shared_dependency_compatibility_uses_pyproject_pins(
             f"asset-allocation-runtime-common=={CURRENT_RUNTIME_COMMON_VERSION}",
         ]
     ]
+
+
+def test_validate_repo_shared_dependency_compatibility_fails_when_active_versions_drift(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    module = load_module(
+        "scripts/workflows/validate_shared_dependency_compatibility.py",
+        "validate_shared_dependency_compatibility",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        "\n".join(
+            [
+                "[project]",
+                (
+                    "dependencies = ["
+                    f'"asset-allocation-contracts=={CURRENT_CONTRACTS_VERSION}", '
+                    f'"asset-allocation-runtime-common=={CURRENT_RUNTIME_COMMON_VERSION}"'
+                    "]"
+                ),
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_run(command, check, text, capture_output):
+        return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    def fake_version(package_name: str) -> str:
+        versions = {
+            "asset-allocation-contracts": CURRENT_CONTRACTS_VERSION,
+            "asset-allocation-runtime-common": "0.0.0",
+        }
+        return versions[package_name]
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module.importlib.metadata, "version", fake_version)
+
+    with pytest.raises(SystemExit, match="Active shared package versions differ from repo pins"):
+        module.validate_repo_shared_dependency_compatibility(repo_root=tmp_path, python_exe="/python")
 
 
 def test_validate_shared_dependency_compatibility_surfaces_resolver_failure() -> None:

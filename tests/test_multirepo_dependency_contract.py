@@ -103,7 +103,7 @@ def test_runtime_common_backtest_persistence_contract_accepts_v7_data_quality_su
     signature = inspect.signature(backtest_results.persist_backtest_results)
 
     assert "data_quality_event_rows" in signature.parameters
-    assert backtest_results.BACKTEST_RESULTS_SCHEMA_VERSION == 7
+    assert backtest_results.BACKTEST_RESULTS_SCHEMA_VERSION == 8
 
 
 def test_jobs_dockerfile_does_not_copy_sibling_repos() -> None:
@@ -136,6 +136,7 @@ def test_quality_and_release_workflows_do_not_checkout_sibling_repos() -> None:
     release = (repo_root() / "azure-pipelines" / "release.yml").read_text(encoding="utf-8")
     for text in (quality, release):
         assert "scripts/workflows/install_jobs_dependencies.py" in text
+    assert "python scripts/run_quality_gate.py test-backtesting-runtime" in quality
     assert "python scripts/workflows/validate_shared_dependency_compatibility.py" in quality
     assert "scripts/workflows/resolve_shared_versions.py" in release
     assert "CONTRACTS_VERSION: $(contracts_version)" in release

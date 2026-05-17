@@ -23,7 +23,6 @@ from asset_allocation_runtime_common.ranking_engine.contracts import RankingSche
 from asset_allocation_runtime_common.domain.regime import (
     DEFAULT_REGIME_MODEL_NAME,
     RegimePolicy,
-    evaluate_regime_activation,
 )
 from asset_allocation_runtime_common.regime_repository import RegimeRepository
 from asset_allocation_runtime_common.ranking_repository import RankingRepository
@@ -64,6 +63,26 @@ class BacktestDataQualityError(RuntimeError):
 class RebalanceTarget:
     target_weight: float
     target_notional: float | None = None
+    target_quantity: float | None = None
+
+
+@dataclass(frozen=True)
+class PendingRebalancePlan:
+    targets: dict[str, RebalanceTarget]
+    requested_weights: dict[str, float]
+    requested_residual_cash_weight: float = 0.0
+    residual_reason_code: str | None = None
+    blocked_holding_period_symbols: dict[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class TargetExecutionPlan:
+    target_quantities: dict[str, float]
+    requested_weights: dict[str, float]
+    executed_weights: dict[str, float]
+    requested_residual_cash_weight: float
+    executed_residual_cash_weight: float
+    residual_reason_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +184,44 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _evaluate_regime_activation_gate(policy: RegimePolicy, regime_row: dict[str, Any] | None) -> Any:
+    from asset_allocation_runtime_common.domain.regime import evaluate_regime_activation
+
+    return evaluate_regime_activation(policy, regime_row)
+
+
+def _assert_no_duplicate_snapshot_symbols(
+    snapshot: pd.DataFrame,
+    *,
+    run_id: str,
+    bar_ts: datetime,
+    research_integrity_mode: str,
+    data_quality_event_rows: list[dict[str, Any]],
+) -> None:
+    if not _strict_research_integrity(research_integrity_mode):
+        return
+    if snapshot.empty or "symbol" not in snapshot.columns:
+        return
+    normalized = snapshot["symbol"].astype(str).str.strip().str.upper()
+    normalized = normalized[normalized != ""]
+    duplicate_symbols = sorted({symbol for symbol in normalized[normalized.duplicated(keep=False)].tolist() if symbol})
+    if not duplicate_symbols:
+        return
+    _fail_strict_data_quality(
+        data_quality_event_rows,
+        run_id=run_id,
+        bar_ts=bar_ts,
+        table_name="snapshot",
+        symbol=duplicate_symbols[0],
+        field_name="symbol",
+        reason_code="duplicate_symbol_rows_same_bar",
+        details={
+            "researchIntegrityMode": research_integrity_mode,
+            "duplicateSymbols": duplicate_symbols,
+        },
+    )
 
 
 def _session_bounds(ts: datetime) -> tuple[datetime, datetime]:
@@ -478,7 +535,7 @@ def _prepare_snapshot_frame(frame: pd.DataFrame) -> pd.DataFrame:
     prepared = frame.drop(columns=["as_of"], errors="ignore")
     if "symbol" not in prepared.columns:
         return prepared.reset_index(drop=True)
-    return prepared.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
+    return prepared.reset_index(drop=True)
 
 
 def _build_intraday_frames_by_timestamp(
@@ -549,8 +606,7 @@ def _merge_snapshot_frames(ts: pd.Timestamp, frames: list[pd.DataFrame]) -> pd.D
     if merged is None:
         return pd.DataFrame(columns=["date", "symbol"])
     merged["date"] = ts
-    merged = merged.drop_duplicates(subset=["symbol"]).reset_index(drop=True)
-    return merged
+    return merged.reset_index(drop=True)
 
 
 def _resolve_strategy_universe(
@@ -790,7 +846,75 @@ def _target_size_for_selection(
     return 0.0, target_notional
 
 
-def _pending_targets_from_records(records: Iterable[dict[str, Any]]) -> dict[str, RebalanceTarget]:
+def _position_weight_map(
+    positions: dict[str, PositionState],
+    *,
+    snapshot_index: dict[str, pd.Series],
+    equity: float,
+) -> dict[str, float]:
+    if equity <= 1e-9:
+        return {}
+    weights: dict[str, float] = {}
+    for symbol, position in positions.items():
+        row = _market_row(snapshot_index, symbol)
+        if row is None:
+            continue
+        close_price = _maybe_float(row.get(f"{_PRICE_TABLE}__close")) or _maybe_float(row.get(f"{_PRICE_TABLE}__open"))
+        if close_price is None or close_price <= 0:
+            continue
+        weights[symbol] = float(position.quantity * close_price / equity)
+    return weights
+
+
+def _holding_period_bars(definition: ResolvedBacktestDefinition) -> int:
+    return max(int(definition.strategy_config.holdingPeriod or 0), 0)
+
+
+def _rebalance_frequency(value: str | None) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in {"", "monthly"}:
+        return "monthly"
+    if raw in {"daily", "day", "1d", "d"}:
+        return "daily"
+    if raw in {"weekly", "week", "1wk", "1w", "w"}:
+        return "weekly"
+    if raw in {"monthly", "month", "1mo", "mo"}:
+        return "monthly"
+    if raw in {"quarterly", "quarter", "1q", "q"}:
+        return "quarterly"
+    return raw
+
+
+def _session_is_cadence_eligible(
+    *,
+    frequency: str,
+    session_ts: datetime,
+    last_signal_ts: datetime | None,
+) -> bool:
+    if frequency == "every_bar":
+        return True
+    if last_signal_ts is None:
+        return True
+    if frequency == "daily":
+        return session_ts.date() != last_signal_ts.date()
+    if frequency == "weekly":
+        return session_ts.isocalendar()[:2] != last_signal_ts.isocalendar()[:2]
+    if frequency == "monthly":
+        return (session_ts.year, session_ts.month) != (last_signal_ts.year, last_signal_ts.month)
+    if frequency == "quarterly":
+        return (session_ts.year, (session_ts.month - 1) // 3) != (last_signal_ts.year, (last_signal_ts.month - 1) // 3)
+    return False
+
+
+def _pending_plan_from_records(
+    records: Iterable[dict[str, Any]],
+    *,
+    positions: dict[str, PositionState],
+    snapshot_index: dict[str, pd.Series],
+    equity: float,
+    definition: ResolvedBacktestDefinition,
+) -> PendingRebalancePlan:
+    requested_weights: dict[str, float] = {}
     targets: dict[str, RebalanceTarget] = {}
     for row in records:
         if not bool(row.get("selected")):
@@ -798,11 +922,63 @@ def _pending_targets_from_records(records: Iterable[dict[str, Any]]) -> dict[str
         symbol = str(row.get("symbol") or "").strip().upper()
         if not symbol:
             continue
+        requested_weight = max(0.0, float(row.get("target_weight") or 0.0))
+        requested_weights[symbol] = requested_weight
         targets[symbol] = RebalanceTarget(
-            target_weight=float(row.get("target_weight") or 0.0),
+            target_weight=requested_weight,
             target_notional=_maybe_float(row.get("target_notional")),
         )
-    return targets
+
+    current_weights = _position_weight_map(positions, snapshot_index=snapshot_index, equity=equity)
+    locked_symbols: list[str] = []
+    locked_weights: dict[str, float] = {}
+    residual_reason_code: str | None = None
+    minimum_hold_bars = _holding_period_bars(definition)
+    if minimum_hold_bars > 0:
+        for symbol, position in positions.items():
+            if symbol in targets:
+                continue
+            if int(position.bars_held) >= minimum_hold_bars:
+                continue
+            locked_symbols.append(symbol)
+            locked_weight = float(current_weights.get(symbol, 0.0))
+            locked_weights[symbol] = locked_weight
+            requested_weights[symbol] = locked_weight
+            targets[symbol] = RebalanceTarget(
+                target_weight=locked_weight,
+                target_quantity=float(position.quantity),
+            )
+
+    locked_weight = sum(current_weights.get(symbol, 0.0) for symbol in locked_symbols)
+    if locked_weight > 0.0:
+        available_weight = max(0.0, 1.0 - locked_weight)
+        selected_symbols = [symbol for symbol in list(requested_weights) if symbol not in locked_symbols]
+        selected_weight_total = sum(requested_weights[symbol] for symbol in selected_symbols)
+        if selected_weight_total > available_weight + 1e-9 and selected_weight_total > 0.0:
+            scale = available_weight / selected_weight_total
+            for symbol in selected_symbols:
+                scaled_weight = requested_weights[symbol] * scale
+                requested_weights[symbol] = scaled_weight
+                target = targets[symbol]
+                targets[symbol] = RebalanceTarget(
+                    target_weight=scaled_weight,
+                    target_notional=(
+                        float(target.target_notional) * scale if target.target_notional is not None else None
+                    ),
+                    target_quantity=target.target_quantity,
+                )
+            residual_reason_code = "holding_period_active"
+
+    requested_residual_cash_weight = max(0.0, 1.0 - sum(requested_weights.values()))
+    if residual_reason_code is None and requested_residual_cash_weight > 1e-9:
+        residual_reason_code = "insufficient_selected_names"
+    return PendingRebalancePlan(
+        targets=targets,
+        requested_weights=requested_weights,
+        requested_residual_cash_weight=requested_residual_cash_weight,
+        residual_reason_code=residual_reason_code,
+        blocked_holding_period_symbols=locked_weights or None,
+    )
 
 
 def _apply_position_size_cap(
@@ -944,6 +1120,10 @@ def _record_policy_event(
     observed_value: float | None = None,
     threshold_value: float | None = None,
     action: str | None = None,
+    requested_target_weight: float | None = None,
+    executed_target_weight: float | None = None,
+    requested_residual_cash_weight: float | None = None,
+    executed_residual_cash_weight: float | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
     policy_event_rows.append(
@@ -960,16 +1140,21 @@ def _record_policy_event(
             "observed_value": observed_value,
             "threshold_value": threshold_value,
             "action": action,
+            "requested_target_weight": requested_target_weight,
+            "executed_target_weight": executed_target_weight,
+            "requested_residual_cash_weight": requested_residual_cash_weight,
+            "executed_residual_cash_weight": executed_residual_cash_weight,
             "details": details or {},
         }
     )
 
 
 def _target_quantities_for_pending_targets(
-    pending_targets: dict[str, RebalanceTarget],
+    pending_plan: PendingRebalancePlan,
     *,
     snapshot_index: dict[str, pd.Series],
     market_equity_open: float,
+    positions: dict[str, PositionState],
     definition: ResolvedBacktestDefinition,
     run_id: str,
     bar_ts: datetime,
@@ -977,11 +1162,22 @@ def _target_quantities_for_pending_targets(
     data_quality_event_rows: list[dict[str, Any]],
     commission_bps: float,
     slippage_bps: float,
-) -> dict[str, float]:
+) -> TargetExecutionPlan:
     target_notional_by_symbol: dict[str, float] = {}
     open_prices: dict[str, float] = {}
     strict_mode = _strict_research_integrity(research_integrity_mode)
-    for symbol, target in pending_targets.items():
+    current_notional_by_symbol: dict[str, float] = {}
+
+    for symbol, position in positions.items():
+        row = _market_row(snapshot_index, symbol)
+        if row is None:
+            continue
+        open_price = _maybe_float(row.get(f"{_PRICE_TABLE}__open")) or _maybe_float(row.get(f"{_PRICE_TABLE}__close"))
+        if open_price is None or open_price <= 0:
+            continue
+        current_notional_by_symbol[symbol] = float(position.quantity * open_price)
+
+    for symbol, target in pending_plan.targets.items():
         row = _market_row(snapshot_index, symbol)
         if row is None:
             if strict_mode:
@@ -1010,16 +1206,28 @@ def _target_quantities_for_pending_targets(
                     details={"researchIntegrityMode": research_integrity_mode},
                 )
             continue
-        target_notional = (
-            float(target.target_notional)
-            if target.target_notional is not None
-            else market_equity_open * float(target.target_weight)
-        )
-        target_notional_by_symbol[symbol] = _apply_position_size_cap(
-            target_notional,
-            market_equity_open=market_equity_open,
-            definition=definition,
-        )
+        if target.target_weight < -1e-9:
+            raise ValueError(f"Negative target weight is not supported for long-only backtests: {symbol}")
+        if target.target_notional is not None and float(target.target_notional) < -1e-9:
+            raise ValueError(f"Negative target notional is not supported for long-only backtests: {symbol}")
+        if target.target_quantity is not None and float(target.target_quantity) < -1e-9:
+            raise ValueError(f"Negative target quantity is not supported for long-only backtests: {symbol}")
+
+        if target.target_quantity is not None:
+            target_notional = float(target.target_quantity) * open_price
+        elif target.target_notional is not None:
+            target_notional = _apply_position_size_cap(
+                float(target.target_notional),
+                market_equity_open=market_equity_open,
+                definition=definition,
+            )
+        else:
+            target_notional = _apply_position_size_cap(
+                market_equity_open * float(target.target_weight),
+                market_equity_open=market_equity_open,
+                definition=definition,
+            )
+        target_notional_by_symbol[symbol] = target_notional
         open_prices[symbol] = open_price
 
     total_target_notional = sum(target_notional_by_symbol.values())
@@ -1027,17 +1235,67 @@ def _target_quantities_for_pending_targets(
         raise ValueError("Long-only position policy target exposure exceeds available strategy capital.")
 
     cost_rate = max(0.0, float(commission_bps + slippage_bps) / 10000.0)
-    cost_adjusted_capital = market_equity_open / (1.0 + cost_rate) if cost_rate > 0 else market_equity_open
-    if total_target_notional > cost_adjusted_capital + 1e-6 and total_target_notional > 0:
-        scale = cost_adjusted_capital / total_target_notional
-        target_notional_by_symbol = {
-            symbol: target_notional * scale for symbol, target_notional in target_notional_by_symbol.items()
-        }
-
-    return {
-        symbol: target_notional / open_prices[symbol]
-        for symbol, target_notional in target_notional_by_symbol.items()
+    exact_quantity_symbols = {
+        symbol for symbol, target in pending_plan.targets.items() if target.target_quantity is not None and symbol in target_notional_by_symbol
     }
+    adjustable_symbols = [symbol for symbol in target_notional_by_symbol if symbol not in exact_quantity_symbols]
+    adjustable_target_notional_total = sum(target_notional_by_symbol[symbol] for symbol in adjustable_symbols)
+
+    def _scaled_targets(scale: float) -> dict[str, float]:
+        scaled = dict(target_notional_by_symbol)
+        for symbol in adjustable_symbols:
+            scaled[symbol] = target_notional_by_symbol[symbol] * scale
+        return scaled
+
+    def _final_cash(target_notionals: dict[str, float]) -> float:
+        turnover_notional = 0.0
+        all_symbols = set(target_notionals) | set(current_notional_by_symbol)
+        for symbol in all_symbols:
+            turnover_notional += abs(target_notionals.get(symbol, 0.0) - current_notional_by_symbol.get(symbol, 0.0))
+        return market_equity_open - sum(target_notionals.values()) - (turnover_notional * cost_rate)
+
+    execution_scale = 1.0
+    executed_target_notional_by_symbol = dict(target_notional_by_symbol)
+    if cost_rate > 0.0 and adjustable_target_notional_total > 0.0:
+        if _final_cash(executed_target_notional_by_symbol) < -1e-9:
+            low = 0.0
+            high = 1.0
+            for _ in range(60):
+                execution_scale = (low + high) / 2.0
+                candidate = _scaled_targets(execution_scale)
+                if _final_cash(candidate) >= -1e-9:
+                    low = execution_scale
+                    executed_target_notional_by_symbol = candidate
+                else:
+                    high = execution_scale
+            execution_scale = low
+    elif _final_cash(executed_target_notional_by_symbol) < -1e-9:
+        raise ValueError("Fixed rebalance targets exceed available capital after transaction costs.")
+
+    executed_weights = {
+        symbol: (target_notional / market_equity_open) if market_equity_open > 1e-9 else 0.0
+        for symbol, target_notional in executed_target_notional_by_symbol.items()
+    }
+    executed_residual_cash_weight = max(0.0, 1.0 - sum(executed_weights.values()))
+    residual_reason_code = pending_plan.residual_reason_code
+    if residual_reason_code is None and execution_scale < 1.0 - 1e-9:
+        residual_reason_code = "cost_reserve_applied"
+
+    return TargetExecutionPlan(
+        target_quantities={
+            symbol: (
+                float(pending_plan.targets[symbol].target_quantity)
+                if pending_plan.targets[symbol].target_quantity is not None
+                else target_notional / open_prices[symbol]
+            )
+            for symbol, target_notional in executed_target_notional_by_symbol.items()
+        },
+        requested_weights=dict(pending_plan.requested_weights),
+        executed_weights=executed_weights,
+        requested_residual_cash_weight=float(pending_plan.requested_residual_cash_weight),
+        executed_residual_cash_weight=float(executed_residual_cash_weight),
+        residual_reason_code=residual_reason_code,
+    )
 
 
 def _apply_rebalance_target(
@@ -1565,7 +1823,7 @@ def _regime_activation_multiplier(
 ) -> float:
     if policy is None or str(getattr(policy, "mode", "observe_only") or "observe_only") != "activation_gate":
         return 1.0
-    decision = _decision_payload(evaluate_regime_activation(policy, regime_row))
+    decision = _decision_payload(_evaluate_regime_activation_gate(policy, regime_row))
     _record_regime_activation_decision(policy_event_rows, ts=current_ts, decision=decision)
     if decision.get("state") == "unknown":
         raise ValueError(
@@ -1586,6 +1844,8 @@ def _execute_trade(
     slippage_bps: float,
     position_id: str | None,
     trade_role: str | None,
+    requested_target_weight: float | None = None,
+    executed_target_weight: float | None = None,
 ) -> tuple[float, float, float]:
     if math.isclose(quantity_delta, 0.0, abs_tol=1e-12):
         return cash, 0.0, 0.0
@@ -1606,6 +1866,8 @@ def _execute_trade(
             "cash_after": float(cash_after),
             "position_id": position_id,
             "trade_role": trade_role,
+            "requested_target_weight": requested_target_weight,
+            "executed_target_weight": executed_target_weight,
         }
     )
     return cash_after, commission, slippage
@@ -1873,6 +2135,7 @@ def execute_backtest_run(
     grouped_schedule: dict[date, list[datetime]] = defaultdict(list)
     for ts in schedule:
         grouped_schedule[ts.date()].append(ts)
+    grouped_schedule_items = list(grouped_schedule.items())
     regime_schedule_map = _load_regime_schedule_map(dsn, definition=definition, schedule=schedule)
     _log_stage_timing(
         "schedule_materialized",
@@ -1884,10 +2147,11 @@ def execute_backtest_run(
 
     evaluator = ExitRuleEvaluator()
     commission_bps, slippage_bps = _costs_from_raw_config(definition.strategy_config_raw)
+    rebalance_frequency = _rebalance_frequency(definition.strategy_config.rebalance)
     cash = float(definition.strategy_config_raw.get("initialCash") or 100000.0)
     gross_cash = float(cash)
     positions: dict[str, PositionState] = {}
-    pending_targets: dict[str, RebalanceTarget] = {}
+    pending_plan: PendingRebalancePlan | None = None
     selection_trace_rows: list[dict[str, Any]] = []
     regime_trace_rows: list[dict[str, Any]] = []
     policy_event_rows: list[dict[str, Any]] = []
@@ -1899,7 +2163,9 @@ def execute_backtest_run(
     initial_equity = cash
     running_peak = cash
     previous_close_by_symbol: dict[str, float] = {}
-    first_signal_computed = False
+    last_signal_ts: datetime | None = None
+    latest_requested_residual_cash_weight = 0.0
+    latest_executed_residual_cash_weight = 0.0
     heartbeat_state: dict[str, Any] = {
         "interval_seconds": _heartbeat_interval_seconds(),
         "last_heartbeat_at": None,
@@ -1907,9 +2173,10 @@ def execute_backtest_run(
 
     _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="run_initialized", force=True)
 
-    for session_date, session_schedule in grouped_schedule.items():
+    for session_offset, (session_date, session_schedule) in enumerate(grouped_schedule_items):
         session_start, session_end = _session_bounds(session_schedule[0])
         session_started_at = monotonic_time.monotonic()
+        _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="session_frame_load_start")
         intraday_frames = _load_intraday_session_frames(
             dsn,
             table_specs=table_specs,
@@ -1918,6 +2185,7 @@ def execute_backtest_run(
             session_end=session_end,
             bar_size=bar_size,
         )
+        _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="session_intraday_loaded")
         stable_slow_required, dynamic_slow_required = _split_slow_required_columns(
             table_specs,
             required_columns,
@@ -1931,6 +2199,7 @@ def execute_backtest_run(
             bar_size=bar_size,
             research_integrity_mode=research_integrity_mode,
         )
+        _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="session_slow_frames_loaded")
         intraday_frames_by_ts = _build_intraday_frames_by_timestamp(intraday_frames)
         prepared_stable_slow_frames = _prepare_slow_snapshot_frames(stable_slow_frames)
         dynamic_slow_snapshot_cache: dict[pd.Timestamp, list[pd.DataFrame]] = {}
@@ -1976,6 +2245,13 @@ def execute_backtest_run(
 
         for index, current_ts in enumerate(session_schedule):
             snapshot, snapshot_index = _session_snapshot_context(current_ts)
+            _assert_no_duplicate_snapshot_symbols(
+                snapshot,
+                run_id=run_id,
+                bar_ts=current_ts,
+                research_integrity_mode=research_integrity_mode,
+                data_quality_event_rows=data_quality_event_rows,
+            )
             price_bar_cache: dict[str, PriceBar] = {}
             _maybe_update_heartbeat(repo, run_id=run_id, state=heartbeat_state, phase="bar_loop")
             regime_row = regime_schedule_map.get(session_date)
@@ -2003,25 +2279,6 @@ def execute_backtest_run(
                     "signals": list(regime_context["signals"]),
                 }
             )
-            if not first_signal_computed:
-                target_multiplier = _regime_activation_multiplier(
-                    definition.strategy_config.regimePolicy,
-                    regime_row,
-                    current_ts=current_ts,
-                    policy_event_rows=policy_event_rows,
-                )
-                initial_ranking = _score_snapshot(
-                    snapshot,
-                    definition=definition,
-                    rebalance_ts=current_ts,
-                    target_weight_multiplier=target_multiplier,
-                )
-                initial_ranking_records = initial_ranking.to_dict("records")
-                selection_trace_rows.extend(initial_ranking_records)
-                pending_targets = _pending_targets_from_records(initial_ranking_records)
-                first_signal_computed = True
-                continue
-
             total_commission = 0.0
             total_slippage = 0.0
             trade_count = 0
@@ -2059,12 +2316,14 @@ def execute_backtest_run(
                     open_price = position.entry_price
                 market_equity_open += position.quantity * open_price
 
+            execution_plan: TargetExecutionPlan | None = None
             target_qty_by_symbol: dict[str, float] = {}
-            if pending_targets:
-                target_qty_by_symbol = _target_quantities_for_pending_targets(
-                    pending_targets,
+            if pending_plan is not None:
+                execution_plan = _target_quantities_for_pending_targets(
+                    pending_plan,
                     snapshot_index=snapshot_index,
                     market_equity_open=market_equity_open,
+                    positions=positions,
                     definition=definition,
                     run_id=run_id,
                     bar_ts=current_ts,
@@ -2073,9 +2332,32 @@ def execute_backtest_run(
                     commission_bps=commission_bps,
                     slippage_bps=slippage_bps,
                 )
+                target_qty_by_symbol = execution_plan.target_quantities
+                latest_requested_residual_cash_weight = execution_plan.requested_residual_cash_weight
+                latest_executed_residual_cash_weight = execution_plan.executed_residual_cash_weight
+                if execution_plan.residual_reason_code is not None and (
+                    execution_plan.requested_residual_cash_weight > 1e-9
+                    or execution_plan.executed_residual_cash_weight > 1e-9
+                ):
+                    _record_policy_event(
+                        policy_event_rows,
+                        ts=current_ts,
+                        scope="portfolio",
+                        policy_type="rebalance",
+                        decision="applied",
+                        reason_code=execution_plan.residual_reason_code,
+                        action="reserve_cash",
+                        observed_value=execution_plan.executed_residual_cash_weight,
+                        requested_residual_cash_weight=execution_plan.requested_residual_cash_weight,
+                        executed_residual_cash_weight=execution_plan.executed_residual_cash_weight,
+                        details={
+                            "requestedResidualCashWeight": execution_plan.requested_residual_cash_weight,
+                            "executedResidualCashWeight": execution_plan.executed_residual_cash_weight,
+                        },
+                    )
 
             all_symbols = sorted(set(positions.keys()) | set(target_qty_by_symbol.keys()))
-            planned_trades: list[tuple[str, float, float, float, str | None, str]] = []
+            planned_trades: list[tuple[str, float, float, float, str | None, str, float | None, float | None]] = []
             for symbol in all_symbols:
                 row = _market_row(snapshot_index, symbol)
                 if row is None:
@@ -2115,9 +2397,26 @@ def execute_backtest_run(
                 existing_position = positions.get(symbol)
                 position_id = existing_position.position_id if existing_position is not None else _new_position_id()
                 trade_role = _trade_role_for_target(current_quantity=float(current_qty), target_quantity=float(target_qty))
-                planned_trades.append((symbol, float(delta_qty), float(open_price), float(target_qty), position_id, trade_role))
+                requested_target_weight = (
+                    execution_plan.requested_weights.get(symbol, 0.0) if execution_plan is not None else None
+                )
+                executed_target_weight = (
+                    execution_plan.executed_weights.get(symbol, 0.0) if execution_plan is not None else None
+                )
+                planned_trades.append(
+                    (
+                        symbol,
+                        float(delta_qty),
+                        float(open_price),
+                        float(target_qty),
+                        position_id,
+                        trade_role,
+                        requested_target_weight,
+                        executed_target_weight,
+                    )
+                )
 
-            for symbol, delta_qty, open_price, target_qty, position_id, trade_role in sorted(
+            for symbol, delta_qty, open_price, target_qty, position_id, trade_role, requested_target_weight, executed_target_weight in sorted(
                 planned_trades,
                 key=lambda item: (item[1] > 0.0, item[0]),
             ):
@@ -2133,6 +2432,8 @@ def execute_backtest_run(
                     slippage_bps=slippage_bps,
                     position_id=position_id,
                     trade_role=trade_role,
+                    requested_target_weight=requested_target_weight,
+                    executed_target_weight=executed_target_weight,
                 )
                 if strict_research_integrity and cash < -1e-6:
                     _fail_strict_data_quality(
@@ -2171,7 +2472,7 @@ def execute_backtest_run(
                 else:
                     positions[symbol] = updated_position
 
-            pending_targets = {}
+            pending_plan = None
 
             for symbol, position in list(positions.items()):
                 row = _market_row(snapshot_index, symbol)
@@ -2336,7 +2637,24 @@ def execute_backtest_run(
                     details={"researchIntegrityMode": research_integrity_mode, "portfolio_value": close_equity},
                 )
 
-            if index < len(session_schedule) - 1:
+            has_next_bar = not (
+                session_offset == len(grouped_schedule_items) - 1 and index == len(session_schedule) - 1
+            )
+            should_schedule_signal = (
+                has_next_bar
+                and (
+                    rebalance_frequency == "every_bar"
+                    or (
+                        index == 0
+                        and _session_is_cadence_eligible(
+                            frequency=rebalance_frequency,
+                            session_ts=current_ts,
+                            last_signal_ts=last_signal_ts,
+                        )
+                    )
+                )
+            )
+            if should_schedule_signal:
                 target_multiplier = _regime_activation_multiplier(
                     definition.strategy_config.regimePolicy,
                     regime_row,
@@ -2351,7 +2669,34 @@ def execute_backtest_run(
                 )
                 ranking_records = ranking.to_dict("records")
                 selection_trace_rows.extend(ranking_records)
-                pending_targets = _pending_targets_from_records(ranking_records)
+                pending_plan = _pending_plan_from_records(
+                    ranking_records,
+                    positions=positions,
+                    snapshot_index=snapshot_index,
+                    equity=close_equity,
+                    definition=definition,
+                )
+                last_signal_ts = current_ts
+                if pending_plan.blocked_holding_period_symbols:
+                    for symbol, preserved_weight in pending_plan.blocked_holding_period_symbols.items():
+                        position = positions.get(symbol)
+                        _record_policy_event(
+                            policy_event_rows,
+                            ts=current_ts,
+                            scope="position",
+                            policy_type="rebalance",
+                            decision="blocked",
+                            reason_code="holding_period_active",
+                            symbol=symbol,
+                            position_id=position.position_id if position is not None else None,
+                            action="hold_position",
+                            requested_target_weight=0.0,
+                            executed_target_weight=preserved_weight,
+                            details={
+                                "barsHeld": int(position.bars_held) if position is not None else None,
+                                "minimumHoldBars": _holding_period_bars(definition),
+                            },
+                        )
 
     timeseries = pd.DataFrame(timeseries_rows)
     trades = pd.DataFrame(trade_rows)
@@ -2380,6 +2725,8 @@ def execute_backtest_run(
             "approval_readiness": "research_only",
             "data_quality_event_count": len(data_quality_event_rows),
             "policy_event_count": len(policy_event_rows),
+            "requested_residual_cash_weight": latest_requested_residual_cash_weight,
+            "executed_residual_cash_weight": latest_executed_residual_cash_weight,
         }
     )
 

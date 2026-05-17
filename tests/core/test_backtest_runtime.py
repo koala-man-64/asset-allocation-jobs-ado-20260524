@@ -9,12 +9,15 @@ from pydantic import ValidationError
 
 from core.backtest_runtime import (
     BacktestDataQualityError,
+    PendingRebalancePlan,
     RebalanceTarget,
     ResolvedBacktestDefinition,
+    _assert_no_duplicate_snapshot_symbols,
     _apply_rebalance_target,
     _apply_trade_to_position,
     _build_intraday_frames_by_timestamp,
     _build_snapshot_symbol_index,
+    _pending_plan_from_records,
     _prepare_slow_snapshot_frames,
     _regime_activation_multiplier,
     _snapshot_for_timestamp,
@@ -516,12 +519,16 @@ def test_target_quantities_reject_long_only_overallocation() -> None:
 
     with pytest.raises(ValueError, match="exceeds available strategy capital"):
         _target_quantities_for_pending_targets(
-            {
-                "AAPL": RebalanceTarget(target_weight=0.0, target_notional=60_000.0),
-                "MSFT": RebalanceTarget(target_weight=0.0, target_notional=50_000.0),
-            },
+            PendingRebalancePlan(
+                targets={
+                    "AAPL": RebalanceTarget(target_weight=0.0, target_notional=60_000.0),
+                    "MSFT": RebalanceTarget(target_weight=0.0, target_notional=50_000.0),
+                },
+                requested_weights={"AAPL": 0.0, "MSFT": 0.0},
+            ),
             snapshot_index=snapshot_index,
             market_equity_open=100_000.0,
+            positions={},
             definition=_definition_with_position_policy(
                 {
                     "targetPositionSize": {"mode": "notional_base_ccy", "value": 60_000},
@@ -536,6 +543,85 @@ def test_target_quantities_reject_long_only_overallocation() -> None:
             commission_bps=0.0,
             slippage_bps=0.0,
         )
+
+
+def test_pending_plan_preserves_holding_period_locked_positions() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=100.0,
+            bars_held=2,
+        )
+    }
+
+    pending_plan = _pending_plan_from_records(
+        [{"symbol": "MSFT", "selected": True, "target_weight": 1.0}],
+        positions=positions,
+        snapshot_index=snapshot_index,
+        equity=20_000.0,
+        definition=_sample_definition(),
+    )
+
+    assert pending_plan.residual_reason_code == "holding_period_active"
+    assert pending_plan.blocked_holding_period_symbols == {"AAPL": pytest.approx(0.5)}
+    assert pending_plan.requested_weights == {"MSFT": pytest.approx(0.5), "AAPL": pytest.approx(0.5)}
+    assert pending_plan.targets["AAPL"].target_quantity == pytest.approx(100.0)
+    assert pending_plan.targets["MSFT"].target_weight == pytest.approx(0.5)
+
+
+def test_target_quantities_reserve_two_sided_costs_and_report_residual_cash() -> None:
+    snapshot_index = _build_snapshot_symbol_index(pd.DataFrame([{"symbol": "AAPL", "market_data__open": 100.0}]))
+
+    execution_plan = _target_quantities_for_pending_targets(
+        PendingRebalancePlan(
+            targets={"AAPL": RebalanceTarget(target_weight=1.0)},
+            requested_weights={"AAPL": 1.0},
+        ),
+        snapshot_index=snapshot_index,
+        market_equity_open=100_000.0,
+        positions={},
+        definition=_sample_definition(),
+        run_id="run-123",
+        bar_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        commission_bps=10.0,
+        slippage_bps=5.0,
+    )
+
+    assert execution_plan.requested_weights == {"AAPL": 1.0}
+    assert execution_plan.executed_weights["AAPL"] < 1.0
+    assert execution_plan.executed_residual_cash_weight > 0.0
+    assert execution_plan.residual_reason_code == "cost_reserve_applied"
+    assert execution_plan.target_quantities["AAPL"] == pytest.approx(
+        (execution_plan.executed_weights["AAPL"] * 100_000.0) / 100.0
+    )
+
+
+def test_duplicate_snapshot_symbols_fail_strict_mode() -> None:
+    data_quality_event_rows: list[dict[str, object]] = []
+
+    with pytest.raises(BacktestDataQualityError) as exc:
+        _assert_no_duplicate_snapshot_symbols(
+            pd.DataFrame([{"symbol": "AAPL"}, {"symbol": " aapl "}]),
+            run_id="run-123",
+            bar_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            research_integrity_mode="strict",
+            data_quality_event_rows=data_quality_event_rows,
+        )
+
+    assert exc.value.event["reason_code"] == "duplicate_symbol_rows_same_bar"
+    assert data_quality_event_rows[0]["details"]["duplicateSymbols"] == ["AAPL"]
 
 
 def test_validate_backtest_submission_rejects_option_only_policy() -> None:
@@ -1305,24 +1391,32 @@ def test_execute_backtest_run_publishes_full_results_payload(monkeypatch: pytest
     assert captured["summary"] == captured["completed_summary"]
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
     assert captured["results_schema_version"] == BACKTEST_RESULTS_SCHEMA_VERSION
-    assert len(captured["timeseries_rows"]) == 2
-    assert len(captured["rolling_metric_rows"]) == 2
+    assert len(captured["timeseries_rows"]) == 3
+    assert len(captured["rolling_metric_rows"]) == 3
     assert len(captured["trade_rows"]) == 2
     assert len(captured["closed_position_rows"]) == 1
-    assert len(captured["selection_trace_rows"]) == 2
+    assert len(captured["selection_trace_rows"]) == 1
     assert len(captured["regime_trace_rows"]) == 3
     assert captured["summary"]["research_integrity_status"] == "strict_passed"
     assert captured["summary"]["execution_model"] == "simple_bps"
     assert captured["summary"]["execution_model_quality"] == "not_tca_grade"
     assert captured["summary"]["approval_readiness"] == "research_only"
     assert captured["summary"]["data_quality_event_count"] == 0
-    assert captured["summary"]["policy_event_count"] == 0
-    assert captured["policy_event_rows"] == []
+    assert captured["summary"]["policy_event_count"] == 1
+    assert captured["summary"]["requested_residual_cash_weight"] == pytest.approx(0.0)
+    assert captured["summary"]["executed_residual_cash_weight"] == pytest.approx(0.0014977533699351842)
+    assert len(captured["policy_event_rows"]) == 1
     assert captured["data_quality_event_rows"] == []
     first_trade, second_trade = captured["trade_rows"]
     assert first_trade["trade_role"] == "entry"
     assert second_trade["trade_role"] == "exit"
     assert first_trade["position_id"] == second_trade["position_id"]
+    assert first_trade["requested_target_weight"] == pytest.approx(1.0)
+    assert first_trade["executed_target_weight"] == pytest.approx(0.9985022466300648)
+    assert second_trade["requested_target_weight"] is None
+    assert second_trade["executed_target_weight"] is None
+    assert captured["policy_event_rows"][0]["reason_code"] == "cost_reserve_applied"
+    assert captured["policy_event_rows"][0]["action"] == "reserve_cash"
     assert captured["closed_position_rows"][0]["exit_reason"] == "rebalance_exit"
     assert heartbeats
 

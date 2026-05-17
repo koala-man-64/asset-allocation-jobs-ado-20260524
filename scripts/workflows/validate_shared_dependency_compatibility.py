@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 from pathlib import Path
 import subprocess
 import sys
@@ -68,6 +69,22 @@ def validate_shared_dependency_compatibility(
     )
 
 
+def validate_active_shared_dependency_versions(expected_versions: dict[str, str]) -> None:
+    mismatches: list[str] = []
+    for package_name, expected_version in expected_versions.items():
+        try:
+            active_version = importlib.metadata.version(package_name)
+        except importlib.metadata.PackageNotFoundError:
+            mismatches.append(f"- {package_name} is not installed in the active environment")
+            continue
+        if active_version != expected_version:
+            mismatches.append(
+                f"- {package_name} active version {active_version} does not match pinned version {expected_version}"
+            )
+    if mismatches:
+        raise SystemExit("Active shared package versions differ from repo pins:\n" + "\n".join(mismatches))
+
+
 def validate_repo_shared_dependency_compatibility(
     *,
     repo_root: Path,
@@ -82,6 +99,12 @@ def validate_repo_shared_dependency_compatibility(
         python_exe=python_exe,
         contracts_version=resolved_contracts_version,
         runtime_common_version=resolved_runtime_common_version,
+    )
+    validate_active_shared_dependency_versions(
+        {
+            "asset-allocation-contracts": resolved_contracts_version,
+            "asset-allocation-runtime-common": resolved_runtime_common_version,
+        }
     )
     return resolved_contracts_version, resolved_runtime_common_version
 
