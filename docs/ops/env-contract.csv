@@ -105,6 +105,7 @@ ECONOMIC_CATALYST_TREASURY_AUCTIONS_URL,deploy_var,variable,deploy_config,true,T
 ECONOMIC_CATALYST_NASDAQ_TABLES,deploy_var,variable,deploy_config,true,JSON table mapping configuration for Nasdaq economic event tables.
 ECONOMIC_CATALYST_HTTP_TIMEOUT_SECONDS,deploy_var,variable,deploy_config,true,HTTP timeout for economic catalyst source fetches.
 SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN,deploy_var,variable,deploy_config,true,Maximum Bronze raw blobs Silver economic catalyst processes and checkpoints per run.
+SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS,deploy_var,variable,deploy_config,true,Soft runtime budget in seconds for Silver economic catalyst before it exits after checkpointing staged progress.
 SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES,deploy_var,variable,deploy_config,true,Per-run byte safety cap for Silver economic catalyst Bronze raw replay.
 QUIVER_DATA_JOB_MODE,deploy_var,variable,deploy_config,true,Quiver bronze mode. Use incremental for the scheduled path and historical_backfill for manual replay.
 QUIVER_DATA_TICKER_BATCH_SIZE,deploy_var,variable,deploy_config,true,Rotating ticker batch size for scheduled Quiver incremental bronze runs.

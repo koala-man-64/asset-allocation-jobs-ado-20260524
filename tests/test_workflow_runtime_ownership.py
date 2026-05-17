@@ -128,6 +128,12 @@ def test_jobs_bootstrap_defaults_internal_control_plane_target() -> None:
         assert "https://control-plane.example" not in workflow_text, workflow_name
 
 
+def test_economic_catalyst_silver_defaults_are_bounded_for_partial_checkpointing() -> None:
+    env_template = (repo_root() / ".env.template").read_text(encoding="utf-8")
+    assert "SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN=100\n" in env_template
+    assert "SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS=13800\n" in env_template
+
+
 def test_jobs_repo_does_not_ship_control_plane_or_ui_assets() -> None:
     root = repo_root()
     for relative_path in STALE_RUNTIME_PATHS:
@@ -212,10 +218,13 @@ def test_silver_economic_catalyst_force_full_rebuild_is_never_persisted() -> Non
 def test_silver_economic_catalyst_manifest_has_common_container_env() -> None:
     manifest = repo_root() / "deploy" / "job_silver_economic_catalyst_data.yaml"
     payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    assert payload["properties"]["configuration"]["replicaTimeout"] == 14400
     container = payload["properties"]["template"]["containers"][0]
     env = {item["name"]: item for item in container["env"] if isinstance(item, dict) and item.get("name")}
 
     assert env["AZURE_CONTAINER_COMMON"]["value"] == "${AZURE_CONTAINER_COMMON}"
+    assert env["SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN"]["value"] == "${SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN}"
+    assert env["SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS"]["value"] == "${SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS}"
     assert container["resources"]["memory"] == "4Gi"
 
 

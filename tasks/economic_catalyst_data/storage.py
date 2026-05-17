@@ -9,7 +9,7 @@ import pandas as pd
 from asset_allocation_runtime_common.market_data import core as mdc
 
 from tasks.economic_catalyst_data import constants
-from tasks.economic_catalyst_data.transform import read_parquet_frame
+from tasks.economic_catalyst_data.transform import dedupe_source_frames, read_parquet_frame
 
 
 def computed_at_iso() -> str:
@@ -61,6 +61,143 @@ def write_parquet_snapshot(*, client: Any, path: str, frame: pd.DataFrame) -> No
     if client is None:
         raise ValueError("Storage client is required.")
     client.write_parquet(path, frame if frame is not None else pd.DataFrame())
+
+
+def _empty_frame(columns: Sequence[str]) -> pd.DataFrame:
+    return pd.DataFrame(columns=list(columns))
+
+
+def _frame_records(frame: pd.DataFrame | None) -> list[dict[str, Any]]:
+    if frame is None or frame.empty:
+        return []
+    payload = frame.to_json(orient="records", date_format="iso", date_unit="us", default_handler=str)
+    return list(json.loads(payload))
+
+
+def _frame_from_records(records: Any, *, columns: Sequence[str]) -> pd.DataFrame:
+    frame = pd.DataFrame(records if isinstance(records, list) else [])
+    for column in columns:
+        if column not in frame.columns:
+            frame[column] = pd.NA
+    return frame.loc[:, list(columns)].copy()
+
+
+def list_staged_checkpoint_blob_infos(*, client: Any) -> list[dict[str, Any]]:
+    return load_blob_infos(client=client, prefix=constants.SILVER_STAGED_ROOT_PREFIX)
+
+
+def write_staged_checkpoint(
+    *,
+    client: Any,
+    source_blob_name: str,
+    source_events: pd.DataFrame,
+    source_headlines: pd.DataFrame,
+    quarantine: pd.DataFrame,
+) -> str:
+    if client is None:
+        raise ValueError("Storage client is required.")
+    path = constants.silver_staged_blob_path(source_blob_name)
+    payload = {
+        "version": 1,
+        "kind": "silver-economic-catalyst-staged-blob",
+        "sourceBlobName": str(source_blob_name or "").strip(),
+        "stagedAt": computed_at_iso(),
+        "rows": {
+            "sourceEvents": int(len(source_events)) if source_events is not None else 0,
+            "sourceHeadlines": int(len(source_headlines)) if source_headlines is not None else 0,
+            "quarantine": int(len(quarantine)) if quarantine is not None else 0,
+        },
+        "sourceEvents": _frame_records(source_events),
+        "sourceHeadlines": _frame_records(source_headlines),
+        "quarantine": _frame_records(quarantine),
+    }
+    mdc.save_json_content(payload, path, client=client)
+    return path
+
+
+def load_staged_checkpoint_frames(
+    *,
+    client: Any,
+    blob_infos: Sequence[dict[str, Any]] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list[str]]:
+    if client is None:
+        return (
+            _empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+            _empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+            _empty_frame(constants.QUARANTINE_COLUMNS),
+            [],
+        )
+
+    staged_blob_infos = list(blob_infos) if blob_infos is not None else list_staged_checkpoint_blob_infos(client=client)
+    source_event_frames: list[pd.DataFrame] = []
+    source_headline_frames: list[pd.DataFrame] = []
+    quarantine_frames: list[pd.DataFrame] = []
+    staged_paths: list[str] = []
+    for blob in staged_blob_infos:
+        path = str(blob.get("name") or "").strip()
+        if not path:
+            continue
+        raw = mdc.read_raw_bytes(path, client=client)
+        if not raw:
+            raise RuntimeError(f"Failed to load staged checkpoint payload: path={path}")
+        try:
+            payload = json.loads(bytes(raw).decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to parse staged checkpoint payload path={path}: {type(exc).__name__}: {exc}") from exc
+        staged_paths.append(path)
+        source_event_frames.append(
+            _frame_from_records(payload.get("sourceEvents"), columns=constants.INTERNAL_SOURCE_EVENT_COLUMNS)
+        )
+        source_headline_frames.append(
+            _frame_from_records(payload.get("sourceHeadlines"), columns=constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)
+        )
+        quarantine_frames.append(_frame_from_records(payload.get("quarantine"), columns=constants.QUARANTINE_COLUMNS))
+
+    combined_source_events = (
+        pd.concat(source_event_frames, ignore_index=True, sort=False)
+        if source_event_frames
+        else _empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS)
+    )
+    combined_source_headlines = (
+        pd.concat(source_headline_frames, ignore_index=True, sort=False)
+        if source_headline_frames
+        else _empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)
+    )
+    combined_quarantine = (
+        pd.concat(quarantine_frames, ignore_index=True, sort=False)
+        if quarantine_frames
+        else _empty_frame(constants.QUARANTINE_COLUMNS)
+    )
+    deduped_source_events, deduped_source_headlines, deduped_quarantine = dedupe_source_frames(
+        existing_source_events=_empty_frame(constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+        existing_source_headlines=_empty_frame(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+        existing_quarantine=_empty_frame(constants.QUARANTINE_COLUMNS),
+        new_source_events=combined_source_events,
+        new_source_headlines=combined_source_headlines,
+        new_quarantine=combined_quarantine,
+    )
+    return deduped_source_events, deduped_source_headlines, deduped_quarantine, staged_paths
+
+
+def clear_staged_checkpoint_payloads(*, client: Any) -> int:
+    if client is None:
+        return 0
+    delete_prefix = getattr(client, "delete_prefix", None)
+    if callable(delete_prefix):
+        return int(delete_prefix(constants.SILVER_STAGED_ROOT_PREFIX) or 0)
+
+    delete_file = getattr(client, "delete_file", None)
+    if not callable(delete_file):
+        raise RuntimeError("Storage client does not support staged checkpoint cleanup.")
+
+    deleted = 0
+    for blob in list_staged_checkpoint_blob_infos(client=client):
+        path = str(blob.get("name") or "").strip()
+        if not path:
+            continue
+        delete_file(path)
+        deleted += 1
+    return deleted
 
 
 def write_domain_artifact(

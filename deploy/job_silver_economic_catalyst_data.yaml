@@ -27,7 +27,7 @@ properties:
       lifecycle: None
     - identity: "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}"
       lifecycle: Main
-    replicaTimeout: 1800
+    replicaTimeout: 14400
     registries:
     - server: assetallocationacr.azurecr.io
       identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"
@@ -73,6 +73,8 @@ properties:
         value: ${AZURE_FOLDER_ECONOMIC_CATALYST}
       - name: SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN
         value: ${SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN}
+      - name: SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS
+        value: ${SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS}
       - name: SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES
         value: ${SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES}
       image: ${JOB_IMAGE}

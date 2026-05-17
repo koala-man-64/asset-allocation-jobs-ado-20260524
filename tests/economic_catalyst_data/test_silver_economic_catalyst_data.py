@@ -62,6 +62,55 @@ class _FakeBronzeClient:
         return [dict(blob) for blob in self._blobs if not prefix or str(blob.get("name") or "").startswith(prefix)]
 
 
+def _install_stage_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
+    staged_payloads: dict[str, tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]] = {}
+
+    def _list_staged(*, client):
+        del client
+        return [{"name": path} for path in sorted(staged_payloads)]
+
+    def _write_staged(*, client, source_blob_name, source_events, source_headlines, quarantine):
+        del client
+        path = constants.silver_staged_blob_path(source_blob_name)
+        staged_payloads[path] = (source_events.copy(), source_headlines.copy(), quarantine.copy())
+        return path
+
+    def _load_staged(*, client, blob_infos=None):
+        del client
+        selected_paths = [
+            str(blob.get("name") or "").strip()
+            for blob in (blob_infos if blob_infos is not None else _list_staged(client=None))
+            if str(blob.get("name") or "").strip()
+        ]
+        event_frames = [staged_payloads[path][0] for path in selected_paths if path in staged_payloads]
+        headline_frames = [staged_payloads[path][1] for path in selected_paths if path in staged_payloads]
+        quarantine_frames = [staged_payloads[path][2] for path in selected_paths if path in staged_payloads]
+        return (
+            pd.concat(event_frames, ignore_index=True, sort=False)
+            if event_frames
+            else pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_EVENT_COLUMNS)),
+            pd.concat(headline_frames, ignore_index=True, sort=False)
+            if headline_frames
+            else pd.DataFrame(columns=list(constants.INTERNAL_SOURCE_HEADLINE_COLUMNS)),
+            pd.concat(quarantine_frames, ignore_index=True, sort=False)
+            if quarantine_frames
+            else pd.DataFrame(columns=list(constants.QUARANTINE_COLUMNS)),
+            selected_paths,
+        )
+
+    def _clear_staged(*, client):
+        del client
+        deleted = len(staged_payloads)
+        staged_payloads.clear()
+        return deleted
+
+    monkeypatch.setattr(silver, "list_staged_checkpoint_blob_infos", _list_staged)
+    monkeypatch.setattr(silver, "write_staged_checkpoint", _write_staged)
+    monkeypatch.setattr(silver, "load_staged_checkpoint_frames", _load_staged)
+    monkeypatch.setattr(silver, "clear_staged_checkpoint_payloads", _clear_staged)
+    return staged_payloads
+
+
 def test_silver_economic_catalyst_imports_streaming_storage_reader() -> None:
     assert silver.iter_json_batches is storage.iter_json_batches
 
@@ -249,6 +298,52 @@ def test_iter_json_batches_yields_valid_payloads_and_logs_failures(monkeypatch) 
     assert any("bad.json" in message for message in errors)
 
 
+def test_storage_staged_checkpoint_roundtrip_and_clear(monkeypatch) -> None:
+    store: dict[str, bytes] = {}
+
+    class _FakeSilverClient:
+        def list_blob_infos(self, name_starts_with: str | None = None) -> list[dict[str, object]]:
+            prefix = str(name_starts_with or "")
+            return [{"name": path} for path in sorted(store) if not prefix or path.startswith(prefix)]
+
+        def delete_prefix(self, prefix: str | None = None) -> int:
+            normalized = str(prefix or "")
+            paths = [path for path in list(store) if not normalized or path.startswith(normalized)]
+            for path in paths:
+                del store[path]
+            return len(paths)
+
+    client = _FakeSilverClient()
+
+    monkeypatch.setattr(
+        storage.mdc,
+        "save_json_content",
+        lambda data, file_path, client=None: store.__setitem__(str(file_path), json.dumps(data).encode("utf-8")),
+    )
+    monkeypatch.setattr(
+        storage.mdc,
+        "read_raw_bytes",
+        lambda path, *, client=None, **_kwargs: store.get(str(path), b""),
+    )
+
+    path = storage.write_staged_checkpoint(
+        client=client,
+        source_blob_name="economic-catalyst/runs/new/raw/fred_releases/release_dates.json",
+        source_events=pd.DataFrame([{"source_record_id": "event-1"}]),
+        source_headlines=pd.DataFrame([{"source_record_id": "headline-1"}]),
+        quarantine=pd.DataFrame([{"source_name": "fred_releases"}]),
+    )
+
+    source_events, source_headlines, quarantine, staged_paths = storage.load_staged_checkpoint_frames(client=client)
+
+    assert staged_paths == [path]
+    assert list(source_events["source_record_id"].dropna()) == ["event-1"]
+    assert list(source_headlines["source_record_id"].dropna()) == ["headline-1"]
+    assert list(quarantine["source_name"].dropna()) == ["fred_releases"]
+    assert storage.clear_staged_checkpoint_payloads(client=client) == 1
+    assert store == {}
+
+
 def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
     bronze_client = object()
     silver_client = object()
@@ -267,9 +362,11 @@ def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
     saved_watermarks: dict[str, object] = {}
     saved_success: dict[str, object] = {}
     artifact_metadata: dict[str, object] = {}
+    staged_payloads = _install_stage_store(monkeypatch)
 
     monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(silver.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(silver.mdc, "write_warning", lambda _message: None)
     monkeypatch.setattr(silver.EconomicCatalystConfig, "from_env", staticmethod(_config))
     monkeypatch.setattr(
         silver.mdc,
@@ -297,11 +394,6 @@ def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
                 }
 
     monkeypatch.setattr(silver, "iter_json_batches", _iter_json)
-    monkeypatch.setattr(
-        silver,
-        "load_parquet_snapshot",
-        lambda *, client, path, columns: pd.DataFrame(columns=list(columns)),
-    )
     monkeypatch.setattr(
         silver,
         "parse_raw_batches_to_source_frames",
@@ -353,9 +445,13 @@ def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
     assert saved_watermarks["key"] == "economic_catalyst_bronze_raw"
     assert "economic-catalyst/runs/new/raw/fred_releases/ok.json" in saved_watermarks["items"]
     assert "economic-catalyst/runs/new/raw/fred_releases/bad.json" not in saved_watermarks["items"]
+    assert len(staged_payloads) == 1
+    assert saved_success["metadata"]["status"] == "partial_checkpoint"
     assert saved_success["metadata"]["parsed_blob_count"] == 1
     assert saved_success["metadata"]["candidate_blob_count"] == 2
-    assert artifact_metadata["parsedBlobCount"] == 1
+    assert saved_success["metadata"]["remaining_candidate_blob_count"] == 1
+    assert saved_success["metadata"]["staged_blobs_committed"] == 1
+    assert artifact_metadata == {}
 
 
 def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> None:
@@ -384,10 +480,12 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
     read_blob_names: list[str] = []
     saved_success: list[dict[str, object]] = []
     artifact_metadata: dict[str, object] = {}
+    staged_payloads = _install_stage_store(monkeypatch)
 
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN", "1")
     monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(silver.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(silver.mdc, "write_warning", lambda _message: None)
     monkeypatch.setattr(silver.EconomicCatalystConfig, "from_env", staticmethod(_config))
     monkeypatch.setattr(
         silver.mdc,
@@ -415,11 +513,6 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
             }
 
     monkeypatch.setattr(silver, "iter_json_batches", _iter_json)
-    monkeypatch.setattr(
-        silver,
-        "load_parquet_snapshot",
-        lambda *, client, path, columns: pd.DataFrame(columns=list(columns)),
-    )
     monkeypatch.setattr(
         silver,
         "parse_raw_batches_to_source_frames",
@@ -465,18 +558,22 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
 
     assert silver.main() == 0
     assert read_blob_names == ["economic-catalyst/runs/new/raw/fred_releases/release_dates.json"]
+    assert len(staged_payloads) == 1
+    assert saved_success[-1]["metadata"]["status"] == "partial_checkpoint"
     assert saved_success[-1]["metadata"]["candidate_blob_count"] == 1
     assert saved_success[-1]["metadata"]["total_candidate_blob_count"] == 3
     assert saved_success[-1]["metadata"]["remaining_candidate_blob_count"] == 2
-    assert artifact_metadata["candidateBlobCount"] == 1
-    assert artifact_metadata["totalCandidateBlobCount"] == 3
-    assert artifact_metadata["remainingCandidateBlobCount"] == 2
+    assert saved_success[-1]["metadata"]["staged_backlog_blob_count"] == 1
+    assert artifact_metadata == {}
 
 
 def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
     bronze_client = object()
     silver_client = object()
     logs: list[str] = []
+    saved_success: dict[str, object] = {}
+
+    _install_stage_store(monkeypatch)
 
     monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(silver.mdc, "write_line", lambda message: logs.append(str(message)))
@@ -489,8 +586,15 @@ def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
     monkeypatch.setattr(silver, "load_watermarks", lambda _key: {"existing": {"etag": "keep"}})
     monkeypatch.setattr(silver, "load_last_success", lambda _key: datetime(2026, 5, 8, tzinfo=timezone.utc))
     monkeypatch.setattr(silver, "_candidate_blob_infos", lambda **_kwargs: ([], 3, "watermark"))
+    monkeypatch.setattr(
+        silver,
+        "save_last_success",
+        lambda key, when=None, metadata=None: saved_success.update({"key": key, "metadata": dict(metadata or {})}),
+    )
 
     assert silver.main() == 0
+    assert saved_success["metadata"]["status"] == "published"
+    assert saved_success["metadata"]["reason"] == "no_candidates"
     assert any(
         "silver_economic_catalyst_candidate_precheck" in message
         and "candidate_blob_count=0" in message
@@ -498,3 +602,207 @@ def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
         for message in logs
     )
     assert any("no changed bronze raw blobs" in message for message in logs)
+
+
+def test_main_publishes_staged_progress_when_backlog_is_drained(monkeypatch) -> None:
+    bronze_client = object()
+    silver_client = object()
+    saved_success: list[dict[str, object]] = []
+    artifact_metadata: dict[str, object] = {}
+    staged_payloads = _install_stage_store(monkeypatch)
+
+    monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(silver.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(silver.mdc, "write_warning", lambda _message: None)
+    monkeypatch.setattr(silver.EconomicCatalystConfig, "from_env", staticmethod(_config))
+    monkeypatch.setattr(
+        silver.mdc,
+        "get_storage_client",
+        lambda container: bronze_client if container == "bronze" else silver_client,
+    )
+    monkeypatch.setattr(silver, "load_watermarks", lambda _key: {})
+    monkeypatch.setattr(silver, "load_last_success", lambda _key: datetime(2026, 5, 8, tzinfo=timezone.utc))
+    monkeypatch.setattr(
+        silver,
+        "_candidate_blob_infos",
+        lambda **_kwargs: (
+            [
+                {
+                    "name": "economic-catalyst/runs/new/raw/fred_releases/release_dates.json",
+                    "etag": "fred",
+                    "last_modified": datetime(2026, 5, 9, 0, 2, tzinfo=timezone.utc),
+                    "size": 8,
+                }
+            ],
+            0,
+            "watermark",
+        ),
+    )
+    monkeypatch.setattr(silver, "processed_state_enabled", lambda: False)
+    monkeypatch.setattr(
+        silver,
+        "iter_json_batches",
+        lambda *, client, blob_infos: iter(
+            [
+                {
+                    "__source_blob_name": blob_infos[0]["name"],
+                    "source_name": "fred_releases",
+                    "dataset_name": "release_dates",
+                    "payload": {"release_dates": []},
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        silver,
+        "load_parquet_snapshot",
+        lambda *, client, path, columns: pd.DataFrame(columns=list(columns)),
+    )
+    monkeypatch.setattr(
+        silver,
+        "parse_raw_batches_to_source_frames",
+        lambda batches: (
+            pd.DataFrame([{"source_record_id": "event-1"}]),
+            pd.DataFrame(columns=["source_record_id"]),
+            pd.DataFrame(columns=["source_name"]),
+        ),
+    )
+    monkeypatch.setattr(
+        silver,
+        "canonicalize_source_state",
+        lambda **_kwargs: {
+            "events": pd.DataFrame([{"event_id": "event-1"}]),
+            "event_versions": pd.DataFrame(),
+            "headlines": pd.DataFrame(),
+            "headline_versions": pd.DataFrame(),
+            "mentions": pd.DataFrame(),
+            "quarantine": pd.DataFrame(),
+        },
+    )
+    monkeypatch.setattr(silver, "write_parquet_snapshot", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        silver,
+        "write_domain_artifact",
+        lambda **kwargs: artifact_metadata.update(kwargs["extra_metadata"]) or {},
+    )
+    monkeypatch.setattr(silver, "save_watermarks", lambda _key, _items: None)
+    monkeypatch.setattr(
+        silver,
+        "save_last_success",
+        lambda key, when=None, metadata=None: saved_success.append({"key": key, "metadata": dict(metadata or {})}),
+    )
+
+    assert silver.main() == 0
+    assert staged_payloads == {}
+    assert saved_success[-1]["metadata"]["status"] == "published"
+    assert saved_success[-1]["metadata"]["published_this_run"] is True
+    assert saved_success[-1]["metadata"]["downstream_trigger_allowed"] is True
+    assert saved_success[-1]["metadata"]["staged_backlog_blob_count"] == 0
+    assert artifact_metadata["status"] == "published"
+    assert artifact_metadata["candidateBlobCount"] == 1
+
+
+def test_main_resumes_existing_staged_backlog_without_reprocessing_raw(monkeypatch) -> None:
+    bronze_client = object()
+    silver_client = object()
+    saved_success: list[dict[str, object]] = []
+    artifact_metadata: dict[str, object] = {}
+    staged_payloads = _install_stage_store(monkeypatch)
+    staged_payloads["economic-catalyst/_state/staged/existing.json"] = (
+        pd.DataFrame([{"source_record_id": "event-1"}]),
+        pd.DataFrame(columns=["source_record_id"]),
+        pd.DataFrame(columns=["source_name"]),
+    )
+
+    monkeypatch.setattr(silver.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(silver.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(silver.mdc, "write_warning", lambda _message: None)
+    monkeypatch.setattr(silver.EconomicCatalystConfig, "from_env", staticmethod(_config))
+    monkeypatch.setattr(
+        silver.mdc,
+        "get_storage_client",
+        lambda container: bronze_client if container == "bronze" else silver_client,
+    )
+    monkeypatch.setattr(silver, "load_watermarks", lambda _key: {})
+    monkeypatch.setattr(silver, "load_last_success", lambda _key: datetime(2026, 5, 8, tzinfo=timezone.utc))
+    monkeypatch.setattr(silver, "_candidate_blob_infos", lambda **_kwargs: ([], 0, "watermark"))
+    monkeypatch.setattr(silver, "processed_state_enabled", lambda: False)
+    monkeypatch.setattr(
+        silver,
+        "iter_json_batches",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("raw blobs should not be re-read when staged backlog exists")),
+    )
+    monkeypatch.setattr(
+        silver,
+        "load_parquet_snapshot",
+        lambda *, client, path, columns: pd.DataFrame(columns=list(columns)),
+    )
+    monkeypatch.setattr(
+        silver,
+        "canonicalize_source_state",
+        lambda **_kwargs: {
+            "events": pd.DataFrame([{"event_id": "event-1"}]),
+            "event_versions": pd.DataFrame(),
+            "headlines": pd.DataFrame(),
+            "headline_versions": pd.DataFrame(),
+            "mentions": pd.DataFrame(),
+            "quarantine": pd.DataFrame(),
+        },
+    )
+    monkeypatch.setattr(silver, "write_parquet_snapshot", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        silver,
+        "write_domain_artifact",
+        lambda **kwargs: artifact_metadata.update(kwargs["extra_metadata"]) or {},
+    )
+    monkeypatch.setattr(silver, "save_watermarks", lambda _key, _items: None)
+    monkeypatch.setattr(
+        silver,
+        "save_last_success",
+        lambda key, when=None, metadata=None: saved_success.append({"key": key, "metadata": dict(metadata or {})}),
+    )
+
+    assert silver.main() == 0
+    assert staged_payloads == {}
+    assert saved_success[-1]["metadata"]["status"] == "published"
+    assert saved_success[-1]["metadata"]["published_this_run"] is True
+    assert artifact_metadata["status"] == "published"
+
+
+def test_trigger_gold_if_current_run_published_suppresses_partial_exit(monkeypatch) -> None:
+    messages: list[str] = []
+    triggered = {"count": 0}
+
+    monkeypatch.setattr(silver.mdc, "write_line", lambda message: messages.append(str(message)))
+    silver._set_current_run_outcome(
+        {
+            "status": "partial_checkpoint",
+            "reason": "remaining_backlog",
+            "published_this_run": False,
+            "downstream_trigger_allowed": False,
+            "remaining_candidate_blob_count": 4,
+            "staged_backlog_blob_count": 2,
+        }
+    )
+
+    silver._trigger_gold_if_current_run_published(lambda: triggered.__setitem__("count", triggered["count"] + 1))
+
+    assert triggered["count"] == 0
+    assert any("silver_economic_catalyst_downstream_trigger_suppressed" in message for message in messages)
+
+
+def test_trigger_gold_if_current_run_published_allows_published_exit() -> None:
+    triggered = {"count": 0}
+
+    silver._set_current_run_outcome(
+        {
+            "status": "published",
+            "reason": "none",
+            "published_this_run": True,
+            "downstream_trigger_allowed": True,
+        }
+    )
+
+    silver._trigger_gold_if_current_run_published(lambda: triggered.__setitem__("count", triggered["count"] + 1))
+
+    assert triggered["count"] == 1

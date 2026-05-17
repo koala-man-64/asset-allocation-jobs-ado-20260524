@@ -15,6 +15,7 @@ The `economic_catalyst_data` domain ingests official macro calendars, structured
 - Bronze raw payloads: `${AZURE_CONTAINER_BRONZE}/${AZURE_FOLDER_ECONOMIC_CATALYST}/runs/<run-id>/raw/...`
 - Silver canonical snapshots: `${AZURE_CONTAINER_SILVER}/${AZURE_FOLDER_ECONOMIC_CATALYST}/*.parquet`
 - Silver source-state snapshots: `${AZURE_CONTAINER_SILVER}/${AZURE_FOLDER_ECONOMIC_CATALYST}/_state/*.parquet`
+- Silver staged checkpoints: `${AZURE_CONTAINER_SILVER}/${AZURE_FOLDER_ECONOMIC_CATALYST}/_state/staged/*.json`
 - Gold serving snapshots: `${AZURE_CONTAINER_GOLD}/${AZURE_FOLDER_ECONOMIC_CATALYST}/*.parquet`
 - Domain metadata artifact: `${AZURE_FOLDER_ECONOMIC_CATALYST}/_metadata/domain.json`
 
@@ -56,7 +57,8 @@ Serving views:
 - Configure cadence, source URLs, credentials, and Nasdaq table mappings from `.env.web` using the `ECONOMIC_CATALYST_*` contract surface.
 - Keep Bronze storage from `2024-01-01` forward. Delete older raw runs only after a cutoff-guarded enumeration confirms they are older than that retention boundary.
 - Bronze uses `ECONOMIC_CATALYST_JOB_MODE=incremental` for scheduled runs. Set `ECONOMIC_CATALYST_JOB_MODE=historical_backfill` with `ECONOMIC_CATALYST_BACKFILL_START_DATE` to widen structured and headline source windows; `ECONOMIC_CATALYST_BACKFILL_END_DATE` is optional and `ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS` controls headline query chunking.
-- Silver drains large Bronze backlogs in bounded replay windows. `SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN` defaults to `500`, `SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES` defaults to `256MiB`, and successful chunks checkpoint watermarks before the run exits.
+- Silver drains large Bronze backlogs in bounded replay windows. `SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN` defaults to `100`, `SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS` defaults to `13800`, and `SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES` defaults to `256MiB`.
+- Silver now stages one Bronze blob at a time under `_state/staged`, checkpoints watermarks and processed-state per blob, and publishes canonical Silver outputs only after the staged backlog is fully compacted. `status=partial_checkpoint` exits are healthy progress markers and do not trigger Gold.
 - Validate `ECONOMIC_CATALYST_NASDAQ_TABLES` against the entitled table schema before supplying mappings.
 - Source failure details in logs and manifests are sanitized. Optional source outages are recorded as warnings when at least one selected source succeeds; the Bronze run fails when no sources are configured, all selected sources fail, or all selected official sources fail.
 - Failed Bronze runs do not update the `bronze_economic_catalyst_data` last-success marker, so downstream monitoring should use the latest manifest and job exit code instead of assuming a fresh success watermark.

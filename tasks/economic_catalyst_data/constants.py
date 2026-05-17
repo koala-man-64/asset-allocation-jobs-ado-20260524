@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Final
 
@@ -10,6 +11,7 @@ SILVER_ROOT_PREFIX: Final[str] = DOMAIN_SLUG
 GOLD_ROOT_PREFIX: Final[str] = DOMAIN_SLUG
 DOMAIN_ARTIFACT_PATH: Final[str] = f"{DOMAIN_SLUG}/_metadata/domain.json"
 SILVER_STATE_ROOT_PREFIX: Final[str] = f"{SILVER_ROOT_PREFIX}/_state"
+SILVER_STAGED_ROOT_PREFIX: Final[str] = f"{SILVER_STATE_ROOT_PREFIX}/staged"
 
 BRONZE_JOB_NAME: Final[str] = "bronze-economic-catalyst-job"
 SILVER_JOB_NAME: Final[str] = "silver-economic-catalyst-job"
@@ -320,6 +322,14 @@ def silver_table_path(table_name: str) -> str:
 
 def silver_state_table_path(table_name: str) -> str:
     return f"{SILVER_STATE_ROOT_PREFIX}/{str(table_name or '').strip()}.parquet"
+
+
+def silver_staged_blob_path(source_blob_name: str) -> str:
+    cleaned = str(source_blob_name or "").strip().replace("\\", "/")
+    if not cleaned:
+        raise ValueError("source_blob_name is required for staged checkpoint paths.")
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()
+    return f"{SILVER_STAGED_ROOT_PREFIX}/{digest}.json"
 
 
 def gold_table_path(table_name: str) -> str:
