@@ -8,18 +8,52 @@ import re
 import time as monotonic_time
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timezone
 from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from asset_allocation_runtime_common import BACKTEST_RESULTS_SCHEMA_VERSION, persist_backtest_results
 
 from asset_allocation_runtime_common.backtest_repository import BacktestRepository
 from asset_allocation_runtime_common.foundation.postgres import connect
 from asset_allocation_runtime_common.ranking_engine import service as ranking_service
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
+try:
+    from asset_allocation_contracts.backtest import BacktestExecutionSettings
+except ImportError:
+    class BacktestExecutionSettings(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        initialCapital: float | None = Field(default=None, gt=0)
+        benchmarkSymbol: str | None = Field(default=None, min_length=1, max_length=32)
+        executionModel: str = "simple_bps"
+        commissionBps: float | None = Field(default=None, ge=0)
+        slippageBps: float | None = Field(default=None, ge=0)
+        notes: str = Field(default="", max_length=2000)
+
+        @model_validator(mode="before")
+        @classmethod
+        def normalize_legacy_cost_model(cls, value: object) -> object:
+            if not isinstance(value, dict):
+                return value
+            payload = dict(value)
+            if "executionModel" not in payload and "costModel" in payload:
+                legacy_cost_model = str(payload.get("costModel") or "").strip().lower()
+                if legacy_cost_model:
+                    payload["executionModel"] = "simple_bps" if legacy_cost_model == "default" else legacy_cost_model
+            payload.pop("costModel", None)
+            return payload
+
+        @model_validator(mode="after")
+        def validate_supported_execution_model(self) -> "BacktestExecutionSettings":
+            if self.executionModel != "simple_bps":
+                raise ValueError(
+                    "Backtests currently only support executionSettings.executionModel='simple_bps'."
+                )
+            return self
 from asset_allocation_runtime_common.domain.regime import (
     DEFAULT_REGIME_MODEL_NAME,
     evaluate_regime_gate,
@@ -32,6 +66,7 @@ from asset_allocation_runtime_common.strategy_engine.position_state import Posit
 from asset_allocation_runtime_common.strategy_engine import universe as universe_service
 from asset_allocation_runtime_common.strategy_repository import StrategyRepository
 from asset_allocation_runtime_common.universe_repository import UniverseRepository
+from core.strategy_repository import normalize_strategy_config_document
 from core.backtest_rebalance_policy import (
     NormalizedRebalancePolicy,
     normalize_rebalance_frequency,
@@ -78,6 +113,7 @@ class PendingRebalancePlan:
     residual_reason_code: str | None = None
     blocked_holding_period_symbols: dict[str, float] | None = None
     preserved_removed_symbols: dict[str, float] | None = None
+    rank_decay_symbols: dict[str, dict[str, Any]] | None = None
     current_weights: dict[str, float] | None = None
     partial_rebalance_required: bool = False
     partial_reason_codes: tuple[str, ...] = ()
@@ -120,6 +156,20 @@ class ResolvedBacktestDefinition:
     regime_model_config: dict[str, Any] | None = None
 
 
+@dataclass
+class PolicyRuntimeState:
+    strategy_nav_baseline: float | None = None
+    strategy_nav_peak: float | None = None
+    strategy_cooldown_until_index: int | None = None
+    strategy_approval_required: bool = False
+    strategy_approval_emitted: bool = False
+    strategy_exposure_multiplier: float = 1.0
+    strategy_freeze_buys: bool = False
+    position_cooldown_until: dict[str, int] = field(default_factory=dict)
+    position_approval_required: set[str] = field(default_factory=set)
+    position_approval_emitted: set[str] = field(default_factory=set)
+
+
 def _research_integrity_mode(run: dict[str, Any]) -> str:
     for source in (run, run.get("config"), run.get("effective_config")):
         if not isinstance(source, dict):
@@ -131,6 +181,26 @@ def _research_integrity_mode(run: dict[str, Any]) -> str:
                 raise ValueError(f"Unsupported researchIntegrityMode '{mode}'.")
             return mode
     return _RESEARCH_INTEGRITY_STRICT
+
+
+def _execution_settings_from_run(run: dict[str, Any]) -> BacktestExecutionSettings | None:
+    candidate_payloads: list[dict[str, Any]] = []
+    for source in (run, run.get("config"), run.get("effective_config")):
+        if not isinstance(source, dict):
+            continue
+        raw_settings = source.get("executionSettings") or source.get("assumptions")
+        if isinstance(raw_settings, dict):
+            candidate_payloads.append(raw_settings)
+        nested_execution = source.get("execution")
+        if isinstance(nested_execution, dict):
+            nested_settings = nested_execution.get("executionSettings") or nested_execution.get("assumptions")
+            if isinstance(nested_settings, dict):
+                candidate_payloads.append(nested_settings)
+    for payload in candidate_payloads:
+        validated = BacktestExecutionSettings.model_validate(payload)
+        if validated.model_dump(exclude_none=True):
+            return validated
+    return None
 
 
 def _strict_research_integrity(mode: str) -> bool:
@@ -626,67 +696,83 @@ def _resolve_strategy_universe(
 ) -> UniverseDefinition:
     if strategy_config.universe is not None:
         return strategy_config.universe
+    universe_ref = strategy_config.componentRefs.universe if strategy_config.componentRefs else None
+    if universe_ref is not None:
+        record = UniverseRepository(dsn).get_universe_config_revision(universe_ref.name, universe_ref.version)
+        if record:
+            return UniverseDefinition.model_validate(record.get("config") or {})
     if strategy_config.universeConfigName:
-        record = UniverseRepository(dsn).get_universe_config(strategy_config.universeConfigName)
+        record = UniverseRepository(dsn).get_universe_config_revision(
+            strategy_config.universeConfigName,
+            strategy_config.universeConfigVersion,
+        )
         if record:
             return UniverseDefinition.model_validate(record.get("config") or {})
     return fallback_universe
 
 
-def resolve_backtest_definition(
+def resolve_backtest_definition_from_config(
     dsn: str,
     *,
-    strategy_name: str,
+    strategy_config_raw: dict[str, Any],
+    strategy_name: str | None = None,
     strategy_version: int | None = None,
+    ranking_schema_name: str | None = None,
+    ranking_schema_version: int | None = None,
+    universe_name: str | None = None,
+    universe_version: int | None = None,
     regime_model_name: str | None = None,
     regime_model_version: int | None = None,
 ) -> ResolvedBacktestDefinition:
-    strategy_repo = StrategyRepository(dsn)
     ranking_repo = RankingRepository(dsn)
     universe_repo = UniverseRepository(dsn)
 
-    strategy_revision = strategy_repo.get_strategy_revision(strategy_name, strategy_version)
-    if strategy_revision:
-        strategy_config_raw = dict(strategy_revision.get("config") or {})
-    else:
-        strategy_record = strategy_repo.get_strategy(strategy_name)
-        if not strategy_record:
-            raise ValueError(f"Strategy '{strategy_name}' not found.")
-        strategy_config_raw = dict(strategy_record.get("config") or {})
-
-    strategy_config = StrategyConfig.model_validate(strategy_config_raw)
-    ranking_schema_name = str(
-        (strategy_revision or {}).get("ranking_schema_name") or strategy_config.rankingSchemaName or ""
+    normalized_strategy_config = normalize_strategy_config_document(strategy_config_raw)
+    strategy_config = StrategyConfig.model_validate(normalized_strategy_config)
+    component_refs = strategy_config.componentRefs
+    ranking_ref = component_refs.ranking if component_refs else None
+    universe_ref = component_refs.universe if component_refs else None
+    resolved_ranking_schema_name = str(
+        ranking_schema_name
+        or (ranking_ref.name if ranking_ref else None)
+        or strategy_config.rankingSchemaName
+        or ""
     ).strip()
-    if not ranking_schema_name:
-        raise ValueError(f"Strategy '{strategy_name}' does not reference a ranking schema.")
-
-    ranking_schema_version = (
-        int(strategy_revision["ranking_schema_version"])
-        if strategy_revision and strategy_revision.get("ranking_schema_version") is not None
-        else None
+    resolved_ranking_schema_version = (
+        ranking_schema_version
+        or (ranking_ref.version if ranking_ref else None)
+        or strategy_config.rankingSchemaVersion
     )
-    ranking_record = ranking_repo.get_ranking_schema_revision(ranking_schema_name, ranking_schema_version)
+    strategy_subject = f"Strategy '{strategy_name}'" if strategy_name else "Strategy config"
+    if not resolved_ranking_schema_name:
+        raise ValueError(f"{strategy_subject} does not reference a ranking schema.")
+
+    ranking_record = ranking_repo.get_ranking_schema_revision(
+        resolved_ranking_schema_name,
+        resolved_ranking_schema_version,
+    )
     if not ranking_record:
-        raise ValueError(f"Ranking schema '{ranking_schema_name}' not found.")
+        raise ValueError(f"Ranking schema '{resolved_ranking_schema_name}' not found.")
     ranking_schema = RankingSchemaConfig.model_validate(ranking_record.get("config") or {})
 
-    ranking_universe_name = str(
-        (strategy_revision or {}).get("universe_name")
+    resolved_universe_name = str(
+        universe_name
+        or (universe_ref.name if universe_ref else None)
         or ranking_record.get("config", {}).get("universeConfigName")
         or ranking_schema.universeConfigName
         or ""
     ).strip() or None
-    if not ranking_universe_name:
-        raise ValueError(f"Ranking schema '{ranking_schema_name}' does not reference a universe config.")
-    ranking_universe_version = (
-        int(strategy_revision["universe_version"])
-        if strategy_revision and strategy_revision.get("universe_version") is not None
-        else None
+    resolved_universe_version = universe_version or (universe_ref.version if universe_ref else None)
+    if not resolved_universe_name:
+        raise ValueError(f"Ranking schema '{resolved_ranking_schema_name}' does not reference a universe config.")
+
+    universe_record = universe_repo.get_universe_config_revision(
+        resolved_universe_name,
+        resolved_universe_version,
     )
-    universe_record = universe_repo.get_universe_config_revision(ranking_universe_name, ranking_universe_version)
     if not universe_record:
-        raise ValueError(f"Universe config '{ranking_universe_name}' not found.")
+        raise ValueError(f"Universe config '{resolved_universe_name}' not found.")
+
     ranking_universe = UniverseDefinition.model_validate(universe_record.get("config") or {})
     strategy_universe = _resolve_strategy_universe(
         dsn,
@@ -701,19 +787,108 @@ def resolve_backtest_definition(
     )
     return ResolvedBacktestDefinition(
         strategy_name=strategy_name,
-        strategy_version=(int(strategy_revision["version"]) if strategy_revision else None),
+        strategy_version=strategy_version,
         strategy_config=strategy_config,
-        strategy_config_raw=strategy_config_raw,
+        strategy_config_raw=normalized_strategy_config,
         strategy_universe=strategy_universe,
-        ranking_schema_name=ranking_schema_name,
+        ranking_schema_name=resolved_ranking_schema_name,
         ranking_schema_version=int(ranking_record["version"]),
         ranking_schema=ranking_schema,
-        ranking_universe_name=ranking_universe_name,
+        ranking_universe_name=resolved_universe_name,
         ranking_universe_version=int(universe_record["version"]),
         ranking_universe=ranking_universe,
         regime_model_name=resolved_regime_name,
         regime_model_version=resolved_regime_version,
         regime_model_config=resolved_regime_config,
+    )
+
+
+def resolve_backtest_definition(
+    dsn: str,
+    *,
+    strategy_name: str,
+    strategy_version: int | None = None,
+    regime_model_name: str | None = None,
+    regime_model_version: int | None = None,
+) -> ResolvedBacktestDefinition:
+    strategy_repo = StrategyRepository(dsn)
+
+    strategy_revision = strategy_repo.get_strategy_revision(strategy_name, strategy_version)
+    if strategy_revision:
+        strategy_config_raw = dict(strategy_revision.get("config") or {})
+    else:
+        strategy_record = strategy_repo.get_strategy(strategy_name)
+        if not strategy_record:
+            raise ValueError(f"Strategy '{strategy_name}' not found.")
+        strategy_config_raw = dict(strategy_record.get("config") or {})
+
+    return resolve_backtest_definition_from_config(
+        dsn,
+        strategy_name=strategy_name,
+        strategy_version=(int(strategy_revision["version"]) if strategy_revision else None),
+        strategy_config_raw=strategy_config_raw,
+        ranking_schema_name=(strategy_revision or {}).get("ranking_schema_name"),
+        ranking_schema_version=(
+            int(strategy_revision["ranking_schema_version"])
+            if strategy_revision and strategy_revision.get("ranking_schema_version") is not None
+            else None
+        ),
+        universe_name=(strategy_revision or {}).get("universe_name"),
+        universe_version=(
+            int(strategy_revision["universe_version"])
+            if strategy_revision and strategy_revision.get("universe_version") is not None
+            else None
+        ),
+        regime_model_name=regime_model_name,
+        regime_model_version=regime_model_version,
+    )
+
+
+def _normalized_text(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+def _normalized_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_backtest_definition_for_run(
+    dsn: str,
+    *,
+    run: dict[str, Any],
+) -> ResolvedBacktestDefinition:
+    effective_config = run.get("effective_config") if isinstance(run.get("effective_config"), dict) else {}
+    input_mode = str(effective_config.get("inputMode") or "").strip().lower()
+    if input_mode == "inline":
+        strategy_payload = effective_config.get("strategy")
+        if not isinstance(strategy_payload, dict) or not strategy_payload:
+            raise ValueError(f"Run '{run.get('run_id')}' is missing inline strategy configuration.")
+        pins = effective_config.get("pins") if isinstance(effective_config.get("pins"), dict) else {}
+        return resolve_backtest_definition_from_config(
+            dsn,
+            strategy_config_raw=strategy_payload,
+            ranking_schema_name=_normalized_text(pins.get("rankingSchemaName")),
+            ranking_schema_version=_normalized_int(pins.get("rankingSchemaVersion")),
+            universe_name=_normalized_text(pins.get("universeName")),
+            universe_version=_normalized_int(pins.get("universeVersion")),
+            regime_model_name=_normalized_text(pins.get("regimeModelName")),
+            regime_model_version=_normalized_int(pins.get("regimeModelVersion")),
+        )
+    strategy_name = _normalized_text(run.get("strategy_name"))
+    if not strategy_name:
+        raise ValueError(f"Run '{run.get('run_id')}' does not have a saved strategy reference.")
+    return resolve_backtest_definition(
+        dsn,
+        strategy_name=strategy_name,
+        strategy_version=_normalized_int(run.get("strategy_version")),
+        regime_model_name=_normalized_text(run.get("regime_model_name")),
+        regime_model_version=_normalized_int(run.get("regime_model_version")),
     )
 
 
@@ -786,6 +961,11 @@ def validate_backtest_submission(
             model_name=definition.regime_model_name,
             model_version=definition.regime_model_version,
             schedule=schedule,
+        )
+    required_warmup_bars = max(int(definition.strategy_config.lookbackWindow or 0), 1)
+    if len(schedule) < required_warmup_bars + 1:
+        raise ValueError(
+            "Backtest window does not satisfy strategy lookbackWindow warmup requirements."
         )
     return schedule
 
@@ -905,10 +1085,52 @@ def _session_is_cadence_eligible(
     return False
 
 
+def _period_key(ts: datetime, cadence: str) -> tuple[int, ...]:
+    if cadence == "daily":
+        return (ts.year, ts.month, ts.day)
+    if cadence == "weekly":
+        iso_year, iso_week, _ = ts.isocalendar()
+        return (iso_year, iso_week)
+    if cadence == "quarterly":
+        return (ts.year, (ts.month - 1) // 3)
+    return (ts.year, ts.month)
+
+
+def _session_matches_reusable_day_rule(
+    *,
+    cadence: str,
+    day_rule: str,
+    session_offset: int,
+    session_dates: list[date],
+) -> bool:
+    current_key = _period_key(
+        datetime.combine(session_dates[session_offset], time.min, tzinfo=timezone.utc),
+        cadence,
+    )
+    previous_key = None
+    next_key = None
+    if session_offset > 0:
+        previous_key = _period_key(
+            datetime.combine(session_dates[session_offset - 1], time.min, tzinfo=timezone.utc),
+            cadence,
+        )
+    if session_offset < len(session_dates) - 1:
+        next_key = _period_key(
+            datetime.combine(session_dates[session_offset + 1], time.min, tzinfo=timezone.utc),
+            cadence,
+        )
+    if day_rule == "first_trading_day":
+        return previous_key != current_key
+    return next_key != current_key
+
+
 def _bar_is_signal_eligible(
     *,
     rebalance_policy: NormalizedRebalancePolicy,
     session_bar_index: int,
+    session_bar_count: int = 1,
+    session_offset: int = 0,
+    session_dates: list[date] | None = None,
     global_bar_index: int,
     session_ts: datetime,
     last_signal_ts: datetime | None,
@@ -920,6 +1142,25 @@ def _bar_is_signal_eligible(
         if last_signal_bar_index is None:
             return True
         return (global_bar_index - last_signal_bar_index) >= int(rebalance_policy.interval_bars or 1)
+    if rebalance_policy.cadence and rebalance_policy.day_rule and rebalance_policy.anchor:
+        usable_session_dates = session_dates or [session_ts.date()]
+        if rebalance_policy.anchor == "close":
+            if session_bar_index != max(session_bar_count - 1, 0):
+                return False
+            return _session_matches_reusable_day_rule(
+                cadence=rebalance_policy.cadence,
+                day_rule=rebalance_policy.day_rule,
+                session_offset=session_offset,
+                session_dates=usable_session_dates,
+            )
+        if session_bar_index != 0 or session_offset == 0:
+            return False
+        return _session_matches_reusable_day_rule(
+            cadence=rebalance_policy.cadence,
+            day_rule=rebalance_policy.day_rule,
+            session_offset=session_offset - 1,
+            session_dates=usable_session_dates,
+        )
     if session_bar_index != 0:
         return False
     return _session_is_cadence_eligible(
@@ -1005,6 +1246,39 @@ def _record_pending_plan_policy_events(
                 executed_target_weight=preserved_weight,
                 details={"closeRemovedPositions": False},
             )
+    if pending_plan.rank_decay_symbols:
+        for symbol, metadata in pending_plan.rank_decay_symbols.items():
+            position = positions.get(symbol)
+            blocked_by_hold = bool(
+                pending_plan.blocked_holding_period_symbols
+                and symbol in pending_plan.blocked_holding_period_symbols
+            )
+            _record_policy_event(
+                policy_event_rows,
+                ts=ts,
+                scope="position",
+                policy_type="position_exit",
+                decision="blocked" if blocked_by_hold else "applied",
+                reason_code="rank_decay",
+                symbol=symbol,
+                position_id=position.position_id if position is not None else None,
+                policy_id=str(metadata.get("ruleId") or ""),
+                observed_value=_maybe_float(metadata.get("ordinal")),
+                threshold_value=_maybe_float(metadata.get("rankThreshold")),
+                action="hold_position" if blocked_by_hold else "schedule_exit",
+                requested_target_weight=0.0,
+                executed_target_weight=(
+                    float(pending_plan.requested_weights.get(symbol, 0.0))
+                    if blocked_by_hold
+                    else 0.0
+                ),
+                details={
+                    "ordinal": metadata.get("ordinal"),
+                    "rankThreshold": metadata.get("rankThreshold"),
+                    "droppedOut": bool(metadata.get("droppedOut")),
+                    "minimumHoldBars": _holding_period_bars(definition),
+                },
+            )
 
 
 def _record_execution_plan_policy_events(
@@ -1060,6 +1334,15 @@ def _pending_plan_from_records(
             target_notional=_maybe_float(row.get("target_notional")),
         )
 
+    rank_decay_symbols = _rank_decay_metadata_by_symbol(
+        records,
+        positions=positions,
+        rule=_active_rank_decay_rule(definition),
+    )
+    for symbol in rank_decay_symbols:
+        requested_weights.pop(symbol, None)
+        targets.pop(symbol, None)
+
     current_weights = _position_weight_map(positions, snapshot_index=snapshot_index, equity=equity)
     locked_symbols: list[str] = []
     locked_weights: dict[str, float] = {}
@@ -1085,7 +1368,7 @@ def _pending_plan_from_records(
 
     if not normalized_policy.close_removed_positions:
         for symbol, position in positions.items():
-            if symbol in targets:
+            if symbol in targets or symbol in rank_decay_symbols:
                 continue
             preserved_weight = float(current_weights.get(symbol, 0.0))
             preserved_removed_weights[symbol] = preserved_weight
@@ -1139,6 +1422,7 @@ def _pending_plan_from_records(
         residual_reason_code=residual_reason_code,
         blocked_holding_period_symbols=locked_weights or None,
         preserved_removed_symbols=preserved_removed_weights or None,
+        rank_decay_symbols=rank_decay_symbols or None,
         current_weights=current_weights,
         partial_rebalance_required=partial_rebalance_required,
         partial_reason_codes=tuple(dict.fromkeys(partial_reason_codes)),
@@ -1311,6 +1595,222 @@ def _record_policy_event(
             "details": details or {},
         }
     )
+
+
+def _strategy_risk_active(state: PolicyRuntimeState, *, bar_index: int) -> bool:
+    if state.strategy_approval_required:
+        return True
+    return state.strategy_cooldown_until_index is not None and bar_index <= state.strategy_cooldown_until_index
+
+
+def _active_strategy_exposure_multiplier(
+    state: PolicyRuntimeState,
+    *,
+    policy: Any,
+    bar_index: int,
+    current_ts: datetime,
+    policy_event_rows: list[dict[str, Any]],
+) -> float:
+    if policy is None or not bool(policy.enabled):
+        return 1.0
+    if state.strategy_approval_required:
+        if (
+            state.strategy_cooldown_until_index is not None
+            and bar_index > state.strategy_cooldown_until_index
+            and not state.strategy_approval_emitted
+        ):
+            _record_policy_event(
+                policy_event_rows,
+                ts=current_ts,
+                scope="strategy",
+                policy_type="reentry",
+                decision="blocked",
+                reason_code="approval_required",
+                action="hold_reduced_exposure",
+            )
+            state.strategy_approval_emitted = True
+        return float(state.strategy_exposure_multiplier)
+    if state.strategy_cooldown_until_index is not None and bar_index > state.strategy_cooldown_until_index:
+        state.strategy_cooldown_until_index = None
+        state.strategy_exposure_multiplier = 1.0
+        state.strategy_freeze_buys = False
+    return float(state.strategy_exposure_multiplier)
+
+
+def _filter_targets_for_position_reentry(
+    target_weights: dict[str, float],
+    *,
+    state: PolicyRuntimeState,
+    policy: Any,
+    current_ts: datetime,
+    bar_index: int,
+    policy_event_rows: list[dict[str, Any]],
+) -> dict[str, float]:
+    if policy is None or not bool(policy.enabled):
+        return target_weights
+
+    filtered: dict[str, float] = {}
+    for symbol, target_weight in target_weights.items():
+        approval_required = symbol in state.position_approval_required
+        cooldown_until = state.position_cooldown_until.get(symbol)
+        cooldown_active = cooldown_until is not None and bar_index <= cooldown_until
+        if approval_required and not cooldown_active:
+            if symbol not in state.position_approval_emitted:
+                _record_policy_event(
+                    policy_event_rows,
+                    ts=current_ts,
+                    scope="position",
+                    policy_type="reentry",
+                    decision="blocked",
+                    reason_code="approval_required",
+                    symbol=symbol,
+                    action="block_reentry",
+                )
+                state.position_approval_emitted.add(symbol)
+            continue
+        if cooldown_active:
+            _record_policy_event(
+                policy_event_rows,
+                ts=current_ts,
+                scope="position",
+                policy_type="reentry",
+                decision="blocked",
+                reason_code="cooldown",
+                symbol=symbol,
+                observed_value=float(max(0, int(cooldown_until) - bar_index)),
+                action="block_reentry",
+            )
+            continue
+        if cooldown_until is not None and bar_index > cooldown_until:
+            state.position_cooldown_until.pop(symbol, None)
+            state.position_approval_emitted.discard(symbol)
+        filtered[symbol] = target_weight
+    return filtered
+
+
+def _active_rank_decay_rule(definition: ResolvedBacktestDefinition) -> Any | None:
+    ranked_rules: list[tuple[int, int, Any]] = []
+    for ordinal, rule in enumerate(definition.strategy_config.exits):
+        if str(rule.type) != "rank_decay":
+            continue
+        ranked_rules.append((int(rule.priority if rule.priority is not None else ordinal), ordinal, rule))
+    if not ranked_rules:
+        return None
+    return sorted(ranked_rules)[0][2]
+
+
+def _rank_decay_metadata_by_symbol(
+    records: Iterable[dict[str, Any]],
+    *,
+    positions: dict[str, PositionState],
+    rule: Any | None,
+) -> dict[str, dict[str, Any]]:
+    if rule is None:
+        return {}
+    threshold = int(rule.rankThreshold or 0)
+    ordinals: dict[str, int] = {}
+    for row in records:
+        symbol = str(row.get("symbol") or "").strip().upper()
+        if not symbol:
+            continue
+        ordinal = row.get("ordinal")
+        if ordinal is None:
+            continue
+        ordinals[symbol] = int(ordinal)
+    metadata: dict[str, dict[str, Any]] = {}
+    for symbol in positions:
+        ordinal = ordinals.get(symbol)
+        if ordinal is None or ordinal > threshold:
+            metadata[symbol] = {
+                "ruleId": str(rule.id),
+                "rankThreshold": threshold,
+                "ordinal": ordinal,
+                "droppedOut": ordinal is None,
+            }
+    return metadata
+
+
+def _apply_strategy_risk_policy(
+    policy: Any,
+    *,
+    state: PolicyRuntimeState,
+    close_equity: float,
+    current_ts: datetime,
+    bar_index: int,
+    policy_event_rows: list[dict[str, Any]],
+) -> None:
+    if policy is None or not bool(policy.enabled) or close_equity <= 0:
+        return
+    if state.strategy_nav_baseline is None:
+        state.strategy_nav_baseline = close_equity
+    if state.strategy_nav_peak is None:
+        state.strategy_nav_peak = close_equity
+    state.strategy_nav_peak = max(float(state.strategy_nav_peak), close_equity)
+
+    if _strategy_risk_active(state, bar_index=bar_index):
+        return
+
+    stop_loss = policy.stopLoss
+    if stop_loss is not None and bool(stop_loss.enabled) and state.strategy_nav_peak > 0:
+        drawdown_pct = (float(state.strategy_nav_peak) - close_equity) / float(state.strategy_nav_peak) * 100.0
+        if drawdown_pct >= float(stop_loss.thresholdPct):
+            if stop_loss.action == "liquidate":
+                state.strategy_exposure_multiplier = 0.0
+            elif stop_loss.action == "freeze_buys":
+                state.strategy_freeze_buys = True
+            else:
+                reduction = float(stop_loss.reductionPct or 0.0) / 100.0
+                state.strategy_exposure_multiplier = max(0.0, state.strategy_exposure_multiplier * (1.0 - reduction))
+            state.strategy_cooldown_until_index = bar_index + int(policy.reentry.cooldownBars or 0)
+            state.strategy_approval_required = bool(policy.reentry.requireApproval)
+            state.strategy_approval_emitted = False
+            state.strategy_nav_baseline = close_equity
+            state.strategy_nav_peak = close_equity
+            _record_policy_event(
+                policy_event_rows,
+                ts=current_ts,
+                scope=str(policy.scope),
+                policy_type="strategy_risk",
+                decision="applied",
+                reason_code="nav_drawdown_stop_loss",
+                policy_id=str(stop_loss.id),
+                observed_value=float(drawdown_pct),
+                threshold_value=float(stop_loss.thresholdPct),
+                action=str(stop_loss.action),
+                details={"cooldownBars": int(policy.reentry.cooldownBars or 0)},
+            )
+            return
+
+    take_profit = policy.takeProfit
+    if take_profit is not None and bool(take_profit.enabled) and state.strategy_nav_baseline > 0:
+        gain_pct = (close_equity / float(state.strategy_nav_baseline) - 1.0) * 100.0
+        if gain_pct >= float(take_profit.thresholdPct):
+            if take_profit.action == "reduce_exposure":
+                reduction = float(take_profit.reductionPct or 0.0) / 100.0
+                state.strategy_exposure_multiplier = max(0.0, state.strategy_exposure_multiplier * (1.0 - reduction))
+                state.strategy_cooldown_until_index = bar_index + int(policy.reentry.cooldownBars or 0)
+                state.strategy_approval_required = bool(policy.reentry.requireApproval)
+                state.strategy_approval_emitted = False
+            else:
+                state.strategy_exposure_multiplier = 1.0
+                state.strategy_freeze_buys = False
+                state.strategy_cooldown_until_index = None
+                state.strategy_approval_required = False
+            state.strategy_nav_baseline = close_equity
+            state.strategy_nav_peak = close_equity
+            _record_policy_event(
+                policy_event_rows,
+                ts=current_ts,
+                scope=str(policy.scope),
+                policy_type="strategy_risk",
+                decision="applied",
+                reason_code="nav_gain_take_profit",
+                policy_id=str(take_profit.id),
+                observed_value=float(gain_pct),
+                threshold_value=float(take_profit.thresholdPct),
+                action=str(take_profit.action),
+                details={"cooldownBars": int(policy.reentry.cooldownBars or 0)},
+            )
 
 
 def _target_quantities_for_pending_targets(
@@ -2507,13 +3007,7 @@ def execute_backtest_run(
         periods_per_year=f"{periods_per_year:.2f}",
         rolling_window_periods=rolling_window_periods,
     )
-    definition = resolve_backtest_definition(
-        dsn,
-        strategy_name=str(run["strategy_name"] or ""),
-        strategy_version=run.get("strategy_version"),
-        regime_model_name=run.get("regime_model_name"),
-        regime_model_version=run.get("regime_model_version"),
-    )
+    definition = resolve_backtest_definition_for_run(dsn, run=run)
     rebalance_policy = NormalizedRebalancePolicy.from_definition(definition)
     schedule = validate_backtest_submission(
         dsn,
@@ -2545,8 +3039,12 @@ def execute_backtest_run(
     )
 
     evaluator = ExitRuleEvaluator()
+    execution_settings = _execution_settings_from_run(run)
     commission_bps, slippage_bps = _costs_from_raw_config(definition.strategy_config_raw)
-    cash = float(definition.strategy_config_raw.get("initialCash") or 100000.0)
+    if execution_settings is not None:
+        commission_bps = float(execution_settings.commissionBps or commission_bps)
+        slippage_bps = float(execution_settings.slippageBps or slippage_bps)
+    cash = float(execution_settings.initialCapital) if execution_settings and execution_settings.initialCapital is not None else float(definition.strategy_config_raw.get("initialCash") or 100000.0)
     gross_cash = float(cash)
     positions: dict[str, PositionState] = {}
     pending_plans: list[ScheduledRebalancePlan] = []
@@ -2567,10 +3065,22 @@ def execute_backtest_run(
     first_signal_computed = False
     latest_requested_residual_cash_weight = 0.0
     latest_executed_residual_cash_weight = 0.0
+    policy_state = PolicyRuntimeState()
+    configured_warmup_bars = max(int(definition.strategy_config.lookbackWindow or 1), 1)
+    if len(schedule) < configured_warmup_bars + 1:
+        warmup_signal_start_index = 0
+    else:
+        last_signalable_index = max(len(schedule) - 2 - rebalance_policy.trade_delay_bars, 0)
+        warmup_signal_start_index = min(
+            max(configured_warmup_bars - 1, 0),
+            last_signalable_index,
+        )
     heartbeat_state: dict[str, Any] = {
         "interval_seconds": _heartbeat_interval_seconds(),
         "last_heartbeat_at": None,
     }
+
+    session_dates = [session_date for session_date, _session_schedule in grouped_schedule_items]
 
     def _enqueue_rebalance_signal(
         *,
@@ -2579,15 +3089,60 @@ def execute_backtest_run(
         snapshot_index: dict[str, pd.Series],
         equity: float,
         signal_bar_index: int,
+        risk_policy: Any | None,
     ) -> None:
         nonlocal last_signal_ts, last_signal_bar_index
+        target_multiplier = _active_strategy_exposure_multiplier(
+            policy_state,
+            policy=risk_policy,
+            bar_index=signal_bar_index,
+            current_ts=current_ts,
+            policy_event_rows=policy_event_rows,
+        )
         ranking = _score_snapshot(
             snapshot,
             definition=definition,
             rebalance_ts=current_ts,
-            target_weight_multiplier=1.0,
+            target_weight_multiplier=target_multiplier,
         )
         ranking_records = ranking.to_dict("records")
+        if risk_policy is not None and bool(risk_policy.enabled):
+            current_weights = _position_weight_map(
+                positions,
+                snapshot_index=snapshot_index,
+                equity=equity,
+            )
+            filtered_targets = _filter_targets_for_position_reentry(
+                {
+                    str(row["symbol"]): float(row["target_weight"])
+                    for row in ranking_records
+                    if bool(row.get("selected"))
+                },
+                state=policy_state,
+                policy=risk_policy,
+                current_ts=current_ts,
+                bar_index=signal_bar_index,
+                policy_event_rows=policy_event_rows,
+            )
+            if policy_state.strategy_freeze_buys:
+                filtered_targets = {
+                    symbol: min(target_weight, current_weights.get(symbol, 0.0))
+                    for symbol, target_weight in filtered_targets.items()
+                    if symbol in current_weights
+                }
+            normalized_records: list[dict[str, Any]] = []
+            for row in ranking_records:
+                updated_row = dict(row)
+                symbol = str(updated_row.get("symbol") or "")
+                if symbol in filtered_targets:
+                    updated_row["selected"] = True
+                    updated_row["target_weight"] = float(filtered_targets[symbol])
+                else:
+                    updated_row["selected"] = False
+                    updated_row["target_weight"] = 0.0
+                    updated_row["target_notional"] = None
+                normalized_records.append(updated_row)
+            ranking_records = normalized_records
         selection_trace_rows.extend(ranking_records)
         pending_plan = _pending_plan_from_records(
             ranking_records,
@@ -2752,6 +3307,7 @@ def execute_backtest_run(
                 model_name=definition.regime_model_name,
                 model_version=definition.regime_model_version,
             )
+            active_risk_policy = definition.strategy_config.strategyRiskPolicy if _gate_is_active(risk_gate_decision) else None
             exit_gate_decision = _gate_decision(
                 definition.strategy_config.exitRegimeGate,
                 regime_row,
@@ -2788,13 +3344,18 @@ def execute_backtest_run(
                 }
             )
             if not first_signal_computed:
-                if _gate_is_active(ranking_gate_decision) and (global_bar_index + 1 + rebalance_policy.trade_delay_bars) < len(schedule):
+                if (
+                    _gate_is_active(ranking_gate_decision)
+                    and global_bar_index >= warmup_signal_start_index
+                    and (global_bar_index + 1 + rebalance_policy.trade_delay_bars) < len(schedule)
+                ):
                     _enqueue_rebalance_signal(
                         current_ts=current_ts,
                         snapshot=snapshot,
                         snapshot_index=snapshot_index,
                         equity=cash,
                         signal_bar_index=global_bar_index,
+                        risk_policy=active_risk_policy,
                     )
                 first_signal_computed = True
                 global_bar_index += 1
@@ -3109,6 +3670,24 @@ def execute_backtest_run(
                 )
                 if closed_position is not None:
                     closed_position_rows.append(closed_position)
+                if active_risk_policy is not None and bool(active_risk_policy.enabled):
+                    cooldown_bars = int(active_risk_policy.reentry.cooldownBars or 0)
+                    if cooldown_bars > 0:
+                        policy_state.position_cooldown_until[symbol] = global_bar_index + cooldown_bars
+                    if bool(active_risk_policy.reentry.requireApproval):
+                        policy_state.position_approval_required.add(symbol)
+                    _record_policy_event(
+                        policy_event_rows,
+                        ts=current_ts,
+                        scope="position",
+                        policy_type="position_exit",
+                        decision="applied",
+                        reason_code=str(evaluation.decision.exit_reason),
+                        symbol=symbol,
+                        position_id=advanced_position.position_id,
+                        policy_id=str(evaluation.decision.rule_id),
+                        action="exit_position",
+                    )
                 if updated_position is not None:
                     positions[symbol] = updated_position
                     continue
@@ -3189,15 +3768,31 @@ def execute_backtest_run(
                     field_name="portfolio_value",
                     details={"researchIntegrityMode": research_integrity_mode, "portfolio_value": close_equity},
                 )
+            if active_risk_policy is not None:
+                _apply_strategy_risk_policy(
+                    active_risk_policy,
+                    state=policy_state,
+                    close_equity=close_equity,
+                    current_ts=current_ts,
+                    bar_index=global_bar_index,
+                    policy_event_rows=policy_event_rows,
+                )
 
             has_future_execution_slot = (global_bar_index + 1 + rebalance_policy.trade_delay_bars) < len(schedule)
-            should_schedule_signal = has_future_execution_slot and _bar_is_signal_eligible(
+            should_schedule_signal = (
+                has_future_execution_slot
+                and global_bar_index >= warmup_signal_start_index
+                and _bar_is_signal_eligible(
                 rebalance_policy=rebalance_policy,
                 session_bar_index=index,
+                session_bar_count=len(session_schedule),
+                session_offset=session_offset,
+                session_dates=session_dates,
                 global_bar_index=global_bar_index,
                 session_ts=current_ts,
                 last_signal_ts=last_signal_ts,
                 last_signal_bar_index=last_signal_bar_index,
+                )
             )
             if should_schedule_signal:
                 if _gate_is_active(ranking_gate_decision):
@@ -3207,6 +3802,7 @@ def execute_backtest_run(
                         snapshot_index=snapshot_index,
                         equity=close_equity,
                         signal_bar_index=global_bar_index,
+                        risk_policy=active_risk_policy,
                     )
             global_bar_index += 1
 

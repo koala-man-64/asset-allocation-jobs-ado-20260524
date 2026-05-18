@@ -10,14 +10,17 @@ from pydantic import ValidationError
 from core.backtest_runtime import (
     BacktestDataQualityError,
     PendingRebalancePlan,
+    PolicyRuntimeState,
     RebalanceTarget,
     ResolvedBacktestDefinition,
+    _apply_strategy_risk_policy,
     _assert_no_duplicate_snapshot_symbols,
     _apply_rebalance_target,
     _apply_trade_to_position,
     _bar_is_signal_eligible,
     _build_intraday_frames_by_timestamp,
     _build_snapshot_symbol_index,
+    _execution_settings_from_run,
     _gate_decision,
     _pending_plan_from_records,
     _prepare_slow_snapshot_frames,
@@ -651,6 +654,20 @@ def test_normalized_rebalance_policy_rejects_conflicting_frequency_sources() -> 
         )
 
 
+def test_normalized_rebalance_policy_accepts_reusable_cadence_fields() -> None:
+    policy = NormalizedRebalancePolicy.from_definition(
+        _definition_with_rebalance_policy(
+            {"cadence": "monthly", "dayRule": "last_trading_day", "anchor": "close"},
+            include_legacy_rebalance=False,
+        )
+    )
+
+    assert policy.frequency == "monthly"
+    assert policy.cadence == "monthly"
+    assert policy.day_rule == "last_trading_day"
+    assert policy.anchor == "close"
+
+
 def test_every_n_bars_signal_eligibility_uses_bar_spacing() -> None:
     policy = NormalizedRebalancePolicy.from_definition(
         _definition_with_rebalance_policy(
@@ -685,6 +702,69 @@ def test_every_n_bars_signal_eligibility_uses_bar_spacing() -> None:
     )
 
 
+def test_reusable_cadence_signal_eligibility_honors_close_and_next_open_anchors() -> None:
+    close_policy = NormalizedRebalancePolicy.from_definition(
+        _definition_with_rebalance_policy(
+            {"cadence": "monthly", "dayRule": "last_trading_day", "anchor": "close"},
+            include_legacy_rebalance=False,
+        )
+    )
+    next_open_policy = NormalizedRebalancePolicy.from_definition(
+        _definition_with_rebalance_policy(
+            {"cadence": "monthly", "dayRule": "last_trading_day", "anchor": "next_open"},
+            include_legacy_rebalance=False,
+        )
+    )
+    session_dates = [
+        datetime(2026, 3, 30, tzinfo=timezone.utc).date(),
+        datetime(2026, 3, 31, tzinfo=timezone.utc).date(),
+        datetime(2026, 4, 1, tzinfo=timezone.utc).date(),
+    ]
+
+    assert _bar_is_signal_eligible(
+        rebalance_policy=close_policy,
+        session_bar_index=2,
+        session_bar_count=3,
+        session_offset=1,
+        session_dates=session_dates,
+        global_bar_index=5,
+        session_ts=datetime(2026, 3, 31, 20, 55, tzinfo=timezone.utc),
+        last_signal_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        last_signal_bar_index=0,
+    )
+    assert _bar_is_signal_eligible(
+        rebalance_policy=next_open_policy,
+        session_bar_index=0,
+        session_bar_count=3,
+        session_offset=2,
+        session_dates=session_dates,
+        global_bar_index=6,
+        session_ts=datetime(2026, 4, 1, 14, 30, tzinfo=timezone.utc),
+        last_signal_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        last_signal_bar_index=0,
+    )
+
+
+def test_execution_settings_from_run_accepts_legacy_assumptions_payload() -> None:
+    settings = _execution_settings_from_run(
+        {
+            "config": {
+                "assumptions": {
+                    "initialCapital": 250_000,
+                    "costModel": "default",
+                    "commissionBps": 2.0,
+                    "slippageBps": 3.0,
+                }
+            }
+        }
+    )
+
+    assert settings is not None
+    assert settings.initialCapital == pytest.approx(250_000)
+    assert settings.executionModel == "simple_bps"
+    assert settings.commissionBps == pytest.approx(2.0)
+
+
 def test_pending_plan_preserves_removed_positions_when_close_removed_positions_disabled() -> None:
     snapshot_index = _build_snapshot_symbol_index(
         pd.DataFrame(
@@ -716,6 +796,94 @@ def test_pending_plan_preserves_removed_positions_when_close_removed_positions_d
     assert pending_plan.requested_weights == {"MSFT": pytest.approx(0.5), "AAPL": pytest.approx(0.5)}
     assert pending_plan.targets["AAPL"].target_quantity == pytest.approx(100.0)
     assert pending_plan.targets["MSFT"].target_weight == pytest.approx(0.5)
+
+
+def test_pending_plan_marks_rank_decay_positions_for_exit() -> None:
+    definition = _definition_with_rebalance_policy({}, rebalance="weekly")
+    strategy_config_raw = {
+        **definition.strategy_config_raw,
+        "topN": 2,
+        "exits": [{"id": "rank-decay-1", "type": "rank_decay", "rankThreshold": 1}],
+    }
+    definition = ResolvedBacktestDefinition(
+        **(
+            definition.__dict__
+            | {
+                "strategy_config": StrategyConfig.model_validate(strategy_config_raw),
+                "strategy_config_raw": strategy_config_raw,
+            }
+        )
+    )
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0, "market_data__close": 100.0},
+                {"symbol": "MSFT", "market_data__open": 100.0, "market_data__close": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=10.0,
+            bars_held=10,
+        )
+    }
+    pending_plan = _pending_plan_from_records(
+        [
+            {"symbol": "MSFT", "selected": True, "ordinal": 1, "target_weight": 0.5, "target_notional": None},
+            {"symbol": "AAPL", "selected": True, "ordinal": 2, "target_weight": 0.5, "target_notional": None},
+        ],
+        positions=positions,
+        snapshot_index=snapshot_index,
+        equity=1_000.0,
+        definition=definition,
+    )
+
+    assert pending_plan.rank_decay_symbols is not None
+    assert pending_plan.rank_decay_symbols["AAPL"]["ordinal"] == 2
+    assert "AAPL" not in pending_plan.requested_weights
+    assert "AAPL" not in pending_plan.targets
+
+
+def test_apply_strategy_risk_policy_reduces_exposure_and_sets_cooldown() -> None:
+    policy = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "strategyRiskPolicy": {
+                "scope": "strategy",
+                "enabled": True,
+                "stopLoss": {
+                    "thresholdPct": 5.0,
+                    "action": "reduce_exposure",
+                    "reductionPct": 50.0,
+                },
+                "reentry": {"cooldownBars": 3, "requireApproval": True},
+            },
+            "exits": [],
+        }
+    ).strategyRiskPolicy
+    assert policy is not None
+
+    state = PolicyRuntimeState(strategy_nav_baseline=100.0, strategy_nav_peak=110.0)
+    policy_event_rows: list[dict[str, object]] = []
+
+    _apply_strategy_risk_policy(
+        policy,
+        state=state,
+        close_equity=100.0,
+        current_ts=datetime(2026, 3, 4, 20, 0, tzinfo=timezone.utc),
+        bar_index=12,
+        policy_event_rows=policy_event_rows,
+    )
+
+    assert state.strategy_exposure_multiplier == pytest.approx(0.5)
+    assert state.strategy_cooldown_until_index == 15
+    assert state.strategy_approval_required is True
+    assert policy_event_rows[0]["reason_code"] == "nav_drawdown_stop_loss"
 
 
 def test_target_quantities_apply_turnover_cap_with_partial_rebalance() -> None:

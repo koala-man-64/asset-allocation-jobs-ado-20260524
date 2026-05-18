@@ -156,6 +156,9 @@ class NormalizedRebalancePolicy:
     frequency: str
     interval_bars: int | None
     execution_timing: str
+    cadence: str | None
+    day_rule: str | None
+    anchor: str | None
     trade_delay_bars: int
     drift_threshold_ratio: float | None
     turnover_cap_ratio: float | None
@@ -182,20 +185,32 @@ class NormalizedRebalancePolicy:
                 "'rebalancePolicy.frequency'."
             )
 
+        cadence = _policy_value(raw_policy, validated_policy, "cadence")
+        cadence = normalize_rebalance_frequency(cadence) if cadence is not None else None
+        day_rule = _policy_value(raw_policy, validated_policy, "dayRule")
+        anchor = _policy_value(raw_policy, validated_policy, "anchor")
+        reusable_fields_present = any(value is not None for value in (cadence, day_rule, anchor))
+        if reusable_fields_present and not all(value is not None for value in (cadence, day_rule, anchor)):
+            raise ValueError("Reusable rebalance policies require cadence, dayRule, and anchor together.")
+
         frequency = raw_frequency or raw_legacy_frequency
+        if cadence is not None:
+            if frequency is not None and frequency != cadence:
+                raise ValueError(
+                    "Conflicting rebalance cadence requested via rebalancePolicy.frequency and "
+                    "rebalancePolicy.cadence."
+                )
+            frequency = cadence
         if frequency is None:
             frequency = normalize_rebalance_frequency(getattr(strategy_config, "rebalance", None))
         if frequency is None:
             frequency = normalize_rebalance_frequency(getattr(validated_policy, "frequency", None))
         if frequency not in _SUPPORTED_FREQUENCIES:
             raise ValueError(f"Unsupported rebalance policy frequency '{frequency}'.")
-
-        for unsupported_key in ("cadence", "dayRule", "anchor"):
-            unsupported_value = _policy_value(raw_policy, validated_policy, unsupported_key)
-            if unsupported_value is not None:
-                raise ValueError(
-                    f"Unsupported rebalance policy field '{unsupported_key}' requested for backtesting."
-                )
+        if day_rule is not None and str(day_rule) not in {"first_trading_day", "last_trading_day"}:
+            raise ValueError(f"Unsupported rebalance policy dayRule '{day_rule}'.")
+        if anchor is not None and str(anchor) not in {"close", "next_open"}:
+            raise ValueError(f"Unsupported rebalance policy anchor '{anchor}'.")
 
         execution_timing = str(
             _policy_value(raw_policy, validated_policy, "executionTiming", default="next_bar_open")
@@ -231,6 +246,9 @@ class NormalizedRebalancePolicy:
             frequency=frequency,
             interval_bars=interval_bars,
             execution_timing=execution_timing,
+            cadence=cadence,
+            day_rule=str(day_rule) if day_rule is not None else None,
+            anchor=str(anchor) if anchor is not None else None,
             trade_delay_bars=trade_delay_bars,
             drift_threshold_ratio=_resolve_bps_pct_alias(
                 raw_policy,
