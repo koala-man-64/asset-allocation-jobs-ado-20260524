@@ -1,6 +1,6 @@
 # DATA
 
-This document is the current data interface contract for AssetAllocation. It covers the canonical persisted datasets written by the Bronze, Silver, and Gold jobs under `tasks/` for the `market`, `finance`, `earnings`, and `price-target` domains, plus the Postgres-backed strategy and ranking control-plane contracts used by the strategies and rankings APIs and UI.
+This document is the current data interface contract for AssetAllocation. It covers the canonical persisted datasets written by the Bronze, Silver, and Gold jobs under `tasks/` for the `market`, `finance`, `earnings`, `price-target`, and Quiver domains, plus the Postgres-backed strategy and ranking control-plane contracts used by the strategies and rankings APIs and UI.
 
 Scope notes:
 
@@ -39,6 +39,9 @@ Scope notes:
 | Bronze | price-target | `price-target-data/buckets/{bucket}` | `symbol` + `obs_date` | Raw analyst target snapshots plus ingestion metadata. |
 | Silver | price-target | `price-target-data/buckets/{bucket}` | `symbol` + `obs_date` | Daily forward-filled target history. |
 | Gold | price-target | `targets/buckets/{bucket}` | `symbol` + `obs_date` | Dispersion and revision features built from Silver targets. |
+| Bronze | quiver raw | `quiver-data/runs/{run_id}/raw/{source_dataset}/buckets/{bucket}.json` | provider payload row | Raw Quiver provider batches persisted per source dataset and alphabet bucket. |
+| Silver | quiver | `quiver-data/{dataset_family}/buckets/{bucket}` | normalized provider row | Canonical Quiver observations with normalized symbol, event time, public-availability time, and provider payload JSON. |
+| Gold | quiver | `quiver/{dataset_family}_daily/buckets/{bucket}` | `symbol` + `as_of_date` | Daily rolling Quiver features for insider trading, institutional holding changes, political trading, government contracts, Wall Street Bets, and patents. |
 | Control plane | strategies | `Postgres table core.strategies` | `name` | Strategy metadata plus validated `StrategyConfig` JSON used by `/strategies` API routes and the React strategy editor. |
 | Control plane | ranking schemas | `Postgres table core.ranking_schemas` | `name` | Validated `RankingSchemaConfig` documents used by `/rankings` API routes, the React ranking workbench, and ranking materialization. |
 | Platinum | strategy rankings | `Postgres table platinum.<strategy_output_table>` | `date` + `symbol` | Materialized cross-sectional symbol ranks per strategy/date generated from a strategy universe plus a ranking schema. |
@@ -53,6 +56,13 @@ The Gold jobs can optionally mirror successful Gold bucket writes into Postgres 
 | `gold.finance_data` | Serving replica of Gold finance features with symbol/date and date/symbol indexes. | `symbol` + `date` |
 | `gold.earnings_data` | Serving replica of Gold earnings features with symbol/date and date/symbol indexes. | `symbol` + `date` |
 | `gold.price_target_data` | Serving replica of Gold price-target features with symbol/obs_date and obs_date/symbol indexes. | `symbol` + `obs_date` |
+| `gold.quiver_political_trading_daily` | Serving replica of daily Quiver political-trading rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_government_contracts_daily` | Serving replica of daily Quiver government-contract rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_insider_trading_daily` | Serving replica of daily Quiver insider-trading rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_institutional_holding_changes_daily` | Serving replica of daily Quiver institutional-holding-change rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_wall_street_bets_daily` | Serving replica of daily Quiver Wall Street Bets rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_patents_daily` | Serving replica of daily Quiver patents rolling features. | `as_of_date` + `symbol` |
+| `gold.quiver_congress_holdings_daily` | Reserved Quiver congress-holdings serving contract; population is blocked until the provider exposes ticker/date fields. | `as_of_date` + `symbol` |
 | `gold.*_by_date` views | By-date accessors over the same physical Gold serving tables. | Same as base table |
 | `core.gold_sync_state` | Per-domain, per-bucket sync checkpoint used to bootstrap full population before incremental skip behavior resumes. | `domain` + `bucket` |
 

@@ -516,3 +516,35 @@ def test_portfolio_regime_activation_gate_migration_adds_attribution_decision_js
 
     assert "ALTER TABLE IF EXISTS core.portfolio_attribution" in text
     assert "ADD COLUMN IF NOT EXISTS regime_activation_json JSONB" in text
+
+
+def test_quiver_gold_postgres_sync_migration_creates_serving_tables_indexes_and_views() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0047_quiver_gold_postgres_sync.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    for table_name in (
+        "quiver_political_trading_daily",
+        "quiver_government_contracts_daily",
+        "quiver_insider_trading_daily",
+        "quiver_institutional_holding_changes_daily",
+        "quiver_wall_street_bets_daily",
+        "quiver_patents_daily",
+        "quiver_congress_holdings_daily",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS gold.{table_name}" in text
+        assert f"CREATE OR REPLACE VIEW gold.{table_name}_by_date AS" in text
+        assert f"GRANT SELECT ON TABLE gold.{table_name} TO backtest_service;" in text
+        assert f"GRANT SELECT ON TABLE gold.{table_name}_by_date TO backtest_service;" in text
+
+    assert "PRIMARY KEY (as_of_date, symbol)" in text
+    assert "mentions_30d INTEGER" in text
+    assert "patent_count_30d INTEGER" in text
+    assert "holding_count_30d INTEGER" in text

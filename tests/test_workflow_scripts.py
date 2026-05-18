@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -27,6 +28,10 @@ def repo_shared_versions() -> tuple[str, str]:
 
 
 CURRENT_CONTRACTS_VERSION, CURRENT_RUNTIME_COMMON_VERSION = repo_shared_versions()
+
+
+def recent_utc_timestamp(*, days_ago: int = 1) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def load_module(relative_path: str, module_name: str) -> ModuleType:
@@ -372,6 +377,7 @@ def test_resolve_release_image_uses_latest_successful_release_artifact(monkeypat
 def test_resolve_release_image_verifies_dispatch_run_provenance(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/workflows/resolve_release_image_digest.py", "resolve_release_image_digest")
     digest = "assetalloc.azurecr.io/asset-allocation-jobs@sha256:" + ("a" * 64)
+    rollback_created_at = recent_utc_timestamp()
 
     def fake_request_json(url: str, token: str) -> dict[str, object]:
         assert token == "test-token"
@@ -394,7 +400,7 @@ def test_resolve_release_image_verifies_dispatch_run_provenance(monkeypatch: pyt
                 "head_branch": "main",
                 "head_sha": "def456",
                 "run_attempt": 1,
-                "created_at": "2026-05-04T12:00:00Z",
+                "created_at": rollback_created_at,
                 "html_url": "https://github.example/runs/22",
             }
         raise AssertionError(f"Unexpected GitHub API request: {url}")
@@ -412,7 +418,7 @@ def test_resolve_release_image_verifies_dispatch_run_provenance(monkeypatch: pyt
                 '{"artifact_kind": "container-image", "repo": "owner/repo", "git_sha": "def456", '
                 '"artifact_ref": "assetalloc.azurecr.io/asset-allocation-jobs:def456", '
                 f'"image_digest": "{digest}", "release_run_id": "22", '
-                '"release_run_attempt": "1", "created_at": "2026-05-04T12:00:00Z"}'
+                f'"release_run_attempt": "1", "created_at": "{rollback_created_at}"}}'
             ),
         )
     monkeypatch.setattr(module, "download_bytes", lambda url, token: buffer.getvalue())
@@ -437,6 +443,7 @@ def test_resolve_release_image_verifies_dispatch_run_provenance(monkeypatch: pyt
 def test_resolve_release_image_rejects_dispatch_digest_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_module("scripts/workflows/resolve_release_image_digest.py", "resolve_release_image_digest")
     digest = "assetalloc.azurecr.io/asset-allocation-jobs@sha256:" + ("a" * 64)
+    rollback_created_at = recent_utc_timestamp()
 
     def fake_request_json(url: str, token: str) -> dict[str, object]:
         if "/git/ref/heads/main" in url:
@@ -448,7 +455,7 @@ def test_resolve_release_image_rejects_dispatch_digest_mismatch(monkeypatch: pyt
                 "conclusion": "success",
                 "head_branch": "main",
                 "head_sha": "def456",
-                "created_at": "2026-05-04T12:00:00Z",
+                "created_at": rollback_created_at,
             }
         if "/actions/runs/22/artifacts" in url:
             return {
@@ -475,7 +482,7 @@ def test_resolve_release_image_rejects_dispatch_digest_mismatch(monkeypatch: pyt
                 '{"artifact_kind": "container-image", "repo": "owner/repo", "git_sha": "def456", '
                 '"artifact_ref": "assetalloc.azurecr.io/asset-allocation-jobs:def456", '
                 f'"image_digest": "{digest}", "release_run_id": "22", '
-                '"release_run_attempt": "1", "created_at": "2026-05-04T12:00:00Z"}'
+                f'"release_run_attempt": "1", "created_at": "{rollback_created_at}"}}'
             ),
         )
     monkeypatch.setattr(module, "download_bytes", lambda url, token: buffer.getvalue())

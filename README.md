@@ -10,8 +10,8 @@ Runtime-owned jobs repository for:
 Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
-python -m pip install asset-allocation-contracts==3.38.0
-python -m pip install asset-allocation-runtime-common==3.17.0
+python -m pip install asset-allocation-contracts==3.40.0
+python -m pip install asset-allocation-runtime-common==3.18.1
 python scripts/run_quality_gate.py check-fast
 ```
 
@@ -49,6 +49,9 @@ Quiver runs as a control-plane-gated Bronze/Silver/Gold pipeline in this repo.
 - Quiver feed coverage includes live/global insider trading, Wall Street Bets, and patents, plus ticker-rotated historical Wall Street Bets and patents during manual backfills.
 - The ticker universe is resolved directly from Postgres for both scheduled and manual runs.
 - Bronze and Silver persist under `quiver-data/...`; Gold persists under `quiver/...`.
+- Gold writes rolling daily feature datasets for `insider_trading`, `institutional_holding_changes`, `political_trading`, `government_contracts`, `wall_street_bets`, and `patents`.
+- When `POSTGRES_DSN` is configured, those six Gold datasets are also mirrored into dedicated Postgres serving tables under `gold.quiver_*_daily`.
+- `congress_holdings` has a reserved Gold/Postgres serving contract but remains blocked upstream until Quiver exposes provider-backed ticker and date/public-availability fields.
 
 Key Quiver envs:
 

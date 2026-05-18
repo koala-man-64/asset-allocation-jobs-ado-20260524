@@ -8,6 +8,7 @@ Gold Delta remains the source of truth. The gold jobs now replicate successful b
   - `[deploy/sql/postgres/migrations/0019_gold_postgres_sync.sql](/mnt/c/Users/rdpro/Projects/AssetAllocation/deploy/sql/postgres/migrations/0019_gold_postgres_sync.sql)`
   - `[deploy/sql/postgres/migrations/0024_add_gold_earnings_calendar_columns.sql](/mnt/c/Users/rdpro/Projects/AssetAllocation/deploy/sql/postgres/migrations/0024_add_gold_earnings_calendar_columns.sql)`
   - `[deploy/sql/postgres/migrations/0027_add_gold_market_structure_features.sql](/mnt/c/Users/rdpro/Projects/AssetAllocation/deploy/sql/postgres/migrations/0027_add_gold_market_structure_features.sql)`
+  - `[deploy/sql/postgres/migrations/0047_quiver_gold_postgres_sync.sql](/mnt/c/Users/rdpro/Projects/AssetAllocation/deploy/sql/postgres/migrations/0047_quiver_gold_postgres_sync.sql)`
 - Shared sync helper: `[tasks/common/postgres_gold_sync.py](/mnt/c/Users/rdpro/Projects/AssetAllocation/tasks/common/postgres_gold_sync.py)`
 - Column metadata catalog:
   - migration: `[deploy/sql/postgres/migrations/0031_gold_column_lookup.sql](/mnt/c/Users/rdpro/Projects/AssetAllocation/deploy/sql/postgres/migrations/0031_gold_column_lookup.sql)`
@@ -18,12 +19,20 @@ Gold Delta remains the source of truth. The gold jobs now replicate successful b
   - `gold.finance_data`
   - `gold.earnings_data`
   - `gold.price_target_data`
+  - `gold.quiver_political_trading_daily`
+  - `gold.quiver_government_contracts_daily`
+  - `gold.quiver_insider_trading_daily`
+  - `gold.quiver_institutional_holding_changes_daily`
+  - `gold.quiver_wall_street_bets_daily`
+  - `gold.quiver_patents_daily`
+  - `gold.quiver_congress_holdings_daily`
 - Control table: `core.gold_sync_state`
 - By-date views:
   - `gold.market_data_by_date`
   - `gold.finance_data_by_date`
   - `gold.earnings_data_by_date`
   - `gold.price_target_data_by_date`
+  - `gold.quiver_*_daily_by_date`
 
 ## Runtime Rules
 
@@ -104,6 +113,18 @@ pwsh ./scripts/apply_postgres_migrations.ps1
 ```
 
 The first successful run seeds `core.gold_sync_state`. After that, unchanged buckets resume normal incremental skipping.
+
+## Quiver Gold Notes
+
+- `gold-quiver-data-job` now mirrors the supported Quiver Gold daily datasets into dedicated Postgres serving tables.
+- Active serving datasets:
+  - `political_trading`
+  - `government_contracts`
+  - `insider_trading`
+  - `institutional_holding_changes`
+  - `wall_street_bets`
+  - `patents`
+- `congress_holdings` has a reserved serving table and sync contract, but jobs intentionally skip population today because Quiver's documented live response exposes `Politician`, `Holdings`, and `Type` only, without provider-backed ticker or date/public-availability fields.
 
 `gold.earnings_data` now includes future-aware calendar columns in addition to the historical surprise metrics:
 - `next_earnings_date`

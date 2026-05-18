@@ -992,10 +992,7 @@ def test_regime_context_surfaces_primary_regime_and_signals_observationally() ->
 
 
 def test_regime_gate_decision_activates_and_blocks_expected_regimes() -> None:
-    gate = {
-        "activeInRegimes": ["trending_up"],
-        "inactiveInRegimes": ["liquidity_stress"],
-    }
+    gate = {"blockedRegimes": ["liquidity_stress"]}
 
     active_decision = _gate_decision(
         gate,
@@ -1019,16 +1016,26 @@ def test_regime_gate_decision_activates_and_blocks_expected_regimes() -> None:
 
 
 def test_regime_gate_decision_blocks_missing_backtest_snapshot() -> None:
+    with pytest.raises(ValueError, match="regime snapshot is required"):
+        _gate_decision(
+            {"blockedRegimes": ["liquidity_stress"]},
+            None,
+            model_name="default-regime",
+            model_version=1,
+        )
+
+
+def test_regime_gate_decision_empty_block_list_stays_active_without_snapshot() -> None:
     decision = _gate_decision(
-        {"activeInRegimes": ["trending_up"]},
+        {"blockedRegimes": []},
         None,
         model_name="default-regime",
         model_version=1,
     )
 
-    assert decision["state"] == "inactive"
-    assert decision["reasonCode"] == "missing_regime_snapshot"
-    assert decision["targetWeightMultiplier"] == pytest.approx(0.0)
+    assert decision["state"] == "active"
+    assert decision["reasonCode"] == "allowed_regime"
+    assert decision["targetWeightMultiplier"] == pytest.approx(1.0)
 
 
 def test_strategy_config_rejects_legacy_default_regime_policy() -> None:

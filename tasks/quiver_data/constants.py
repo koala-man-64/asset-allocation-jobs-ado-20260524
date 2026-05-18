@@ -10,10 +10,13 @@ try:
         QUIVER_DATASET_FAMILIES,
         QUIVER_EVENT_TIME_FIELDS,
         QUIVER_FORWARD_LOOKING_COLUMNS,
+        QUIVER_GOLD_DATASET_BLOCKERS,
         QUIVER_GOLD_FEATURE_DATASETS,
         QUIVER_PUBLIC_AVAILABILITY_FIELDS,
         QUIVER_SYMBOL_FIELD_HINTS,
         normalize_quiver_dataset,
+        quiver_gold_dataset_blocker,
+        validate_quiver_gold_dataset,
     )
 except Exception:
     QUIVER_DATASET_FAMILIES = (
@@ -34,6 +37,9 @@ except Exception:
         "government_contracts",
         "insider_trading",
         "institutional_holding_changes",
+        "wall_street_bets",
+        "patents",
+        "congress_holdings",
     )
     QUIVER_PUBLIC_AVAILABILITY_FIELDS = {
         "political_trading": "ReportDate",
@@ -74,29 +80,27 @@ except Exception:
         "wall_street_bets": ("Ticker",),
         "patents": ("Ticker",),
     }
+    QUIVER_GOLD_DATASET_BLOCKERS = {
+        "congress_holdings": (
+            "Provider schema does not expose a ticker or event/public-availability timestamp. "
+            "The official live congress holdings response only includes Politician, Holdings, and Type."
+        )
+    }
     QUIVER_FORWARD_LOOKING_COLUMNS = frozenset({"ExcessReturn", "PriceChange", "SPYChange", "excess_return", "price_change", "spy_change"})
 
     def normalize_quiver_dataset(dataset: str) -> str:
         return str(dataset or "").strip().lower().replace("-", "_").replace(" ", "_")
 
+    def quiver_gold_dataset_blocker(dataset: str) -> str:
+        return str(QUIVER_GOLD_DATASET_BLOCKERS.get(normalize_quiver_dataset(dataset), "") or "")
 
-_LOCAL_QUIVER_DATASET_FAMILIES: Final[tuple[str, ...]] = ("wall_street_bets", "patents")
-QUIVER_DATASET_FAMILIES = tuple(dict.fromkeys((*QUIVER_DATASET_FAMILIES, *_LOCAL_QUIVER_DATASET_FAMILIES)))
-QUIVER_PUBLIC_AVAILABILITY_FIELDS = {
-    **QUIVER_PUBLIC_AVAILABILITY_FIELDS,
-    "wall_street_bets": "Time",
-    "patents": "Date",
-}
-QUIVER_EVENT_TIME_FIELDS = {
-    **QUIVER_EVENT_TIME_FIELDS,
-    "wall_street_bets": "Time",
-    "patents": "Date",
-}
-QUIVER_SYMBOL_FIELD_HINTS = {
-    **QUIVER_SYMBOL_FIELD_HINTS,
-    "wall_street_bets": ("Ticker",),
-    "patents": ("Ticker",),
-}
+    def validate_quiver_gold_dataset(dataset: str) -> None:
+        key = normalize_quiver_dataset(dataset)
+        if key not in QUIVER_GOLD_FEATURE_DATASETS:
+            raise ValueError(f"Unsupported Quiver gold dataset family: {dataset!r}.")
+        blocker = quiver_gold_dataset_blocker(key)
+        if blocker:
+            raise ValueError(f"Quiver gold dataset {key!r} is blocked: {blocker}")
 
 
 def normalize_quiver_dataset(dataset: str) -> str:
@@ -199,6 +203,14 @@ def public_availability_field(dataset_family: str) -> str:
 
 def event_time_field(dataset_family: str) -> str:
     return str(QUIVER_EVENT_TIME_FIELDS.get(normalize_quiver_dataset(dataset_family), "") or "")
+
+
+def gold_dataset_blocker(dataset_family: str) -> str:
+    return str(quiver_gold_dataset_blocker(normalize_quiver_dataset(dataset_family)) or "")
+
+
+def ensure_gold_dataset_supported(dataset_family: str) -> None:
+    validate_quiver_gold_dataset(normalize_quiver_dataset(dataset_family))
 
 
 def normalize_bucket(symbol: str | None) -> str:

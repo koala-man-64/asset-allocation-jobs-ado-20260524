@@ -253,6 +253,25 @@ def _rolling_features(daily: pd.DataFrame, *, value_columns: list[str], windows:
     return merged
 
 
+def _build_daily_activity_features(
+    frame: pd.DataFrame,
+    *,
+    value_column: str,
+    value_series: pd.Series,
+) -> pd.DataFrame:
+    base = _daily_base(feature_safe_frame(frame))
+    if base.empty:
+        return pd.DataFrame(columns=["as_of_date", "symbol"])
+    base[value_column] = value_series.loc[base.index]
+    daily = (
+        base.groupby(["as_of_date", "symbol"], as_index=False)[[value_column]]
+        .sum()
+        .sort_values(["symbol", "as_of_date"])
+    )
+    daily["active_days"] = 1
+    return _rolling_features(daily, value_columns=[value_column, "active_days"], windows=(30, 90))
+
+
 def build_insider_trading_features(frame: pd.DataFrame) -> pd.DataFrame:
     base = _daily_base(feature_safe_frame(frame))
     if base.empty:
@@ -337,6 +356,25 @@ def build_government_contract_features(frame: pd.DataFrame) -> pd.DataFrame:
         .sort_values(["symbol", "as_of_date"])
     )
     return _rolling_features(daily, value_columns=["award_count", "award_amount", "large_award_flag"], windows=(30, 90))
+
+
+def build_wall_street_bets_features(frame: pd.DataFrame) -> pd.DataFrame:
+    safe = feature_safe_frame(frame)
+    mentions = pd.to_numeric(_series(safe, "mentions", 0.0), errors="coerce").fillna(0.0)
+    return _build_daily_activity_features(safe, value_column="mentions", value_series=mentions)
+
+
+def build_patent_features(frame: pd.DataFrame) -> pd.DataFrame:
+    safe = feature_safe_frame(frame)
+    patent_counts = pd.Series([1.0] * len(safe), index=safe.index, dtype="float64")
+    return _build_daily_activity_features(safe, value_column="patent_count", value_series=patent_counts)
+
+
+def build_congress_holdings_features(frame: pd.DataFrame) -> pd.DataFrame:
+    constants.ensure_gold_dataset_supported("congress_holdings")
+    safe = feature_safe_frame(frame)
+    holding_counts = pd.Series([1.0] * len(safe), index=safe.index, dtype="float64")
+    return _build_daily_activity_features(safe, value_column="holding_count", value_series=holding_counts)
 
 
 def bucket_rows(source_dataset: str, dataset_family: str, rows: list[dict[str, Any]], *, requested_symbol: str | None = None) -> dict[str, dict[str, Any]]:

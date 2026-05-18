@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from tasks.quiver_data import constants
 from tasks.quiver_data.transform import (
+    build_congress_holdings_features,
     build_government_contract_features,
     build_insider_trading_features,
+    build_patent_features,
     build_political_trading_features,
+    build_wall_street_bets_features,
     bucket_rows,
     feature_safe_frame,
     normalize_bronze_batch,
@@ -165,6 +169,62 @@ def test_build_government_contract_features_flags_large_awards() -> None:
     features = build_government_contract_features(frame)
 
     assert features.iloc[0]["large_award_flag_30d"] == 1
+
+
+def test_build_wall_street_bets_features_generate_mentions_and_active_day_rollups() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "symbol": "TSLA",
+                "public_availability_time": "2026-04-01T00:00:00Z",
+                "mentions": 11,
+            },
+            {
+                "symbol": "TSLA",
+                "public_availability_time": "2026-04-10T00:00:00Z",
+                "mentions": 7,
+            },
+        ]
+    )
+
+    features = build_wall_street_bets_features(frame)
+
+    assert features.iloc[-1]["mentions_30d"] == 18
+    assert features.iloc[-1]["active_days_30d"] == 2
+
+
+def test_build_patent_features_generate_counts_and_active_day_rollups() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "symbol": "IBM",
+                "public_availability_time": "2026-04-01T00:00:00Z",
+            },
+            {
+                "symbol": "IBM",
+                "public_availability_time": "2026-04-03T00:00:00Z",
+            },
+        ]
+    )
+
+    features = build_patent_features(frame)
+
+    assert features.iloc[-1]["patent_count_30d"] == 2
+    assert features.iloc[-1]["active_days_30d"] == 2
+
+
+def test_build_congress_holdings_features_fail_fast_when_contract_mapping_is_blocked() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "symbol": "AAPL",
+                "public_availability_time": "2026-04-01T00:00:00Z",
+            }
+        ]
+    )
+
+    with pytest.raises(ValueError, match="congress_holdings"):
+        build_congress_holdings_features(frame)
 
 
 def test_government_contract_summary_rows_can_build_features_after_normalization() -> None:
