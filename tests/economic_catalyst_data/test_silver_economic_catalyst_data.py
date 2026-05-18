@@ -601,7 +601,10 @@ def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
     assert saved_success["metadata"]["candidate_blob_count"] == 2
     assert saved_success["metadata"]["remaining_candidate_blob_count"] == 1
     assert saved_success["metadata"]["staged_blobs_committed"] == 1
-    assert artifact_metadata == {}
+    assert artifact_metadata["status"] == "partial_checkpoint"
+    assert artifact_metadata["reason"] == "remaining_backlog"
+    assert artifact_metadata["publishedThisRun"] is True
+    assert artifact_metadata["downstreamTriggerAllowed"] is False
 
 
 def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> None:
@@ -727,7 +730,10 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
         "economic-catalyst/runs/new/raw/nasdaq_tables/macro.json",
     ]
     assert "cleared" not in saved_candidate_cache
-    assert artifact_metadata == {}
+    assert artifact_metadata["status"] == "partial_checkpoint"
+    assert artifact_metadata["reason"] == "remaining_backlog"
+    assert artifact_metadata["publishedThisRun"] is True
+    assert artifact_metadata["downstreamTriggerAllowed"] is False
 
 
 def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:

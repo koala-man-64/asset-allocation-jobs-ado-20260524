@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable, Sequence
+from urllib.parse import urlparse
 
 import pandas as pd
 
@@ -42,6 +44,15 @@ APPLY_CONFIGS: tuple[ApplyConfig, ...] = (
         ("as_of_date",),
     ),
 )
+
+
+def postgres_target_fingerprint(dsn: str) -> str:
+    parsed = urlparse(str(dsn or "").strip())
+    host = str(parsed.hostname or "").strip().lower()
+    port = str(parsed.port or "").strip()
+    database = str(parsed.path or "").strip().lstrip("/")
+    payload = f"{parsed.scheme}|{host}|{port}|{database}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _quote(identifier: str) -> str:
@@ -197,6 +208,7 @@ def replace_postgres_tables(
     mentions: pd.DataFrame,
     entity_daily: pd.DataFrame,
     regime_macro_inputs_daily: pd.DataFrame,
+    apply_tables: Sequence[str] | None = None,
 ) -> None:
     frames = {
         "gold.economic_catalyst_events": events,
@@ -207,10 +219,13 @@ def replace_postgres_tables(
         "gold.economic_catalyst_entity_daily": entity_daily,
         "gold.regime_macro_inputs_daily": regime_macro_inputs_daily,
     }
+    selected_tables = {str(table).strip() for table in (apply_tables or ()) if str(table).strip()}
     with connect(dsn) as conn:
         with conn.cursor() as cur:
             _ensure_connection_is_writable(cur)
             for config in APPLY_CONFIGS:
+                if selected_tables and config.table not in selected_tables:
+                    continue
                 _apply_table(cur, config=config, frame=frames[config.table])
 
 

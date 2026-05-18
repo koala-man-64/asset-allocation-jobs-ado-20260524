@@ -199,7 +199,7 @@ def test_load_market_series_queries_canonical_and_provider_aliases(monkeypatch: 
     assert set(market_series["symbol"]) == set(REGIME_REQUIRED_MARKET_SYMBOLS)
 
 
-def test_load_macro_inputs_supplements_rates_event_flag_from_catalyst_entity_daily(
+def test_load_macro_inputs_reads_producer_owned_macro_table_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executed_queries: list[str] = []
@@ -207,17 +207,10 @@ def test_load_macro_inputs_supplements_rates_event_flag_from_catalyst_entity_dai
     def _fake_read_sql_query(sql: str, _conn: object, params=None):
         del params
         executed_queries.append(sql)
+        if "FROM core.economic_catalyst_source_state" in sql:
+            return pd.DataFrame([{"metadata": {"readinessReady": True, "applyStatus": "applied"}}])
         if "FROM gold.regime_macro_inputs_daily" in sql:
-            return pd.DataFrame([_macro_row("2026-03-20", rates_event_flag=pd.NA)])
-        if "FROM gold.economic_catalyst_entity_daily" in sql:
-            return pd.DataFrame(
-                [
-                    {
-                        "as_of_date": "2026-03-20",
-                        "rates_event_flag": True,
-                    }
-                ]
-            )
+            return pd.DataFrame([_macro_row("2026-03-20", rates_event_flag=True)])
         raise AssertionError(f"Unexpected query: {sql}")
 
     monkeypatch.setattr(regime_job, "connect", lambda _dsn: _FakeConnection(_FakeCursor()))
@@ -227,8 +220,38 @@ def test_load_macro_inputs_supplements_rates_event_flag_from_catalyst_entity_dai
 
     assert len(macro_inputs) == 1
     assert bool(macro_inputs.iloc[0]["rates_event_flag"]) is True
+    assert any("FROM core.economic_catalyst_source_state" in query for query in executed_queries)
     assert any("FROM gold.regime_macro_inputs_daily" in query for query in executed_queries)
-    assert any("FROM gold.economic_catalyst_entity_daily" in query for query in executed_queries)
+
+
+def test_load_macro_inputs_fails_when_producer_state_marks_macro_inputs_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_read_sql_query(sql: str, _conn: object, params=None):
+        del params
+        if "FROM core.economic_catalyst_source_state" in sql:
+            return pd.DataFrame(
+                [
+                    {
+                        "metadata": {
+                            "readinessReady": False,
+                            "readinessReason": "no_complete_rows",
+                            "coverageStatus": "partial",
+                            "applyStatus": "skipped_blocked",
+                            "latestCompleteAsOfDate": None,
+                        }
+                    }
+                ]
+            )
+        if "FROM gold.regime_macro_inputs_daily" in sql:
+            return pd.DataFrame([_macro_row("2026-03-20")])
+        raise AssertionError(f"Unexpected query: {sql}")
+
+    monkeypatch.setattr(regime_job, "connect", lambda _dsn: _FakeConnection(_FakeCursor()))
+    monkeypatch.setattr(regime_job.pd, "read_sql_query", _fake_read_sql_query)
+
+    with pytest.raises(RuntimeError, match="producer readiness is blocked"):
+        regime_job._load_macro_inputs("postgresql://test")
 
 
 def test_validate_required_market_series_reports_missing_symbols() -> None:
@@ -448,14 +471,12 @@ def test_write_storage_parquet_outputs_writes_macro_and_regime_surfaces(monkeypa
     ]
 
 
-def test_replace_postgres_tables_uses_staged_apply_for_macro_and_regime_tables(
+def test_replace_postgres_tables_uses_staged_apply_for_regime_tables_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cursor = _FakeCursor(
         fetchone_rows=[("off",), ("off",), (False,)],
         rowcount_map={
-            "DELETE FROM gold.regime_macro_inputs_daily AS target": 1,
-            "INSERT INTO gold.regime_macro_inputs_daily AS target": 1,
             "DELETE FROM gold.regime_inputs_daily AS target": 1,
             "INSERT INTO gold.regime_inputs_daily AS target": 1,
             "DELETE FROM gold.regime_history AS target": 8,
@@ -480,7 +501,6 @@ def test_replace_postgres_tables_uses_staged_apply_for_macro_and_regime_tables(
 
     regime_job._replace_postgres_tables(
         "postgresql://test",
-        macro_inputs=pd.DataFrame([_macro_row("2026-03-20")]),
         inputs=pd.DataFrame(
             [
                 {
@@ -579,14 +599,12 @@ def test_replace_postgres_tables_uses_staged_apply_for_macro_and_regime_tables(
 
     assert copied_tables == [
         "pg_temp.regime_active_models_scope",
-        "pg_temp.regime_stage_regime_macro_inputs_daily",
         "pg_temp.regime_stage_regime_inputs_daily",
         "pg_temp.regime_stage_regime_history",
         "pg_temp.regime_stage_regime_latest",
         "pg_temp.regime_stage_regime_transitions",
     ]
-    assert sum("gold_regime_postgres_apply_stats" in message for message in messages) == 5
-    assert any("DELETE FROM gold.regime_macro_inputs_daily AS target" in sql for sql, _params in cursor.executed)
+    assert sum("gold_regime_postgres_apply_stats" in message for message in messages) == 4
     assert any("DELETE FROM gold.regime_history AS target" in sql for sql, _params in cursor.executed)
 
 

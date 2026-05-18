@@ -11,7 +11,11 @@ from asset_allocation_runtime_common.market_data import core as mdc
 from tasks.common.watermarks import save_last_success
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data.config import EconomicCatalystConfig
-from tasks.economic_catalyst_data.postgres_sync import replace_postgres_tables, upsert_source_state
+from tasks.economic_catalyst_data.postgres_sync import (
+    postgres_target_fingerprint,
+    replace_postgres_tables,
+    upsert_source_state,
+)
 from tasks.economic_catalyst_data.storage import load_parquet_snapshot, write_domain_artifact, write_parquet_snapshot
 from tasks.economic_catalyst_data.transform import build_entity_daily
 
@@ -103,7 +107,49 @@ def _rates_event_flags(entity_daily: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def summarize_regime_macro_inputs(frame: pd.DataFrame) -> dict[str, object]:
+def _regime_required_field_freshness(
+    latest_macro_observations: pd.DataFrame,
+    *,
+    observed_at: datetime,
+) -> dict[str, dict[str, object]]:
+    observed_date = observed_at.astimezone(timezone.utc).date()
+    field_freshness: dict[str, dict[str, object]] = {}
+    required_fields = tuple(constants.FRED_MACRO_OBSERVATION_SERIES.values())
+    for field_name in required_fields:
+        field_rows = latest_macro_observations.loc[
+            latest_macro_observations.get("field_name").astype("string").str.strip() == field_name
+        ].copy()
+        if field_rows.empty:
+            field_freshness[field_name] = {
+                "latestAsOfDate": None,
+                "lagDays": None,
+                "rowCount": 0,
+            }
+            continue
+        latest_as_of_date = max(field_rows["as_of_date"].tolist())
+        field_freshness[field_name] = {
+            "latestAsOfDate": latest_as_of_date.isoformat(),
+            "lagDays": int((observed_date - latest_as_of_date).days),
+            "rowCount": int(len(field_rows)),
+        }
+    return field_freshness
+
+
+def _regime_macro_max_staleness_days() -> int:
+    raw = str(os.environ.get("GOLD_ECONOMIC_CATALYST_REGIME_MAX_STALENESS_DAYS") or "").strip()
+    if not raw:
+        return 5
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 5
+
+
+def summarize_regime_macro_inputs(
+    frame: pd.DataFrame,
+    *,
+    computed_at: datetime | None = None,
+) -> dict[str, object]:
     monitored_columns = (
         "rate_2y",
         "rate_10y",
@@ -114,6 +160,18 @@ def summarize_regime_macro_inputs(frame: pd.DataFrame) -> dict[str, object]:
     )
     if frame is None:
         frame = _empty_regime_macro_inputs()
+    observed_at = computed_at or datetime.now(timezone.utc)
+    observed_date = observed_at.astimezone(timezone.utc).date()
+    field_freshness = (
+        dict(frame.attrs.get("field_freshness") or {})
+        if hasattr(frame, "attrs")
+        else {}
+    )
+    future_row_count = (
+        int(frame.attrs.get("future_row_count") or 0)
+        if hasattr(frame, "attrs")
+        else 0
+    )
 
     missing_columns = [column for column in monitored_columns if column not in frame.columns]
     non_null_rows: dict[str, int] = {}
@@ -130,16 +188,34 @@ def summarize_regime_macro_inputs(frame: pd.DataFrame) -> dict[str, object]:
         date_min = None
         date_max = None
         rates_event_days = 0
+        latest_complete_as_of_date = None
+        latest_complete_lag_days = None
     else:
         required_present = [column for column in monitored_columns if column in frame.columns]
+        complete_mask = (
+            frame.loc[:, required_present].notna().all(axis=1)
+            if required_present
+            else pd.Series(False, index=frame.index, dtype="bool")
+        )
         if required_present:
-            complete_rows = int(frame.loc[:, required_present].notna().all(axis=1).sum())
+            complete_rows = int(complete_mask.sum())
         else:
             complete_rows = 0
 
         dates = pd.to_datetime(frame.get("as_of_date"), errors="coerce").dropna()
         date_min = dates.min().date().isoformat() if not dates.empty else None
         date_max = dates.max().date().isoformat() if not dates.empty else None
+        complete_dates = pd.to_datetime(frame.loc[complete_mask, "as_of_date"], errors="coerce").dropna()
+        latest_complete_as_of_date = (
+            complete_dates.max().date().isoformat()
+            if not complete_dates.empty
+            else None
+        )
+        latest_complete_lag_days = (
+            int((observed_date - complete_dates.max().date()).days)
+            if not complete_dates.empty
+            else None
+        )
         if "rates_event_flag" in frame.columns:
             rates_event_days = int(frame["rates_event_flag"].astype("boolean").fillna(False).sum())
         else:
@@ -152,9 +228,13 @@ def summarize_regime_macro_inputs(frame: pd.DataFrame) -> dict[str, object]:
         "completeRows": complete_rows,
         "dateMin": date_min,
         "dateMax": date_max,
+        "latestCompleteAsOfDate": latest_complete_as_of_date,
+        "latestCompleteLagDays": latest_complete_lag_days,
         "ratesEventDays": rates_event_days,
+        "futureRowCount": future_row_count,
         "missingColumns": missing_columns,
         "nonNullRows": non_null_rows,
+        "fieldFreshness": field_freshness,
     }
 
 
@@ -173,9 +253,23 @@ def _format_regime_macro_coverage(coverage: dict[str, object]) -> str:
         f"complete_rows={int(coverage.get('completeRows') or 0)} "
         f"date_min={_format_optional(coverage.get('dateMin'))} "
         f"date_max={_format_optional(coverage.get('dateMax'))} "
+        f"latest_complete_as_of_date={_format_optional(coverage.get('latestCompleteAsOfDate'))} "
+        f"latest_complete_lag_days={_format_optional(coverage.get('latestCompleteLagDays'))} "
         f"rates_event_days={int(coverage.get('ratesEventDays') or 0)} "
+        f"future_row_count={int(coverage.get('futureRowCount') or 0)} "
         f"non_null={non_null_text} "
         f"missing_columns={missing_text or 'none'}"
+    )
+
+
+def _format_regime_macro_readiness(readiness: dict[str, object]) -> str:
+    stale_fields = readiness.get("staleRequiredFields")
+    stale_text = ",".join(str(item) for item in stale_fields) if isinstance(stale_fields, list) else "none"
+    return (
+        f"ready={str(bool(readiness.get('ready'))).lower()} "
+        f"reason={_format_optional(readiness.get('reason'))} "
+        f"max_staleness_days={int(readiness.get('maxStalenessDays') or 0)} "
+        f"stale_required_fields={stale_text or 'none'}"
     )
 
 
@@ -185,7 +279,15 @@ def build_regime_macro_inputs_daily(
     entity_daily: pd.DataFrame,
     computed_at: datetime | None = None,
 ) -> pd.DataFrame:
+    observed_at = computed_at or datetime.now(timezone.utc)
     latest = _latest_macro_observations(macro_observations)
+    field_freshness = _regime_required_field_freshness(latest, observed_at=observed_at)
+    future_row_count = 0
+    if not latest.empty:
+        cutoff_date = observed_at.astimezone(timezone.utc).date()
+        future_mask = latest["as_of_date"] > cutoff_date
+        future_row_count = int(future_mask.sum())
+        latest = latest.loc[~future_mask].copy()
     if latest.empty:
         macro_frame = pd.DataFrame(columns=["as_of_date", *constants.FRED_MACRO_OBSERVATION_SERIES.values()])
     else:
@@ -205,7 +307,10 @@ def build_regime_macro_inputs_daily(
             macro_frame[column] = pd.NA
 
     if macro_frame.empty:
-        return _empty_regime_macro_inputs()
+        out = _empty_regime_macro_inputs()
+        out.attrs["future_row_count"] = future_row_count
+        out.attrs["field_freshness"] = field_freshness
+        return out
 
     macro_frame["rate_2y"] = pd.to_numeric(macro_frame["rate_2y"], errors="coerce")
     macro_frame["rate_10y"] = pd.to_numeric(macro_frame["rate_10y"], errors="coerce")
@@ -226,11 +331,60 @@ def build_regime_macro_inputs_daily(
     macro_frame["rates_event_flag"] = macro_frame["rates_event_flag"].astype("boolean").fillna(False).astype(bool)
     macro_frame = macro_frame.sort_values("as_of_date").reset_index(drop=True)
 
-    macro_frame["computed_at"] = computed_at or datetime.now(timezone.utc)
+    macro_frame["computed_at"] = observed_at
     for column in constants.REGIME_MACRO_INPUT_COLUMNS:
         if column not in macro_frame.columns:
             macro_frame[column] = pd.NA
-    return macro_frame.loc[:, list(constants.REGIME_MACRO_INPUT_COLUMNS)].copy()
+    out = macro_frame.loc[:, list(constants.REGIME_MACRO_INPUT_COLUMNS)].copy()
+    out.attrs["future_row_count"] = future_row_count
+    out.attrs["field_freshness"] = field_freshness
+    return out
+
+
+def evaluate_regime_macro_readiness(
+    frame: pd.DataFrame,
+    *,
+    computed_at: datetime,
+) -> dict[str, object]:
+    coverage = summarize_regime_macro_inputs(frame, computed_at=computed_at)
+    max_staleness_days = _regime_macro_max_staleness_days()
+    field_freshness = coverage.get("fieldFreshness") if isinstance(coverage.get("fieldFreshness"), dict) else {}
+    stale_required_fields = [
+        field_name
+        for field_name in constants.FRED_MACRO_OBSERVATION_SERIES.values()
+        if not isinstance(field_freshness.get(field_name), dict)
+        or field_freshness[field_name].get("lagDays") is None
+        or int(field_freshness[field_name]["lagDays"]) > max_staleness_days
+    ]
+    latest_complete_lag_days = coverage.get("latestCompleteLagDays")
+    if int(coverage.get("rows") or 0) == 0:
+        ready = False
+        reason = "empty"
+    elif int(coverage.get("futureRowCount") or 0) > 0:
+        ready = False
+        reason = "future_rows_detected"
+    elif int(coverage.get("completeRows") or 0) == 0:
+        ready = False
+        reason = "no_complete_rows"
+    elif latest_complete_lag_days is None:
+        ready = False
+        reason = "missing_latest_complete_as_of_date"
+    elif int(latest_complete_lag_days) > max_staleness_days:
+        ready = False
+        reason = "stale_complete_rows"
+    elif stale_required_fields:
+        ready = False
+        reason = "stale_required_fields"
+    else:
+        ready = True
+        reason = "ready"
+    return {
+        "ready": ready,
+        "reason": reason,
+        "maxStalenessDays": max_staleness_days,
+        "staleRequiredFields": stale_required_fields,
+        "coverage": coverage,
+    }
 
 
 def main() -> int:
@@ -240,6 +394,7 @@ def main() -> int:
     gold_client = mdc.get_storage_client(config.gold_container)
     if silver_client is None or gold_client is None:
         raise RuntimeError("Economic catalyst gold requires both silver and gold storage clients.")
+    computed_at = datetime.now(timezone.utc)
 
     events = load_parquet_snapshot(
         client=silver_client, path=constants.silver_table_path("events"), columns=constants.EVENT_COLUMNS
@@ -273,8 +428,10 @@ def main() -> int:
     regime_macro_inputs_daily = build_regime_macro_inputs_daily(
         macro_observations=macro_observations,
         entity_daily=entity_daily,
+        computed_at=computed_at,
     )
-    regime_macro_coverage = summarize_regime_macro_inputs(regime_macro_inputs_daily)
+    regime_macro_coverage = summarize_regime_macro_inputs(regime_macro_inputs_daily, computed_at=computed_at)
+    regime_macro_readiness = evaluate_regime_macro_readiness(regime_macro_inputs_daily, computed_at=computed_at)
     input_counts = {
         "events": int(len(events)),
         "event_versions": int(len(event_versions)),
@@ -294,6 +451,10 @@ def main() -> int:
     mdc.write_line(
         "gold_economic_catalyst_regime_macro_coverage "
         f"{_format_regime_macro_coverage(regime_macro_coverage)}"
+    )
+    mdc.write_line(
+        "gold_economic_catalyst_regime_macro_readiness "
+        f"{_format_regime_macro_readiness(regime_macro_readiness)}"
     )
 
     for table_name, frame in (
@@ -339,14 +500,42 @@ def main() -> int:
             "entity_daily": entity_daily,
             "regime_macro_inputs_daily": regime_macro_inputs_daily,
         },
-        extra_metadata={"sourceCommit": source_commit, "regimeMacroCoverage": regime_macro_coverage},
+        extra_metadata={
+            "sourceCommit": source_commit,
+            "regimeMacroCoverage": regime_macro_coverage,
+            "regimeMacroReadiness": regime_macro_readiness,
+        },
     )
 
     dsn = str(os.environ.get("POSTGRES_DSN") or "").strip()
+    target_fingerprint = postgres_target_fingerprint(dsn) if dsn else None
+    regime_macro_apply_allowed = bool(regime_macro_readiness.get("ready"))
     if dsn:
+        apply_tables = (
+            (
+                "gold.economic_catalyst_events",
+                "gold.economic_catalyst_event_versions",
+                "gold.economic_catalyst_headlines",
+                "gold.economic_catalyst_headline_versions",
+                "gold.economic_catalyst_mentions",
+                "gold.economic_catalyst_entity_daily",
+                "gold.regime_macro_inputs_daily",
+            )
+            if regime_macro_apply_allowed
+            else (
+                "gold.economic_catalyst_events",
+                "gold.economic_catalyst_event_versions",
+                "gold.economic_catalyst_headlines",
+                "gold.economic_catalyst_headline_versions",
+                "gold.economic_catalyst_mentions",
+                "gold.economic_catalyst_entity_daily",
+            )
+        )
         mdc.write_line(
             "gold_economic_catalyst_postgres_apply "
-            f"status=started tables={_format_counts(output_counts)} total_rows={sum(output_counts.values())}"
+            f"status=started tables={_format_counts(output_counts)} total_rows={sum(output_counts.values())} "
+            f"regime_macro_apply_allowed={str(regime_macro_apply_allowed).lower()} "
+            f"postgres_target_fingerprint={_format_optional(target_fingerprint)}"
         )
         replace_postgres_tables(
             dsn,
@@ -357,6 +546,7 @@ def main() -> int:
             mentions=mentions,
             entity_daily=entity_daily,
             regime_macro_inputs_daily=regime_macro_inputs_daily,
+            apply_tables=apply_tables,
         )
         source_state_upserts = 0
         for dataset_name, frame in (
@@ -383,6 +573,34 @@ def main() -> int:
                 parsed = pd.to_datetime(frame["published_at"], errors="coerce", utc=True).dropna()
                 if not parsed.empty:
                     last_published_at = parsed.max().to_pydatetime()
+            metadata = {
+                "rowCount": int(len(frame)),
+                "postgresTargetFingerprint": target_fingerprint,
+                "sourceCommit": source_commit,
+                "applyStatus": "applied",
+            }
+            if dataset_name == "regime_macro_inputs_daily":
+                metadata.update(
+                    {
+                        "coverageStatus": regime_macro_coverage.get("status"),
+                        "completeRows": int(regime_macro_coverage.get("completeRows") or 0),
+                        "latestAsOfDate": regime_macro_coverage.get("dateMax"),
+                        "latestCompleteAsOfDate": regime_macro_coverage.get("latestCompleteAsOfDate"),
+                        "latestCompleteLagDays": regime_macro_coverage.get("latestCompleteLagDays"),
+                        "futureRowCount": int(regime_macro_coverage.get("futureRowCount") or 0),
+                        "fieldFreshness": regime_macro_coverage.get("fieldFreshness") or {},
+                        "readinessReady": regime_macro_apply_allowed,
+                        "readinessReason": regime_macro_readiness.get("reason"),
+                        "maxStalenessDays": int(regime_macro_readiness.get("maxStalenessDays") or 0),
+                        "staleRequiredFields": regime_macro_readiness.get("staleRequiredFields") or [],
+                        "appliedAt": computed_at.isoformat().replace("+00:00", "Z")
+                        if regime_macro_apply_allowed
+                        else None,
+                    }
+                )
+                if not regime_macro_apply_allowed:
+                    metadata["applyStatus"] = "skipped_blocked"
+                    last_published_at = None
             upsert_source_state(
                 dsn,
                 source_name="gold_economic_catalyst",
@@ -392,8 +610,8 @@ def main() -> int:
                 source_commit=source_commit,
                 last_effective_at=last_effective_at,
                 last_published_at=last_published_at,
-                last_ingested_at=datetime.now(timezone.utc),
-                metadata={"rowCount": int(len(frame))},
+                last_ingested_at=computed_at,
+                metadata=metadata,
             )
             source_state_upserts += 1
         mdc.write_line(
@@ -404,9 +622,18 @@ def main() -> int:
     else:
         mdc.write_warning("gold_economic_catalyst_postgres_apply status=skipped reason=POSTGRES_DSN_not_configured")
 
+    if not regime_macro_apply_allowed:
+        mdc.write_error(
+            "gold_economic_catalyst_regime_macro_blocked "
+            f"reason={_format_optional(regime_macro_readiness.get('reason'))} "
+            f"postgres_target_fingerprint={_format_optional(target_fingerprint)} "
+            f"{_format_regime_macro_coverage(regime_macro_coverage)}"
+        )
+        return 1
+
     save_last_success(
         "gold_economic_catalyst_data",
-        when=datetime.now(timezone.utc),
+        when=computed_at,
         metadata={
             "source_commit": source_commit,
             "event_rows": int(len(events)),
@@ -420,6 +647,12 @@ def main() -> int:
             "regime_macro_coverage_status": str(regime_macro_coverage["status"]),
             "regime_macro_complete_rows": int(regime_macro_coverage["completeRows"]),
             "regime_macro_latest_date": regime_macro_coverage["dateMax"],
+            "regime_macro_latest_complete_as_of_date": regime_macro_coverage["latestCompleteAsOfDate"],
+            "regime_macro_latest_complete_lag_days": regime_macro_coverage["latestCompleteLagDays"],
+            "regime_macro_future_row_count": int(regime_macro_coverage["futureRowCount"]),
+            "regime_macro_readiness_ready": bool(regime_macro_readiness["ready"]),
+            "regime_macro_readiness_reason": str(regime_macro_readiness["reason"]),
+            "postgres_target_fingerprint": target_fingerprint,
             "postgres_applied": bool(dsn),
         },
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -142,12 +143,6 @@ class _RegimeInputReadinessResult:
 
 
 _REGIME_APPLY_CONFIGS: tuple[_RegimeApplyConfig, ...] = (
-    _RegimeApplyConfig(
-        table="gold.regime_macro_inputs_daily",
-        columns=_MACRO_INPUTS_COLUMNS,
-        key_columns=("as_of_date",),
-        scope="all_rows",
-    ),
     _RegimeApplyConfig(
         table="gold.regime_inputs_daily",
         columns=_INPUTS_COLUMNS,
@@ -619,11 +614,6 @@ def _normalize_macro_inputs(frame: pd.DataFrame) -> pd.DataFrame:
     out["hy_oas_z_20d"] = pd.to_numeric(out["hy_oas_z_20d"], errors="coerce")
     out["rates_event_flag"] = out["rates_event_flag"].astype("boolean")
     out["computed_at"] = pd.to_datetime(out["computed_at"], utc=True, errors="coerce")
-    out["curve_2s10s"] = out["curve_2s10s"].where(out["curve_2s10s"].notna(), out["rate_10y"] - out["rate_2y"])
-    if out["hy_oas"].notna().any() and not out["hy_oas_z_20d"].notna().any():
-        hy_mean_20 = out["hy_oas"].rolling(window=20, min_periods=20).mean()
-        hy_std_20 = out["hy_oas"].rolling(window=20, min_periods=20).std(ddof=1)
-        out["hy_oas_z_20d"] = (out["hy_oas"] - hy_mean_20) / hy_std_20.replace(0.0, pd.NA)
     return out[list(_MACRO_INPUTS_COLUMNS)].reset_index(drop=True)
 
 
@@ -808,6 +798,18 @@ def _load_market_series(dsn: str) -> pd.DataFrame:
 
 def _load_macro_inputs(dsn: str) -> pd.DataFrame:
     with connect(dsn) as conn:
+        producer_state = pd.read_sql_query(
+            """
+            SELECT metadata
+            FROM core.economic_catalyst_source_state
+            WHERE source_name = 'gold_economic_catalyst'
+              AND dataset_name = 'regime_macro_inputs_daily'
+              AND state_type = 'gold_apply'
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            conn,
+        )
         macro_frame = pd.read_sql_query(
             """
             SELECT
@@ -824,51 +826,23 @@ def _load_macro_inputs(dsn: str) -> pd.DataFrame:
             """,
             conn,
         )
-        try:
-            catalyst_frame = pd.read_sql_query(
-                """
-                SELECT
-                    as_of_date,
-                    BOOL_OR(
-                        COALESCE(rates_event_count, 0) > 0
-                        OR COALESCE(policy_event_count, 0) > 0
-                    ) AS rates_event_flag
-                FROM gold.economic_catalyst_entity_daily
-                GROUP BY as_of_date
-                ORDER BY as_of_date ASC
-                """,
-                conn,
-            )
-        except Exception as exc:
+    if not producer_state.empty:
+        metadata = producer_state.iloc[0].get("metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except json.JSONDecodeError:
+                metadata = {}
+        if isinstance(metadata, dict) and metadata.get("readinessReady") is False:
             raise RuntimeError(
-                "Gold regime macro input load failed: catalyst source gold.economic_catalyst_entity_daily "
-                f"is unavailable ({type(exc).__name__}: {exc})."
-            ) from exc
+                "Gold regime macro input load failed: producer readiness is blocked. "
+                f"reason={metadata.get('readinessReason') or 'unknown'} "
+                f"coverage_status={metadata.get('coverageStatus') or 'unknown'} "
+                f"apply_status={metadata.get('applyStatus') or 'unknown'} "
+                f"latest_complete_as_of_date={metadata.get('latestCompleteAsOfDate') or 'none'}"
+            )
 
-    macro_inputs = _normalize_macro_inputs(macro_frame)
-    catalyst_inputs = _normalize_macro_inputs(catalyst_frame)
-    if catalyst_inputs.empty:
-        return macro_inputs
-
-    combined = (
-        macro_inputs.drop(columns=["rates_event_flag"], errors="ignore")
-        .merge(
-            catalyst_inputs[["as_of_date", "rates_event_flag"]],
-            on="as_of_date",
-            how="outer",
-            suffixes=("", "_catalyst"),
-        )
-        .merge(
-            macro_inputs[["as_of_date", "rates_event_flag"]],
-            on="as_of_date",
-            how="left",
-            suffixes=("", "_macro"),
-        )
-    )
-    combined["rates_event_flag"] = combined["rates_event_flag_macro"].combine_first(combined["rates_event_flag"])
-    combined = combined.drop(columns=["rates_event_flag_macro"], errors="ignore")
-    combined["computed_at"] = pd.to_datetime(combined.get("computed_at"), utc=True, errors="coerce")
-    return _normalize_macro_inputs(combined)
+    return _normalize_macro_inputs(macro_frame)
 
 
 def _compute_vix_streak(values: Sequence[Any], *, threshold: float) -> list[int]:
@@ -1022,7 +996,6 @@ def _build_revision_inputs(
 def _replace_postgres_tables(
     dsn: str,
     *,
-    macro_inputs: pd.DataFrame,
     inputs: pd.DataFrame,
     history: pd.DataFrame,
     latest: pd.DataFrame,
@@ -1036,30 +1009,24 @@ def _replace_postgres_tables(
             _apply_regime_table(
                 cur,
                 config=_REGIME_APPLY_CONFIGS[0],
-                frame=macro_inputs,
-                active_models_count=len(active_models),
-            )
-            _apply_regime_table(
-                cur,
-                config=_REGIME_APPLY_CONFIGS[1],
                 frame=inputs,
                 active_models_count=len(active_models),
             )
             _apply_regime_table(
                 cur,
-                config=_REGIME_APPLY_CONFIGS[2],
+                config=_REGIME_APPLY_CONFIGS[1],
                 frame=history,
                 active_models_count=len(active_models),
             )
             _apply_regime_table(
                 cur,
-                config=_REGIME_APPLY_CONFIGS[3],
+                config=_REGIME_APPLY_CONFIGS[2],
                 frame=latest,
                 active_models_count=len(active_models),
             )
             _apply_regime_table(
                 cur,
-                config=_REGIME_APPLY_CONFIGS[4],
+                config=_REGIME_APPLY_CONFIGS[3],
                 frame=transitions,
                 active_models_count=len(active_models),
             )
@@ -1334,7 +1301,6 @@ def main() -> int:
     )
     _replace_postgres_tables(
         dsn,
-        macro_inputs=published_macro_inputs,
         inputs=published_inputs,
         history=history,
         latest=latest,

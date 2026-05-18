@@ -77,6 +77,35 @@ def _macro_observation_row(
     }
 
 
+def _ready_macro_observations_frame() -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for offset, as_of_date in enumerate(pd.date_range("2026-04-01", periods=21, freq="D")):
+        day = as_of_date.date().isoformat()
+        rows.extend(
+            [
+                _macro_observation_row(
+                    as_of_date=day,
+                    series_id="DGS2",
+                    field_name="rate_2y",
+                    value=4.0 + offset,
+                ),
+                _macro_observation_row(
+                    as_of_date=day,
+                    series_id="DGS10",
+                    field_name="rate_10y",
+                    value=4.4 + offset,
+                ),
+                _macro_observation_row(
+                    as_of_date=day,
+                    series_id="BAMLH0A0HYM2",
+                    field_name="hy_oas",
+                    value=1.5 + offset,
+                ),
+            ]
+        )
+    return pd.DataFrame(rows, columns=list(constants.MACRO_OBSERVATION_COLUMNS))
+
+
 def test_build_regime_macro_inputs_daily_derives_features_and_rates_event_flag() -> None:
     dates = pd.date_range("2026-04-01", periods=21, freq="D")
     rows: list[dict[str, object]] = []
@@ -211,8 +240,8 @@ def test_gold_main_logs_input_output_and_postgres_skip(monkeypatch) -> None:
         lambda key, when=None, metadata=None: saved_success.update({"key": key, "metadata": dict(metadata or {})}),
     )
 
-    assert gold.main() == 0
-    assert saved_success["key"] == "gold_economic_catalyst_data"
+    assert gold.main() == 1
+    assert saved_success == {}
     assert any("gold_economic_catalyst_inputs" in message and "events=1" in message for message in logs)
     assert any(
         "gold_economic_catalyst_regime_macro_coverage" in message
@@ -220,14 +249,17 @@ def test_gold_main_logs_input_output_and_postgres_skip(monkeypatch) -> None:
         and "complete_rows=0" in message
         for message in logs
     )
+    assert any(
+        "gold_economic_catalyst_regime_macro_readiness" in message
+        and "ready=false" in message
+        and "reason=no_complete_rows" in message
+        for message in logs
+    )
     assert any("gold_economic_catalyst_outputs" in message and "entity_daily=1" in message for message in logs)
     assert any(
         "gold_economic_catalyst_outputs" in message and "regime_macro_inputs_daily=1" in message
         for message in logs
     )
-    assert saved_success["metadata"]["regime_macro_coverage_status"] == "partial"
-    assert saved_success["metadata"]["regime_macro_complete_rows"] == 0
-    assert saved_success["metadata"]["regime_macro_latest_date"] == "2026-05-13"
     assert any("gold_economic_catalyst_postgres_apply status=skipped" in message for message in warnings)
 
 
@@ -246,29 +278,7 @@ def test_gold_main_applies_postgres_and_source_state_for_regime_macro_inputs(mon
         "headlines": pd.DataFrame([{"headline_id": "headline-1"}]),
         "headline_versions": pd.DataFrame([{"version_id": "headline-version-1"}]),
         "mentions": pd.DataFrame([{"mention_id": "mention-1"}]),
-        "macro_observations": pd.DataFrame(
-            [
-                _macro_observation_row(
-                    as_of_date="2026-05-13",
-                    series_id="DGS2",
-                    field_name="rate_2y",
-                    value=4.25,
-                ),
-                _macro_observation_row(
-                    as_of_date="2026-05-13",
-                    series_id="DGS10",
-                    field_name="rate_10y",
-                    value=4.5,
-                ),
-                _macro_observation_row(
-                    as_of_date="2026-05-13",
-                    series_id="BAMLH0A0HYM2",
-                    field_name="hy_oas",
-                    value=3.1,
-                ),
-            ],
-            columns=list(constants.MACRO_OBSERVATION_COLUMNS),
-        ),
+        "macro_observations": _ready_macro_observations_frame(),
     }
 
     def _load_snapshot(*, client, path, columns):
@@ -284,6 +294,7 @@ def test_gold_main_applies_postgres_and_source_state_for_regime_macro_inputs(mon
         source_states.append({"dsn": dsn, **kwargs})
 
     monkeypatch.setenv("POSTGRES_DSN", "postgresql://test")
+    monkeypatch.setenv("GOLD_ECONOMIC_CATALYST_REGIME_MAX_STALENESS_DAYS", "60")
     monkeypatch.setattr(gold.mdc, "log_environment_diagnostics", lambda: None)
     monkeypatch.setattr(gold.mdc, "write_line", lambda _message: None)
     monkeypatch.setattr(
@@ -297,7 +308,7 @@ def test_gold_main_applies_postgres_and_source_state_for_regime_macro_inputs(mon
         lambda **_kwargs: pd.DataFrame(
             [
                 {
-                    "as_of_date": pd.Timestamp("2026-05-13").date(),
+                    "as_of_date": pd.Timestamp("2026-04-20").date(),
                     "rates_event_count": 1,
                     "policy_event_count": 0,
                 }
@@ -326,13 +337,80 @@ def test_gold_main_applies_postgres_and_source_state_for_regime_macro_inputs(mon
     regime_frame = applied["regime_macro_inputs_daily"]
     assert applied["dsn"] == "postgresql://test"
     assert isinstance(regime_frame, pd.DataFrame)
-    assert len(regime_frame) == 1
-    assert bool(regime_frame.iloc[0]["rates_event_flag"]) is True
+    assert len(regime_frame) == 21
+    assert bool(regime_frame.loc[regime_frame["as_of_date"] == pd.Timestamp("2026-04-20").date()].iloc[0]["rates_event_flag"]) is True
     assert "economic-catalyst/regime_macro_inputs_daily.parquet" in written_paths
     assert "regime_macro_inputs_daily" in domain_tables
-    assert domain_metadata["regimeMacroCoverage"]["status"] == "partial"
-    assert domain_metadata["regimeMacroCoverage"]["rows"] == 1
+    assert domain_metadata["regimeMacroCoverage"]["status"] == "ready"
+    assert domain_metadata["regimeMacroReadiness"]["ready"] is True
+    assert domain_metadata["regimeMacroCoverage"]["rows"] == 21
 
     state_by_dataset = {str(item["dataset_name"]): item for item in source_states}
-    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"] == {"rowCount": 1}
-    assert state_by_dataset["macro_observations"]["metadata"] == {"rowCount": 3}
+    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"]["rowCount"] == 21
+    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"]["applyStatus"] == "applied"
+    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"]["readinessReady"] is True
+    assert state_by_dataset["macro_observations"]["metadata"]["rowCount"] == 63
+
+
+def test_gold_main_skips_regime_macro_postgres_apply_when_readiness_is_blocked(monkeypatch) -> None:
+    silver_client = object()
+    gold_client = object()
+    applied: dict[str, object] = {}
+    source_states: list[dict[str, object]] = []
+
+    frames = {
+        "events": pd.DataFrame([{"event_id": "event-1", "effective_at": datetime(2026, 5, 13, tzinfo=timezone.utc)}]),
+        "event_versions": pd.DataFrame([{"version_id": "version-1"}]),
+        "headlines": pd.DataFrame([{"headline_id": "headline-1"}]),
+        "headline_versions": pd.DataFrame([{"version_id": "headline-version-1"}]),
+        "mentions": pd.DataFrame([{"mention_id": "mention-1"}]),
+        "macro_observations": pd.DataFrame(
+            [
+                _macro_observation_row(
+                    as_of_date="2026-05-13",
+                    series_id="DGS2",
+                    field_name="rate_2y",
+                    value=4.25,
+                )
+            ],
+            columns=list(constants.MACRO_OBSERVATION_COLUMNS),
+        ),
+    }
+
+    def _load_snapshot(*, client, path, columns):
+        del client, columns
+        table_name = str(path).rsplit("/", 1)[-1].replace(".parquet", "")
+        return frames[table_name]
+
+    def _replace_postgres_tables(dsn, **kwargs):
+        applied["dsn"] = dsn
+        applied.update(kwargs)
+
+    def _upsert_source_state(dsn, **kwargs):
+        source_states.append({"dsn": dsn, **kwargs})
+
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test")
+    monkeypatch.setenv("GOLD_ECONOMIC_CATALYST_REGIME_MAX_STALENESS_DAYS", "60")
+    monkeypatch.setattr(gold.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(gold.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(gold.mdc, "write_warning", lambda _message: None)
+    monkeypatch.setattr(gold.mdc, "write_error", lambda _message: None)
+    monkeypatch.setattr(
+        gold.mdc, "get_storage_client", lambda container: silver_client if container == "silver" else gold_client
+    )
+    monkeypatch.setattr(gold.EconomicCatalystConfig, "from_env", staticmethod(_config))
+    monkeypatch.setattr(gold, "load_parquet_snapshot", _load_snapshot)
+    monkeypatch.setattr(gold, "build_entity_daily", lambda **_kwargs: pd.DataFrame([{"as_of_date": "2026-05-13"}]))
+    monkeypatch.setattr(gold, "write_parquet_snapshot", lambda **_kwargs: None)
+    monkeypatch.setattr(gold, "write_domain_artifact", lambda **_kwargs: None)
+    monkeypatch.setattr(gold, "replace_postgres_tables", _replace_postgres_tables)
+    monkeypatch.setattr(gold, "upsert_source_state", _upsert_source_state)
+    monkeypatch.setattr(gold, "save_last_success", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("save_last_success should not run when readiness is blocked")))
+
+    assert gold.main() == 1
+    assert applied["dsn"] == "postgresql://test"
+    assert "apply_tables" in applied
+    assert "gold.regime_macro_inputs_daily" not in applied["apply_tables"]
+    state_by_dataset = {str(item["dataset_name"]): item for item in source_states}
+    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"]["applyStatus"] == "skipped_blocked"
+    assert state_by_dataset["regime_macro_inputs_daily"]["metadata"]["readinessReady"] is False

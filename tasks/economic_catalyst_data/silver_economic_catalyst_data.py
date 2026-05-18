@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import os
 import json
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -156,6 +156,14 @@ def _run_budget_seconds() -> int:
     )
 
 
+def _required_macro_max_lag_days() -> int:
+    return _env_int(
+        "SILVER_ECONOMIC_CATALYST_REQUIRED_FIELD_MAX_LAG_DAYS",
+        default=5,
+        minimum=0,
+    )
+
+
 def _force_full_rebuild_enabled() -> bool:
     return _env_bool("SILVER_ECONOMIC_CATALYST_FORCE_FULL_REBUILD", default=False)
 
@@ -184,6 +192,67 @@ def _macro_observation_columns() -> tuple[str, ...]:
             ),
         )
     )
+
+
+def _summarize_macro_observation_freshness(
+    frame: pd.DataFrame,
+    *,
+    observed_at: datetime,
+) -> dict[str, Any]:
+    required_fields = tuple(constants.FRED_MACRO_OBSERVATION_SERIES.values())
+    if frame is None or frame.empty:
+        return {
+            "status": "empty",
+            "requiredFieldMaxLagDays": _required_macro_max_lag_days(),
+            "fieldFreshness": {},
+            "missingFields": list(required_fields),
+            "staleFields": [],
+            "latestAsOfDate": None,
+        }
+
+    out = frame.copy()
+    out["field_name"] = out.get("field_name").astype("string").str.strip()
+    out["as_of_date"] = pd.to_datetime(out.get("as_of_date"), errors="coerce").dt.date
+    out = out[out["field_name"].isin(required_fields) & out["as_of_date"].notna()].copy()
+    max_lag_days = _required_macro_max_lag_days()
+    field_freshness: dict[str, dict[str, Any]] = {}
+    missing_fields: list[str] = []
+    stale_fields: list[str] = []
+    latest_dates: list[object] = []
+    observed_date = observed_at.astimezone(timezone.utc).date()
+
+    for field_name in required_fields:
+        field_rows = out.loc[out["field_name"] == field_name, "as_of_date"]
+        if field_rows.empty:
+            field_freshness[field_name] = {
+                "latestAsOfDate": None,
+                "lagDays": None,
+                "rowCount": 0,
+            }
+            missing_fields.append(field_name)
+            continue
+        latest_as_of_date = max(field_rows.tolist())
+        lag_days = (observed_date - latest_as_of_date).days
+        row_count = int(len(field_rows))
+        field_freshness[field_name] = {
+            "latestAsOfDate": latest_as_of_date.isoformat(),
+            "lagDays": lag_days,
+            "rowCount": row_count,
+        }
+        latest_dates.append(latest_as_of_date)
+        if lag_days > max_lag_days:
+            stale_fields.append(field_name)
+
+    status = "ready" if not missing_fields and not stale_fields else "partial"
+    latest_as_of_date = max(latest_dates).isoformat() if latest_dates else None
+    return {
+        "status": status,
+        "requiredFieldMaxLagDays": max_lag_days,
+        "fieldFreshness": field_freshness,
+        "missingFields": missing_fields,
+        "staleFields": stale_fields,
+        "latestAsOfDate": latest_as_of_date,
+    }
 
 
 def _published_output_paths() -> list[str]:
@@ -1028,8 +1097,18 @@ def main() -> int:
     macro_observations = pd.DataFrame(columns=list(_macro_observation_columns()))
     quarantine = pd.DataFrame(columns=list(constants.QUARANTINE_COLUMNS))
     canonical: dict[str, pd.DataFrame] | None = None
+    macro_observation_freshness: dict[str, Any] = _summarize_macro_observation_freshness(
+        macro_observations,
+        observed_at=datetime.now(timezone.utc),
+    )
+    publication_status = _RUN_STATUS_PUBLISHED if remaining_candidate_after_run == 0 else _RUN_STATUS_PARTIAL_CHECKPOINT
+    publication_reason = (
+        "none"
+        if remaining_candidate_after_run == 0
+        else "run_budget_exhausted" if run_budget_exhausted else "remaining_backlog"
+    )
 
-    if remaining_candidate_after_run == 0 and staged_blob_infos_after:
+    if staged_blob_infos_after:
         publication_started = time.monotonic()
         source_events = load_parquet_snapshot(
             client=silver_client,
@@ -1083,36 +1162,47 @@ def main() -> int:
             macro_observations=macro_observations,
             quarantine=quarantine,
             extra_metadata={
-                "status": _RUN_STATUS_PUBLISHED,
+                "status": publication_status,
+                "reason": publication_reason,
                 "candidateBlobCount": len(candidate_blobs),
                 "candidateBytes": candidate_bytes,
                 "totalCandidateBlobCount": len(all_candidate_blobs),
                 "totalCandidateBytes": total_candidate_bytes,
-                "remainingCandidateBlobCount": 0,
+                "remainingCandidateBlobCount": remaining_candidate_after_run,
                 "candidateSources": dict(candidate_source_counts),
                 "candidateSourceBytes": dict(candidate_source_bytes),
                 "bootstrapMode": bootstrap_mode,
                 "parsedBlobCount": parsed_blob_count,
                 "macroObservationRows": len(macro_observations),
+                "macroObservationFreshness": macro_observation_freshness,
                 "skippedBlobCount": skipped,
                 "skippedProcessedState": processed_state_stats["entities_skipped_state"],
                 "maxBlobsPerRun": max_blobs_per_run,
                 "runBudgetSeconds": run_budget_seconds,
                 "stagedBlobCount": len(staged_paths),
                 "stagedBlobsCommitted": changed_source_count,
+                "publishedThisRun": True,
+                "downstreamTriggerAllowed": remaining_candidate_after_run == 0,
             },
         )
-        deleted_staged_blob_count = clear_staged_checkpoint_payloads(client=silver_client)
+        macro_observation_freshness = _summarize_macro_observation_freshness(
+            macro_observations,
+            observed_at=datetime.now(timezone.utc),
+        )
+        deleted_staged_blob_count = 0
+        if remaining_candidate_after_run == 0:
+            deleted_staged_blob_count = clear_staged_checkpoint_payloads(client=silver_client)
         publication_duration_seconds = time.monotonic() - publication_started
         published_this_run = True
-        downstream_trigger_allowed = True
+        downstream_trigger_allowed = remaining_candidate_after_run == 0
         mdc.write_line(
             "silver_economic_catalyst_publication "
-            f"status={_RUN_STATUS_PUBLISHED} staged_blob_count={len(staged_paths)} "
+            f"status={publication_status} reason={publication_reason} staged_blob_count={len(staged_paths)} "
             f"deleted_staged_blob_count={deleted_staged_blob_count} "
             f"publication_duration_seconds={publication_duration_seconds:.2f} "
             f"source_event_rows={len(source_events)} source_headline_rows={len(source_headlines)} "
             f"macro_observation_rows={len(macro_observations)} "
+            f"macro_freshness_status={macro_observation_freshness.get('status') or 'unknown'} "
             f"event_rows={len(canonical['events'])} headline_rows={len(canonical['headlines'])} "
             f"quarantine_rows={len(quarantine)}"
         )
@@ -1120,9 +1210,9 @@ def main() -> int:
     warning_count = 0 if quarantine.empty else len(quarantine)
     job_status, exit_code = resolve_job_run_status(failed_count=0, warning_count=warning_count if published_this_run else 0)
     if published_this_run:
-        status = _RUN_STATUS_PUBLISHED
-        reason = "none"
-        staged_backlog_blob_count = 0
+        status = publication_status
+        reason = publication_reason
+        staged_backlog_blob_count = 0 if remaining_candidate_after_run == 0 else len(staged_blob_infos_after)
     elif remaining_candidate_after_run > 0:
         status = _RUN_STATUS_PARTIAL_CHECKPOINT
         reason = "run_budget_exhausted" if run_budget_exhausted else "remaining_backlog"
@@ -1159,6 +1249,7 @@ def main() -> int:
         "staged_checkpoint_blob_count": len(staged_blob_infos_before),
         "staged_backlog_blob_count": staged_backlog_blob_count,
         "publication_duration_seconds": round(publication_duration_seconds, 3),
+        "macro_observation_freshness": macro_observation_freshness,
     }
     pending_candidate_blobs = _pending_candidate_blob_infos(
         candidate_blobs=all_candidate_blobs,

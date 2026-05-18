@@ -17,6 +17,10 @@ from tasks.economic_catalyst_data.sources import RawSourceBatch, fetch_requested
 from tasks.economic_catalyst_data.storage import computed_at_iso, write_domain_artifact
 
 
+_SOURCE_ATTEMPT_DATASET_NAME = "__source__"
+_SOURCE_ATTEMPT_STATE_TYPE = "attempt"
+
+
 def _run_id() -> str:
     execution_name = str(os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME") or "").strip()
     if execution_name:
@@ -89,24 +93,42 @@ def _source_state_from_domain_artifact(*, client: Any) -> dict[tuple[str, str], 
                 "contentHash": str(entry.get("contentHash") or "").strip(),
                 "canonicalPath": str(entry.get("canonicalPath") or "").strip(),
                 "lastFetchedAt": updated_at,
+                "lastSuccessAt": str(entry.get("lastSuccessAt") or updated_at).strip(),
+                "lastAttemptedAt": str(entry.get("lastAttemptedAt") or updated_at).strip(),
             }
     return state
 
 
-def _source_state_from_postgres(dsn: str) -> dict[tuple[str, str], dict[str, Any]]:
+def _source_state_from_postgres(
+    dsn: str,
+    *,
+    state_type: str = "cursor",
+) -> dict[tuple[str, str], dict[str, Any]]:
     state: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in load_source_state(dsn, state_type="cursor"):
+    for row in load_source_state(dsn, state_type=state_type):
         source = str(row.get("source_name") or "").strip()
         dataset = str(row.get("dataset_name") or "").strip()
         if not source or not dataset:
             continue
         metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        last_success_at = (
+            str(metadata.get("last_success_at") or metadata.get("lastSuccessAt") or "").strip()
+            or str(metadata.get("last_fetched_at") or "").strip()
+            or str(row.get("last_ingested_at") or "").strip()
+        )
+        last_attempted_at = (
+            str(metadata.get("last_attempt_at") or metadata.get("lastAttemptedAt") or "").strip()
+            or str(row.get("updated_at") or "").strip()
+            or str(row.get("last_ingested_at") or "").strip()
+        )
         state[_state_key(source, dataset)] = {
             "source": source,
             "dataset": dataset,
             "contentHash": str(metadata.get("content_hash") or metadata.get("contentHash") or "").strip(),
             "canonicalPath": str(metadata.get("canonical_blob_path") or metadata.get("canonicalPath") or "").strip(),
-            "lastFetchedAt": str(metadata.get("last_fetched_at") or row.get("last_ingested_at") or "").strip(),
+            "lastFetchedAt": last_success_at,
+            "lastSuccessAt": last_success_at,
+            "lastAttemptedAt": last_attempted_at,
         }
     return state
 
@@ -116,7 +138,8 @@ def _load_prior_source_state(*, client: Any, dsn: str) -> dict[tuple[str, str], 
     if not dsn:
         return state
     try:
-        state.update(_source_state_from_postgres(dsn))
+        state.update(_source_state_from_postgres(dsn, state_type="cursor"))
+        state.update(_source_state_from_postgres(dsn, state_type=_SOURCE_ATTEMPT_STATE_TYPE))
     except Exception as exc:
         mdc.write_warning(f"bronze_economic_catalyst_source_state_load status=failed error={type(exc).__name__}: {exc}")
     return state
@@ -130,6 +153,8 @@ def _serializable_source_state(state: Mapping[tuple[str, str], Mapping[str, Any]
             "contentHash": str(entry.get("contentHash") or "").strip(),
             "canonicalPath": str(entry.get("canonicalPath") or "").strip(),
             "lastFetchedAt": str(entry.get("lastFetchedAt") or "").strip(),
+            "lastSuccessAt": str(entry.get("lastSuccessAt") or "").strip(),
+            "lastAttemptedAt": str(entry.get("lastAttemptedAt") or "").strip(),
             "payloadFormat": str(entry.get("payloadFormat") or "").strip(),
             "requestUrl": str(entry.get("requestUrl") or "").strip(),
         }
@@ -137,16 +162,28 @@ def _serializable_source_state(state: Mapping[tuple[str, str], Mapping[str, Any]
     }
 
 
-def _source_last_fetched(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> dict[str, datetime]:
+def _source_last_success(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> dict[str, datetime]:
     fetched: dict[str, datetime] = {}
     for (source_name, _dataset_name), entry in state.items():
-        parsed = _parse_utc_datetime(entry.get("lastFetchedAt"))
+        parsed = _parse_utc_datetime(entry.get("lastSuccessAt") or entry.get("lastFetchedAt"))
         if parsed is None:
             continue
         current = fetched.get(source_name)
         if current is None or parsed > current:
             fetched[source_name] = parsed
     return fetched
+
+
+def _source_last_attempted(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> dict[str, datetime]:
+    attempted: dict[str, datetime] = {}
+    for (source_name, _dataset_name), entry in state.items():
+        parsed = _parse_utc_datetime(entry.get("lastAttemptedAt") or entry.get("lastFetchedAt"))
+        if parsed is None:
+            continue
+        current = attempted.get(source_name)
+        if current is None or parsed > current:
+            attempted[source_name] = parsed
+    return attempted
 
 
 def _run_checkpoint_path(key: str) -> str:
@@ -345,24 +382,32 @@ def _source_cadence_decisions(
     now: datetime,
     prior_state: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    last_fetched = _source_last_fetched(prior_state or {})
+    last_success = _source_last_success(prior_state or {})
+    last_attempted = _source_last_attempted(prior_state or {})
     minute_of_day = _minute_of_day(now)
     decisions: dict[str, dict[str, Any]] = {}
     for source_name in config.configured_sources():
         cadence = config.source_cadence_minutes_for(source_name)
-        prior = last_fetched.get(source_name)
-        if prior is not None:
-            elapsed_minutes = int((now.astimezone(timezone.utc) - prior).total_seconds() // 60)
+        prior_success = last_success.get(source_name)
+        prior_attempt = last_attempted.get(source_name)
+        if prior_success is not None:
+            elapsed_minutes = int((now.astimezone(timezone.utc) - prior_success).total_seconds() // 60)
             due = elapsed_minutes >= cadence
             reason = "elapsed" if due else "not_due"
         else:
             elapsed_minutes = None
-            due = minute_of_day % cadence == 0
-            reason = "bootstrap_slot" if due else "bootstrap_not_due"
+            if source_name in constants.OFFICIAL_SOURCES:
+                due = True
+                reason = "bootstrap_required"
+            else:
+                due = minute_of_day % cadence == 0
+                reason = "bootstrap_slot" if due else "bootstrap_not_due"
         decisions[source_name] = {
             "source": source_name,
             "cadenceMinutes": cadence,
-            "lastFetchedAt": prior.isoformat().replace("+00:00", "Z") if prior is not None else None,
+            "lastFetchedAt": prior_success.isoformat().replace("+00:00", "Z") if prior_success is not None else None,
+            "lastSuccessAt": prior_success.isoformat().replace("+00:00", "Z") if prior_success is not None else None,
+            "lastAttemptedAt": prior_attempt.isoformat().replace("+00:00", "Z") if prior_attempt is not None else None,
             "elapsedMinutes": elapsed_minutes,
             "due": due,
             "reason": reason,
@@ -587,6 +632,7 @@ def main() -> int:
     source_state_succeeded = 0
     source_state_failed = 0
     if dsn:
+        prior_success_by_source = _source_last_success(prior_state)
         entries_by_key = {
             _state_key(str(entry.get("source") or ""), str(entry.get("dataset") or "")): entry
             for entry in batch_entries
@@ -610,12 +656,65 @@ def main() -> int:
                         "canonical_blob_path": str(entry.get("canonicalPath") or ""),
                         "changed": bool(entry.get("changed")),
                         "last_fetched_at": batch.fetched_at,
+                        "last_attempt_at": batch.fetched_at,
+                        "last_success_at": batch.fetched_at,
+                        "series_id": batch.metadata.get("series_id"),
+                        "target_field": batch.metadata.get("target_field"),
+                        "observation_start": batch.metadata.get("observation_start"),
+                        "observation_end": batch.metadata.get("observation_end"),
+                        "limit": batch.metadata.get("limit"),
+                        "offset": batch.metadata.get("offset"),
                     },
                 )
                 source_state_succeeded += 1
             except Exception as exc:
                 source_state_failed += 1
                 mdc.write_warning(f"Failed to update economic catalyst source_state for {batch.source_name}: {exc}")
+        source_failures_by_name = {
+            _failure_source_name(message): str(message or "").strip()
+            for message in source_failures
+            if str(message or "").strip()
+        }
+        successful_attempt_sources = {
+            str(batch.source_name or "").strip()
+            for batch in batches
+            if str(batch.source_name or "").strip()
+        }
+        for source_name in selected_sources:
+            source_state_attempted += 1
+            try:
+                successful_at = max(
+                    (
+                        _parse_utc_datetime(batch.fetched_at)
+                        for batch in batches
+                        if str(batch.source_name or "").strip() == source_name
+                    ),
+                    default=prior_success_by_source.get(source_name),
+                )
+                upsert_source_state(
+                    dsn,
+                    source_name=source_name,
+                    dataset_name=_SOURCE_ATTEMPT_DATASET_NAME,
+                    state_type=_SOURCE_ATTEMPT_STATE_TYPE,
+                    cursor_value=source_name,
+                    source_commit=None,
+                    last_ingested_at=now,
+                    metadata={
+                        "last_attempt_at": computed_at_iso(now),
+                        "last_success_at": successful_at.isoformat().replace("+00:00", "Z")
+                        if successful_at is not None
+                        else None,
+                        "succeeded": source_name in successful_attempt_sources,
+                        "failure": source_failures_by_name.get(source_name),
+                        "cadence_decision": cadence_decisions.get(source_name, {}),
+                    },
+                )
+                source_state_succeeded += 1
+            except Exception as exc:
+                source_state_failed += 1
+                mdc.write_warning(
+                    f"Failed to update economic catalyst source attempt state for {source_name}: {exc}"
+                )
     else:
         mdc.write_warning(
             "bronze_economic_catalyst_source_state status=skipped "

@@ -105,9 +105,13 @@ def test_selected_sources_uses_source_specific_cadence_slots() -> None:
     )
 
     assert poll_mode == "cadence_due"
-    assert selected == ("massive_news", "alpaca_news", "alpha_vantage_news")
-    assert decisions["fred_releases"]["due"] is False
-    assert decisions["bls_release_calendar"]["due"] is False
+    assert "fred_releases" in selected
+    assert "fred_macro_observations" in selected
+    assert "bls_release_calendar" in selected
+    assert "massive_news" in selected
+    assert decisions["fred_releases"]["due"] is True
+    assert decisions["fred_releases"]["reason"] == "bootstrap_required"
+    assert decisions["fred_macro_observations"]["reason"] == "bootstrap_required"
     assert decisions["massive_news"]["reason"] == "bootstrap_slot"
 
 
@@ -141,12 +145,39 @@ def test_selected_sources_skips_when_no_sources_are_due() -> None:
     poll_mode, selected, decisions = _selected_sources(
         config,
         now=datetime(2026, 4, 18, 12, 1, tzinfo=timezone.utc),
-        prior_state={},
+        prior_state={
+            (source_name, "dataset"): {
+                "lastFetchedAt": "2026-04-18T12:00:00Z",
+                "lastSuccessAt": "2026-04-18T12:00:00Z",
+                "lastAttemptedAt": "2026-04-18T12:00:00Z",
+            }
+            for source_name in config.configured_sources()
+        },
     )
 
     assert poll_mode == "cadence_skip"
     assert selected == ()
     assert all(not decision["due"] for decision in decisions.values())
+
+
+def test_selected_sources_keeps_required_source_due_until_first_success() -> None:
+    config = _config()
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
+        now=datetime(2026, 4, 18, 12, 1, tzinfo=timezone.utc),
+        prior_state={
+            ("fred_macro_observations", "__source__"): {
+                "lastAttemptedAt": "2026-04-18T12:00:00Z",
+                "lastSuccessAt": "",
+            }
+        },
+    )
+
+    assert poll_mode == "cadence_due"
+    assert "fred_macro_observations" in selected
+    assert decisions["fred_macro_observations"]["due"] is True
+    assert decisions["fred_macro_observations"]["reason"] == "bootstrap_required"
 
 
 def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds() -> None:
