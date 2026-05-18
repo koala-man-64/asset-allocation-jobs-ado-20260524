@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from tasks.economic_catalyst_data import constants
@@ -196,6 +197,61 @@ def test_fetch_requested_sources_sanitizes_provider_secret_prose(monkeypatch) ->
     assert "SECRET12345" not in failure
     assert "token-secret-67890" not in failure
     assert "basic-secret-123" not in failure
+
+
+def test_request_json_with_retry_retries_retryable_http_failures(monkeypatch) -> None:
+    calls: list[int] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return {"ok": True}
+
+    class _FakeClient:
+        def get(self, url, headers=None, params=None):
+            calls.append(len(calls) + 1)
+            if len(calls) < 3:
+                raise httpx.ReadTimeout("timed out")
+            return _FakeResponse()
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(source_module.time, "sleep", lambda seconds: sleeps.append(float(seconds)))
+    warnings: list[str] = []
+    monkeypatch.setattr(source_module.mdc, "write_warning", lambda message: warnings.append(str(message)))
+
+    payload = source_module._request_json_with_retry(
+        _FakeClient(),
+        "https://api.example.test/fred",
+        attempt_label="fred_releases",
+        max_attempts=3,
+        base_delay_seconds=0.5,
+    )
+
+    assert payload == {"ok": True}
+    assert calls == [1, 2, 3]
+    assert sleeps == [0.5, 1.0]
+    assert len(warnings) == 2
+
+
+def test_request_json_with_retry_does_not_retry_non_retryable_status() -> None:
+    request = httpx.Request("GET", "https://api.example.test/fred")
+    response = httpx.Response(400, request=request, text="bad request")
+
+    class _FakeClient:
+        def get(self, url, headers=None, params=None):
+            return response
+
+    with pytest.raises(httpx.HTTPStatusError):
+        source_module._request_json_with_retry(
+            _FakeClient(),
+            "https://api.example.test/fred",
+            attempt_label="fred_releases",
+            max_attempts=3,
+        )
 
 
 def test_official_calendar_fetchers_send_public_calendar_headers(monkeypatch) -> None:

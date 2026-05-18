@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from tasks.economic_catalyst_data import constants
 from tasks.economic_catalyst_data import bronze_economic_catalyst_data as bronze
@@ -182,6 +182,8 @@ def test_selected_sources_keeps_required_source_due_until_first_success() -> Non
 
 def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds() -> None:
     should_fail, reason, failed, succeeded = bronze._source_failure_decision(
+        config=_config(),
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
         selected_sources=("fred_releases", "massive_news", "nasdaq_tables"),
         failures=["nasdaq_tables: RuntimeError: entitlement denied"],
     )
@@ -194,6 +196,8 @@ def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds(
 
 def test_source_failure_decision_fails_when_required_sources_all_fail() -> None:
     should_fail, reason, failed, succeeded = bronze._source_failure_decision(
+        config=_config(),
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
         selected_sources=("fred_releases", "bls_release_calendar", "massive_news"),
         failures=[
             "fred_releases: RuntimeError: outage",
@@ -205,6 +209,46 @@ def test_source_failure_decision_fails_when_required_sources_all_fail() -> None:
     assert reason == "all_required_sources_failed"
     assert failed == {"fred_releases", "bls_release_calendar"}
     assert succeeded == {"massive_news"}
+
+
+def test_source_failure_decision_tolerates_retryable_official_outage_with_fresh_prior_state() -> None:
+    now = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+    should_fail, reason, failed, succeeded = bronze._source_failure_decision(
+        config=_config(),
+        now=now,
+        prior_state={
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": "2026-04-18T03:30:00Z",
+            }
+        },
+        selected_sources=("fred_releases",),
+        failures=["fred_releases: ReadTimeout: upstream timeout"],
+    )
+
+    assert should_fail is False
+    assert reason == "retryable_selected_sources_with_fresh_state"
+    assert failed == {"fred_releases"}
+    assert succeeded == set()
+
+
+def test_source_failure_decision_fails_when_retryable_official_outage_is_stale() -> None:
+    now = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+    should_fail, reason, failed, succeeded = bronze._source_failure_decision(
+        config=_config(),
+        now=now,
+        prior_state={
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": "2026-04-17T10:00:00Z",
+            }
+        },
+        selected_sources=("fred_releases",),
+        failures=["fred_releases: ReadTimeout: upstream timeout"],
+    )
+
+    assert should_fail is True
+    assert reason == "all_selected_sources_failed"
+    assert failed == {"fred_releases"}
+    assert succeeded == set()
 
 
 def test_persist_source_batches_skips_unchanged_payloads(monkeypatch) -> None:
@@ -383,6 +427,51 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
             "content_hash": batch.content_hash,
         }
     ]
+
+
+def test_main_downgrades_retryable_official_outage_when_prior_state_is_fresh(monkeypatch) -> None:
+    config = _config(enabled_sources=("fred_releases",))
+    saved_success: list[dict[str, object]] = []
+    warnings: list[str] = []
+    manifest_payloads: list[dict[str, object]] = []
+    fresh_at = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.setattr(bronze.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(bronze.mdc, "get_storage_client", lambda _container: object())
+    monkeypatch.setattr(bronze.mdc, "write_error", lambda _message: None)
+    monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
+    monkeypatch.setattr(bronze.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(bronze.EconomicCatalystConfig, "from_env", staticmethod(lambda: config))
+    monkeypatch.setattr(
+        bronze,
+        "_load_prior_source_state",
+        lambda **_kwargs: {
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": fresh_at,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        bronze,
+        "fetch_requested_sources",
+        lambda *_args, **_kwargs: ([], [], ["fred_releases: ReadTimeout: upstream timeout"]),
+    )
+    monkeypatch.setattr(bronze, "_persist_source_batches", lambda **_kwargs: ([], [], {}, 0, 0))
+    monkeypatch.setattr(
+        bronze,
+        "_persist_manifest",
+        lambda **kwargs: manifest_payloads.append({"warnings": kwargs["warnings"], "failures": kwargs["failures"]})
+        or {"manifest": "ok"},
+    )
+    monkeypatch.setattr(bronze, "write_domain_artifact", lambda **_kwargs: None)
+    monkeypatch.setattr(bronze, "save_last_success", lambda _key, metadata: saved_success.append(dict(metadata)))
+
+    assert bronze.main() == 0
+    assert saved_success and saved_success[0]["status"] == "succeededWithWarnings"
+    assert manifest_payloads[0]["failures"] == []
+    assert "retryable_source_outage: fred_releases: ReadTimeout: upstream timeout" in manifest_payloads[0]["warnings"]
+    assert any("retryable source outage tolerated with fresh prior state" in message for message in warnings)
 
 
 def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypatch) -> None:

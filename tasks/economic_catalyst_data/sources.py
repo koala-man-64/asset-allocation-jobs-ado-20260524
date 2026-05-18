@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -55,6 +56,7 @@ _SECRET_LABEL_PATTERN = r"(api[\s_-]?key|apikey|token|secret|password|authorizat
 _SECRET_TOKEN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._~+/=-]*"
 _SECRET_PROSE_TOKEN_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._~+/=-]{5,}"
 _PUBLIC_CALENDAR_USER_AGENT = "AssetAllocationJobs/1.0 (+https://github.com/koala-man-64/asset-allocation-jobs)"
+_RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 def redact_secret_phrases(text: str) -> str:
@@ -188,6 +190,15 @@ def _http_client(timeout_seconds: float) -> httpx.Client:
     return httpx.Client(timeout=httpx.Timeout(timeout_seconds), follow_redirects=True, trust_env=False)
 
 
+def _is_retryable_request_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status_code = int(exc.response.status_code or 0)
+        return status_code in _RETRYABLE_HTTP_STATUS_CODES
+    return False
+
+
 def _public_calendar_headers(accept: str) -> dict[str, str]:
     return {
         "User-Agent": _PUBLIC_CALENDAR_USER_AGENT,
@@ -249,6 +260,34 @@ def _request_json(
     return response.json()
 
 
+def _request_json_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    attempt_label: str = "request",
+    max_attempts: int = 3,
+    base_delay_seconds: float = 1.0,
+) -> Any:
+    attempts = max(1, int(max_attempts or 1))
+    delay_seconds = max(0.0, float(base_delay_seconds or 0.0))
+    for attempt in range(1, attempts + 1):
+        try:
+            return _request_json(client, url, headers=headers, params=params)
+        except Exception as exc:
+            if attempt >= attempts or not _is_retryable_request_exception(exc):
+                raise
+            sleep_seconds = delay_seconds * (2 ** (attempt - 1))
+            mdc.write_warning(
+                "economic_catalyst_http_retry "
+                f"label={attempt_label} attempt={attempt} max_attempts={attempts} "
+                f"sleep_seconds={sleep_seconds:.1f} error={type(exc).__name__}: {_sanitize_issue_detail(exc)}"
+            )
+            if sleep_seconds > 0:
+                time.sleep(sleep_seconds)
+
+
 def _request_text(
     client: httpx.Client,
     url: str,
@@ -272,9 +311,10 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
     offset = 0
     batches: list[RawSourceBatch] = []
     while True:
-        payload = _request_json(
+        payload = _request_json_with_retry(
             client,
             url,
+            attempt_label="fred_releases",
             params={
                 "api_key": config.fred_api_key,
                 "file_type": "json",
@@ -334,9 +374,10 @@ def _fred_macro_observation_batches(config: EconomicCatalystConfig, *, now: date
     for series_id, target_field in constants.FRED_MACRO_OBSERVATION_SERIES.items():
         offset = 0
         while True:
-            payload = _request_json(
+            payload = _request_json_with_retry(
                 client,
                 url,
+                attempt_label=f"fred_macro_observations:{series_id}",
                 params={
                     "api_key": config.fred_api_key,
                     "file_type": "json",
