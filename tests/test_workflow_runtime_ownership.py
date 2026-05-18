@@ -548,11 +548,26 @@ def test_deployed_jobs_do_not_define_data_source_enable_gates() -> None:
 
 
 def test_economic_catalyst_bronze_manifest_runs_weekdays_every_30_minutes_with_retry_limit_three() -> None:
-    text = (repo_root() / "deploy" / "job_bronze_economic_catalyst_data.yaml").read_text(encoding="utf-8")
+    payload = yaml.safe_load((repo_root() / "deploy" / "job_bronze_economic_catalyst_data.yaml").read_text(encoding="utf-8"))
+    configuration = payload["properties"]["configuration"]
+    container = payload["properties"]["template"]["containers"][0]
+    env = {item["name"]: item for item in container["env"] if isinstance(item, dict) and item.get("name")}
 
-    assert "triggerType: Schedule" in text
-    assert 'cronExpression: "*/30 * * * 1-5"' in text
-    assert "replicaRetryLimit: 3" in text
+    assert configuration["triggerType"] == "Schedule"
+    assert configuration["scheduleTriggerConfig"]["cronExpression"] == "*/30 * * * 1-5"
+    assert configuration["replicaRetryLimit"] == 3
+    assert env["AZURE_CONTAINER_COMMON"]["value"] == "${AZURE_CONTAINER_COMMON}"
+
+
+def test_economic_catalyst_gold_manifest_has_common_container_env() -> None:
+    payload = yaml.safe_load((repo_root() / "deploy" / "job_gold_economic_catalyst_data.yaml").read_text(encoding="utf-8"))
+    configuration = payload["properties"]["configuration"]
+    container = payload["properties"]["template"]["containers"][0]
+    env = {item["name"]: item for item in container["env"] if isinstance(item, dict) and item.get("name")}
+
+    assert configuration["triggerType"] == "Manual"
+    assert configuration["replicaRetryLimit"] == 3
+    assert env["AZURE_CONTAINER_COMMON"]["value"] == "${AZURE_CONTAINER_COMMON}"
 
 
 def test_platinum_rankings_job_does_not_define_deploy_time_ranking_overrides() -> None:
