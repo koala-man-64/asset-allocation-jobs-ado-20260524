@@ -149,6 +149,92 @@ def _source_last_fetched(state: Mapping[tuple[str, str], Mapping[str, Any]]) -> 
     return fetched
 
 
+def _run_checkpoint_path(key: str) -> str:
+    cleaned = (key or "").strip().replace(" ", "_")
+    return f"system/watermarks/runs/{cleaned}.json"
+
+
+def _candidate_feed_path() -> str:
+    return _run_checkpoint_path(constants.SILVER_CANDIDATE_FEED_KEY)
+
+
+def _candidate_feed_record(*, batch: RawSourceBatch, canonical_path: str) -> dict[str, Any]:
+    payload = batch.to_payload()
+    payload_bytes = len(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"))
+    return {
+        "name": str(canonical_path or "").strip(),
+        "size": payload_bytes,
+        "last_modified": batch.fetched_at,
+        "content_hash": batch.content_hash,
+    }
+
+
+def _candidate_feed_records(
+    *,
+    batches: Sequence[RawSourceBatch],
+    batch_entries: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    batches_by_key = {
+        _state_key(batch.source_name, batch.dataset_name): batch
+        for batch in batches
+    }
+    records: list[dict[str, Any]] = []
+    for entry in batch_entries:
+        if not bool(entry.get("changed", True)):
+            continue
+        key = _state_key(str(entry.get("source") or ""), str(entry.get("dataset") or ""))
+        batch = batches_by_key.get(key)
+        canonical_path = str(entry.get("canonicalPath") or "").strip()
+        if batch is None or not canonical_path:
+            continue
+        records.append(_candidate_feed_record(batch=batch, canonical_path=canonical_path))
+    return records
+
+
+def _load_candidate_feed_records() -> list[dict[str, Any]]:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return []
+    try:
+        payload = mdc.get_common_json_content(_candidate_feed_path())
+    except Exception:
+        return []
+    items = payload.get("items") if isinstance(payload, dict) else None
+    return [dict(item) for item in items] if isinstance(items, list) else []
+
+
+def _save_candidate_feed_records(records: Sequence[Mapping[str, Any]]) -> None:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in [*_load_candidate_feed_records(), *[dict(record) for record in records]]:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        normalized = {
+            "name": name,
+            "size": int(item.get("size") or 0),
+            "last_modified": str(item.get("last_modified") or ""),
+            "content_hash": str(item.get("content_hash") or ""),
+        }
+        if name in seen:
+            merged = [existing for existing in merged if str(existing.get("name") or "") != name]
+        seen.add(name)
+        merged.append(normalized)
+    max_items = 25000
+    if len(merged) > max_items:
+        merged = merged[-max_items:]
+    mdc.save_common_json_content(
+        {
+            "version": 1,
+            "updated_at": computed_at_iso(),
+            "count": len(merged),
+            "items": merged,
+        },
+        _candidate_feed_path(),
+    )
+
+
 def _persist_source_batches(
     *,
     client: Any,
@@ -545,6 +631,12 @@ def main() -> int:
 
     status, exit_code = resolve_job_run_status(failed_count=len(failures), warning_count=len(warnings))
     if exit_code == 0:
+        candidate_feed_records = _candidate_feed_records(
+            batches=batches,
+            batch_entries=batch_entries,
+        )
+        if candidate_feed_records:
+            _save_candidate_feed_records(candidate_feed_records)
         save_last_success(
             "bronze_economic_catalyst_data",
             metadata={

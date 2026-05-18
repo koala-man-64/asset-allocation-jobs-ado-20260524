@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 from tasks.economic_catalyst_data import constants
@@ -271,6 +272,7 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
     )
     manifest_payloads: list[dict[str, object]] = []
     saved_success: list[dict[str, object]] = []
+    candidate_feed_records: list[dict[str, object]] = []
     logs: list[str] = []
     warnings: list[str] = []
 
@@ -321,6 +323,11 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
         or {"manifest": "ok"},
     )
     monkeypatch.setattr(bronze, "write_domain_artifact", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        bronze,
+        "_save_candidate_feed_records",
+        lambda records: candidate_feed_records.extend(dict(record) for record in records),
+    )
     monkeypatch.setattr(bronze, "save_last_success", lambda _key, metadata: saved_success.append(dict(metadata)))
 
     assert bronze.main() == 0
@@ -337,6 +344,14 @@ def test_main_downgrades_optional_source_failure_and_saves_success(monkeypatch) 
     assert any("bronze_economic_catalyst_manifest" in message and "batch_path_count=1" in message for message in logs)
     assert any("bronze_economic_catalyst_source_state status=skipped" in message for message in logs)
     assert any("reason=POSTGRES_DSN_not_configured" in message for message in warnings)
+    assert candidate_feed_records == [
+        {
+            "name": "economic-catalyst/raw.json",
+            "size": len(json.dumps(batch.to_payload(), sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")),
+            "last_modified": "2026-04-18T12:00:00Z",
+            "content_hash": batch.content_hash,
+        }
+    ]
 
 
 def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypatch) -> None:

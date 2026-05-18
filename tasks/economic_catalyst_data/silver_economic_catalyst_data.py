@@ -63,6 +63,7 @@ _DEFAULT_MAX_CANDIDATE_BYTES = 256 * 1024 * 1024
 _DEFAULT_MAX_BLOBS_PER_RUN = 100
 _DEFAULT_RUN_BUDGET_SECONDS = 13_800
 _RUN_CHECKPOINT_KEY = "silver_economic_catalyst_data"
+_CANDIDATE_CACHE_KEY = "silver_economic_catalyst_candidate_cache"
 _RUN_STATUS_PARTIAL_CHECKPOINT = "partial_checkpoint"
 _RUN_STATUS_PUBLISHED = "published"
 _CURRENT_RUN_OUTCOME: dict[str, Any] = {
@@ -200,6 +201,106 @@ def _published_output_paths() -> list[str]:
     ]
 
 
+def _run_checkpoint_path(key: str) -> str:
+    cleaned = (key or "").strip().replace(" ", "_")
+    return f"system/watermarks/runs/{cleaned}.json"
+
+
+def _load_run_checkpoint_payload(key: str) -> dict[str, Any]:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return {}
+    try:
+        payload = mdc.get_common_json_content(_run_checkpoint_path(key))
+    except Exception:
+        return {}
+    return dict(payload) if isinstance(payload, dict) else {}
+
+
+def _load_run_checkpoint_metadata(key: str) -> dict[str, Any]:
+    payload = _load_run_checkpoint_payload(key)
+    metadata = payload.get("metadata") if isinstance(payload, dict) else None
+    return dict(metadata) if isinstance(metadata, dict) else {}
+
+
+def _candidate_cache_path() -> str:
+    return _run_checkpoint_path(_CANDIDATE_CACHE_KEY)
+
+
+def _candidate_cache_blob(blob: dict[str, Any]) -> dict[str, Any]:
+    cached = {"name": _blob_name(blob)}
+    blob_size = _blob_size_bytes(blob)
+    if blob_size:
+        cached["size"] = blob_size
+    etag = blob.get("etag")
+    if etag:
+        cached["etag"] = etag
+    last_modified = blob.get("last_modified")
+    if last_modified:
+        cached["last_modified"] = str(last_modified)
+    return cached
+
+
+def _load_candidate_blob_cache() -> list[dict[str, Any]]:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return []
+    try:
+        payload = mdc.get_common_json_content(_candidate_cache_path())
+    except Exception:
+        return []
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    cached: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        blob = _candidate_cache_blob(item)
+        name = _blob_name(blob)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cached.append(blob)
+    return cached
+
+
+def _save_candidate_blob_cache(blob_infos: Sequence[dict[str, Any]]) -> None:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for blob in blob_infos:
+        cached = _candidate_cache_blob(blob)
+        name = _blob_name(cached)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        items.append(cached)
+    mdc.save_common_json_content(
+        {
+            "version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "count": len(items),
+            "items": items,
+        },
+        _candidate_cache_path(),
+    )
+
+
+def _clear_candidate_blob_cache() -> None:
+    if getattr(mdc, "common_storage_client", None) is None:
+        return
+    mdc.save_common_json_content(
+        {
+            "version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "count": 0,
+            "items": [],
+        },
+        _candidate_cache_path(),
+    )
+
+
 def _set_current_run_outcome(metadata: dict[str, Any]) -> None:
     _CURRENT_RUN_OUTCOME.clear()
     _CURRENT_RUN_OUTCOME.update(
@@ -268,6 +369,29 @@ def _blob_size_bytes(blob: dict[str, Any]) -> int:
 
 def _candidate_bytes(blob_infos: Sequence[dict[str, Any]]) -> int:
     return sum(_blob_size_bytes(blob) for blob in blob_infos)
+
+
+def _classify_bronze_blobs(blob_infos: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_blobs: list[dict[str, Any]] = []
+    manifest_blobs: list[dict[str, Any]] = []
+    seen_raw: set[str] = set()
+    seen_manifests: set[str] = set()
+    for blob in blob_infos:
+        item = dict(blob)
+        name = _blob_name(item)
+        if not name:
+            continue
+        if name.endswith("manifest.json"):
+            if name in seen_manifests:
+                continue
+            seen_manifests.add(name)
+            manifest_blobs.append(item)
+        elif name.endswith(".json"):
+            if name in seen_raw:
+                continue
+            seen_raw.add(name)
+            raw_blobs.append(item)
+    return raw_blobs, manifest_blobs
 
 
 def _candidate_source_name(blob: dict[str, Any]) -> str:
@@ -357,6 +481,24 @@ def _latest_manifest_batch_paths(*, client, manifest_blobs: Sequence[dict[str, A
     return [], None
 
 
+def _load_bronze_candidate_feed() -> list[dict[str, Any]]:
+    items = _load_run_checkpoint_payload(constants.SILVER_CANDIDATE_FEED_KEY).get("items")
+    if not isinstance(items, list):
+        return []
+    feed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        blob = _candidate_cache_blob(item)
+        name = _blob_name(blob)
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        feed.append(blob)
+    return feed
+
+
 def _candidate_blob_infos(
     *,
     client,
@@ -364,27 +506,34 @@ def _candidate_blob_infos(
     last_success,
     force_full_rebuild: bool = False,
 ) -> tuple[list[dict], int, str]:
-    all_blobs = load_blob_infos(client=client, prefix=constants.BRONZE_ROOT_PREFIX)
-    raw_blobs: list[dict] = []
-    manifest_blobs: list[dict] = []
-    for blob in all_blobs:
-        name = _blob_name(blob)
-        if name.endswith("manifest.json"):
-            manifest_blobs.append(blob)
-        elif name.endswith(".json"):
-            raw_blobs.append(blob)
-
     if force_full_rebuild:
+        all_blobs = load_blob_infos(client=client, prefix=constants.BRONZE_ROOT_PREFIX)
+        raw_blobs, _manifest_blobs = _classify_bronze_blobs(all_blobs)
         return raw_blobs, 0, "force_full_rebuild"
 
     bootstrap_required = not watermarks or last_success is None
     if bootstrap_required:
+        all_blobs = load_blob_infos(client=client, prefix=constants.BRONZE_ROOT_PREFIX)
+        raw_blobs, manifest_blobs = _classify_bronze_blobs(all_blobs)
         batch_paths, manifest_path = _latest_manifest_batch_paths(client=client, manifest_blobs=manifest_blobs)
         if not batch_paths:
             return [], len(raw_blobs), "bootstrap_no_manifest"
         by_name = {_blob_name(blob): blob for blob in raw_blobs}
         candidates = [dict(by_name.get(path) or {"name": path}) for path in batch_paths]
         return candidates, max(0, len(raw_blobs) - len(candidates)), f"latest_manifest:{manifest_path}"
+
+    cached_candidates = _load_candidate_blob_cache()
+    bronze_feed_candidates = _load_bronze_candidate_feed()
+    raw_blobs: list[dict[str, Any]]
+    if cached_candidates or bronze_feed_candidates:
+        raw_blobs, _manifest_blobs = _classify_bronze_blobs([*cached_candidates, *bronze_feed_candidates])
+        mode = "candidate_cache"
+        if bronze_feed_candidates:
+            mode = f"{mode}+bronze_feed" if cached_candidates else "bronze_feed"
+    else:
+        all_blobs = load_blob_infos(client=client, prefix=constants.BRONZE_ROOT_PREFIX)
+        raw_blobs, _manifest_blobs = _classify_bronze_blobs(all_blobs)
+        mode = "watermark_full_scan"
 
     candidates: list[dict] = []
     skipped = 0
@@ -396,7 +545,23 @@ def _candidate_blob_infos(
             candidates.append(blob)
         else:
             skipped += 1
-    return candidates, skipped, "watermark"
+    return candidates, skipped, mode
+
+
+def _pending_candidate_blob_infos(
+    *,
+    candidate_blobs: Sequence[dict[str, Any]],
+    successful_blob_names: set[str],
+) -> list[dict[str, Any]]:
+    pending: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for blob in candidate_blobs:
+        name = _blob_name(blob)
+        if not name or name in seen or name in successful_blob_names:
+            continue
+        seen.add(name)
+        pending.append(dict(blob))
+    return pending
 
 
 def _enforce_candidate_limits(
@@ -658,8 +823,10 @@ def main() -> int:
             "staged_checkpoint_blob_count": 0,
             "staged_backlog_blob_count": 0,
             "publication_duration_seconds": 0.0,
+            "candidate_cache_blob_count": 0,
         }
         _set_current_run_outcome(metadata)
+        _clear_candidate_blob_cache()
         save_last_success(_RUN_CHECKPOINT_KEY, when=datetime.now(timezone.utc), metadata=metadata)
         mdc.write_line("Economic catalyst silver skipped: no changed bronze raw blobs.")
         return 0
@@ -689,6 +856,7 @@ def main() -> int:
         for blob in staged_blob_infos_before
         if str(blob.get("name") or "").strip()
     }
+    successful_blob_names: set[str] = set()
     parsed_blob_count = 0
     changed_source_count = 0
     completed_candidate_blob_count = 0
@@ -770,6 +938,8 @@ def main() -> int:
                     successful_blob_names={source_blob_name} if source_blob_name else set(),
                     metadata=checkpoint_metadata,
                 )
+                if source_blob_name:
+                    successful_blob_names.add(source_blob_name)
                 continue
 
         new_source_events, new_source_headlines, new_quarantine = parse_raw_batches_to_source_frames([batch])
@@ -832,6 +1002,8 @@ def main() -> int:
             successful_blob_names={source_blob_name} if source_blob_name else set(),
             metadata=checkpoint_metadata,
         )
+        if source_blob_name:
+            successful_blob_names.add(source_blob_name)
         mdc.write_line(
             "silver_economic_catalyst_stage_commit "
             f"blob_index={blob_index} checkpointed_blob_count={checkpointed_blob_count} "
@@ -988,6 +1160,11 @@ def main() -> int:
         "staged_backlog_blob_count": staged_backlog_blob_count,
         "publication_duration_seconds": round(publication_duration_seconds, 3),
     }
+    pending_candidate_blobs = _pending_candidate_blob_infos(
+        candidate_blobs=all_candidate_blobs,
+        successful_blob_names=successful_blob_names,
+    )
+    metadata["candidate_cache_blob_count"] = len(pending_candidate_blobs)
     if canonical is not None:
         metadata.update(
             {
@@ -1001,6 +1178,10 @@ def main() -> int:
         )
 
     _set_current_run_outcome(metadata)
+    if pending_candidate_blobs:
+        _save_candidate_blob_cache(pending_candidate_blobs)
+    else:
+        _clear_candidate_blob_cache()
     save_last_success(_RUN_CHECKPOINT_KEY, when=datetime.now(timezone.utc), metadata=metadata)
     mdc.write_line(
         "silver_processed_state_summary layer=silver domain=economic-catalyst "

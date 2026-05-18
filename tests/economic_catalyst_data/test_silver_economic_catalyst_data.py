@@ -62,6 +62,16 @@ class _FakeBronzeClient:
         return [dict(blob) for blob in self._blobs if not prefix or str(blob.get("name") or "").startswith(prefix)]
 
 
+class _RecordingBronzeClient(_FakeBronzeClient):
+    def __init__(self, blobs: list[dict[str, object]]) -> None:
+        super().__init__(blobs)
+        self.prefixes: list[str] = []
+
+    def list_blob_infos(self, name_starts_with: str | None = None) -> list[dict[str, object]]:
+        self.prefixes.append(str(name_starts_with or "").strip("/"))
+        return super().list_blob_infos(name_starts_with=name_starts_with)
+
+
 def _macro_columns() -> tuple[str, ...]:
     return tuple(
         getattr(
@@ -286,6 +296,66 @@ def test_force_full_rebuild_selects_all_raw_blobs(monkeypatch) -> None:
     ]
     assert skipped == 0
     assert mode == "force_full_rebuild"
+
+
+def test_candidate_blob_infos_uses_cached_candidates_and_bronze_feed(monkeypatch) -> None:
+    old_raw = "economic-catalyst/runs/old/raw/fred_releases/old.json"
+    new_raw = "economic-catalyst/runs/new/raw/massive_news/new.json"
+    ignored_raw = "economic-catalyst/runs/ignored/raw/fred_releases/ignored.json"
+    client = _RecordingBronzeClient(
+        [
+            {"name": old_raw, "size": 10, "last_modified": datetime(2026, 5, 8, tzinfo=timezone.utc)},
+            {"name": new_raw, "size": 20, "last_modified": datetime(2026, 5, 9, tzinfo=timezone.utc)},
+            {"name": ignored_raw, "size": 30, "last_modified": datetime(2026, 5, 7, tzinfo=timezone.utc)},
+        ]
+    )
+
+    monkeypatch.setattr(
+        silver,
+        "_load_candidate_blob_cache",
+        lambda: [{"name": old_raw, "size": 10, "last_modified": "2026-05-08T00:00:00+00:00"}],
+    )
+    monkeypatch.setattr(
+        silver,
+        "_load_bronze_candidate_feed",
+        lambda: [{"name": new_raw, "size": 20, "last_modified": "2026-05-09T00:00:00+00:00"}],
+    )
+
+    candidates, skipped, mode = silver._candidate_blob_infos(
+        client=client,
+        watermarks={"seed": {"etag": "keep"}},
+        last_success=datetime(2026, 5, 7, tzinfo=timezone.utc),
+    )
+
+    assert sorted(item["name"] for item in candidates) == [new_raw, old_raw]
+    assert skipped == 0
+    assert mode == "candidate_cache+bronze_feed"
+    assert client.prefixes == []
+
+
+def test_candidate_blob_infos_falls_back_to_full_scan_without_cache(monkeypatch) -> None:
+    old_raw = "economic-catalyst/runs/old/raw/fred_releases/old.json"
+    new_raw = "economic-catalyst/runs/new/raw/massive_news/new.json"
+    client = _RecordingBronzeClient(
+        [
+            {"name": old_raw, "size": 10, "last_modified": datetime(2026, 5, 8, tzinfo=timezone.utc)},
+            {"name": new_raw, "size": 20, "last_modified": datetime(2026, 5, 9, tzinfo=timezone.utc)},
+        ]
+    )
+
+    monkeypatch.setattr(silver, "_load_candidate_blob_cache", lambda: [])
+    monkeypatch.setattr(silver, "_load_bronze_candidate_feed", lambda: [])
+
+    candidates, skipped, mode = silver._candidate_blob_infos(
+        client=client,
+        watermarks={"seed": {"etag": "keep"}},
+        last_success=datetime(2026, 5, 7, tzinfo=timezone.utc),
+    )
+
+    assert sorted(item["name"] for item in candidates) == [new_raw, old_raw]
+    assert skipped == 0
+    assert mode == "watermark_full_scan"
+    assert client.prefixes == ["economic-catalyst/runs"]
 
 
 def test_candidate_source_counts_group_by_bronze_raw_source() -> None:
@@ -560,6 +630,7 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
     read_blob_names: list[str] = []
     saved_success: list[dict[str, object]] = []
     artifact_metadata: dict[str, object] = {}
+    saved_candidate_cache: dict[str, object] = {}
     staged_payloads = _install_stage_store(monkeypatch)
 
     monkeypatch.setenv("SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN", "1")
@@ -635,6 +706,12 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
         "save_last_success",
         lambda key, when=None, metadata=None: saved_success.append({"key": key, "metadata": dict(metadata or {})}),
     )
+    monkeypatch.setattr(
+        silver,
+        "_save_candidate_blob_cache",
+        lambda blob_infos: saved_candidate_cache.update({"names": [str(blob["name"]) for blob in blob_infos]}),
+    )
+    monkeypatch.setattr(silver, "_clear_candidate_blob_cache", lambda: saved_candidate_cache.update({"cleared": True}))
 
     assert silver.main() == 0
     assert read_blob_names == ["economic-catalyst/runs/new/raw/fred_releases/release_dates.json"]
@@ -644,6 +721,12 @@ def test_main_processes_only_per_run_bound_and_leaves_backlog(monkeypatch) -> No
     assert saved_success[-1]["metadata"]["total_candidate_blob_count"] == 3
     assert saved_success[-1]["metadata"]["remaining_candidate_blob_count"] == 2
     assert saved_success[-1]["metadata"]["staged_backlog_blob_count"] == 1
+    assert saved_success[-1]["metadata"]["candidate_cache_blob_count"] == 2
+    assert saved_candidate_cache["names"] == [
+        "economic-catalyst/runs/new/raw/alpha_vantage_news/news.json",
+        "economic-catalyst/runs/new/raw/nasdaq_tables/macro.json",
+    ]
+    assert "cleared" not in saved_candidate_cache
     assert artifact_metadata == {}
 
 
@@ -652,6 +735,7 @@ def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
     silver_client = object()
     logs: list[str] = []
     saved_success: dict[str, object] = {}
+    cache_events: list[str] = []
 
     _install_stage_store(monkeypatch)
 
@@ -671,10 +755,14 @@ def test_main_no_candidate_blobs_still_exits_success(monkeypatch) -> None:
         "save_last_success",
         lambda key, when=None, metadata=None: saved_success.update({"key": key, "metadata": dict(metadata or {})}),
     )
+    monkeypatch.setattr(silver, "_save_candidate_blob_cache", lambda _blob_infos: cache_events.append("save"))
+    monkeypatch.setattr(silver, "_clear_candidate_blob_cache", lambda: cache_events.append("clear"))
 
     assert silver.main() == 0
     assert saved_success["metadata"]["status"] == "published"
     assert saved_success["metadata"]["reason"] == "no_candidates"
+    assert saved_success["metadata"]["candidate_cache_blob_count"] == 0
+    assert cache_events == ["clear"]
     assert any(
         "silver_economic_catalyst_candidate_precheck" in message
         and "candidate_blob_count=0" in message

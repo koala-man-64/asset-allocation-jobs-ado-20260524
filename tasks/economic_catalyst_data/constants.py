@@ -16,6 +16,7 @@ SILVER_STAGED_ROOT_PREFIX: Final[str] = f"{SILVER_STATE_ROOT_PREFIX}/staged"
 BRONZE_JOB_NAME: Final[str] = "bronze-economic-catalyst-job"
 SILVER_JOB_NAME: Final[str] = "silver-economic-catalyst-job"
 GOLD_JOB_NAME: Final[str] = "gold-economic-catalyst-job"
+SILVER_CANDIDATE_FEED_KEY: Final[str] = "silver_economic_catalyst_candidate_feed"
 
 DEFAULT_BLS_ICS_URL: Final[str] = "https://www.bls.gov/schedule/news_release/bls.ics"
 DEFAULT_BEA_SCHEDULE_URL: Final[str] = "https://www.bea.gov/news/schedule/"
