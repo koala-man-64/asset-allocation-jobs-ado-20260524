@@ -726,6 +726,46 @@ def _checkpoint_successful_blobs(
     return checkpointed_blob_count
 
 
+def _non_null_type_counts(frame: pd.DataFrame, columns: Sequence[str]) -> dict[str, dict[str, int]]:
+    counts: dict[str, dict[str, int]] = {}
+    if frame is None or frame.empty:
+        return counts
+    for column in columns:
+        if column not in frame.columns:
+            continue
+        column_counts: dict[str, int] = {}
+        for value in frame[column].tolist():
+            try:
+                if bool(pd.isna(value)):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            type_name = type(value).__name__
+            column_counts[type_name] = column_counts.get(type_name, 0) + 1
+        counts[column] = column_counts
+    return counts
+
+
+def _write_source_events_raw_snapshot(*, silver_client: Any, source_events: pd.DataFrame) -> None:
+    try:
+        write_parquet_snapshot(
+            client=silver_client,
+            path=constants.silver_state_table_path("source_events_raw"),
+            frame=source_events,
+        )
+    except Exception as exc:
+        type_counts = _non_null_type_counts(
+            source_events,
+            ("effective_at", "published_at", "source_updated_at", "ingested_at"),
+        )
+        mdc.write_error(
+            "silver_economic_catalyst_source_events_raw_write_failed "
+            f"error={type(exc).__name__}: {exc} "
+            f"datetime_column_type_counts={json.dumps(type_counts, sort_keys=True)}"
+        )
+        raise
+
+
 def _write_silver_outputs(
     *,
     silver_client: Any,
@@ -741,11 +781,7 @@ def _write_silver_outputs(
         existing_quarantine=quarantine,
     )
 
-    write_parquet_snapshot(
-        client=silver_client,
-        path=constants.silver_state_table_path("source_events_raw"),
-        frame=source_events,
-    )
+    _write_source_events_raw_snapshot(silver_client=silver_client, source_events=source_events)
     write_parquet_snapshot(
         client=silver_client,
         path=constants.silver_state_table_path("source_headlines_raw"),

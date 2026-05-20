@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from io import BytesIO
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -15,6 +16,64 @@ def _frame(records: list[dict[str, object]], columns: tuple[str, ...]) -> pd.Dat
         if column not in frame.columns:
             frame[column] = pd.NA
     return frame.loc[:, list(columns)].copy()
+
+
+def test_dedupe_source_frames_normalizes_internal_datetime_columns() -> None:
+    source_events, source_headlines, quarantine = transform.dedupe_source_frames(
+        existing_source_events=_frame([], constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+        existing_source_headlines=_frame([], constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+        existing_quarantine=_frame([], constants.QUARANTINE_COLUMNS),
+        new_source_events=_frame(
+            [
+                {
+                    "source_record_id": "event-1",
+                    "source_name": "fred_releases",
+                    "dataset_name": "release_dates",
+                    "effective_at": "2026-05-20T22:02:07Z",
+                    "published_at": datetime(2026, 5, 20, 22, 0, tzinfo=timezone.utc),
+                    "source_updated_at": "2026-05-20T22:01:00+00:00",
+                    "ingested_at": "2026-05-20T22:03:00Z",
+                }
+            ],
+            constants.INTERNAL_SOURCE_EVENT_COLUMNS,
+        ),
+        new_source_headlines=_frame(
+            [
+                {
+                    "source_record_id": "headline-1",
+                    "source_name": "massive_news",
+                    "dataset_name": "benzinga_news",
+                    "published_at": "2026-05-20T22:04:00Z",
+                    "source_updated_at": "2026-05-20T22:05:00Z",
+                    "ingested_at": "2026-05-20T22:06:00Z",
+                }
+            ],
+            constants.INTERNAL_SOURCE_HEADLINE_COLUMNS,
+        ),
+        new_quarantine=_frame(
+            [
+                {
+                    "source_name": "fred_releases",
+                    "dataset_name": "release_dates",
+                    "record_kind": "event",
+                    "raw_identifier": "bad-1",
+                    "reason": "invalid",
+                    "observed_at": "2026-05-20T22:07:00Z",
+                    "source_updated_at": "2026-05-20T22:08:00Z",
+                }
+            ],
+            constants.QUARANTINE_COLUMNS,
+        ),
+    )
+
+    assert isinstance(source_events["effective_at"].dtype, pd.DatetimeTZDtype)
+    assert isinstance(source_events["published_at"].dtype, pd.DatetimeTZDtype)
+    assert isinstance(source_headlines["published_at"].dtype, pd.DatetimeTZDtype)
+    assert isinstance(quarantine["observed_at"].dtype, pd.DatetimeTZDtype)
+
+    output = BytesIO()
+    source_events.to_parquet(output, index=False)
+    assert output.getvalue()
 
 
 def test_canonicalize_source_state_fuses_event_sources_and_builds_versions_mentions() -> None:

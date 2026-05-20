@@ -234,6 +234,35 @@ def _ensure_frame(records: Sequence[dict[str, Any]], columns: Sequence[str]) -> 
     return frame.loc[:, list(columns)].copy()
 
 
+def _normalize_datetime_columns(frame: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
+    normalized = frame.copy()
+    for column in columns:
+        if column in normalized.columns:
+            normalized[column] = pd.to_datetime(normalized[column], utc=True, errors="coerce")
+    return normalized
+
+
+def _normalize_source_event_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    return _normalize_datetime_columns(
+        _ensure_frame(frame.to_dict("records"), constants.INTERNAL_SOURCE_EVENT_COLUMNS),
+        ("effective_at", "published_at", "source_updated_at", "ingested_at"),
+    )
+
+
+def _normalize_source_headline_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    return _normalize_datetime_columns(
+        _ensure_frame(frame.to_dict("records"), constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
+        ("published_at", "source_updated_at", "ingested_at"),
+    )
+
+
+def _normalize_quarantine_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    return _normalize_datetime_columns(
+        _ensure_frame(frame.to_dict("records"), constants.QUARANTINE_COLUMNS),
+        ("observed_at", "source_updated_at"),
+    )
+
+
 def _keyword_group(text: str) -> tuple[str, str | None]:
     lower = _normalize_text(text).lower()
     rules: list[tuple[str, tuple[str, ...], str | None]] = [
@@ -1954,6 +1983,20 @@ def read_parquet_frame(raw_bytes: bytes | bytearray | None, *, columns: Sequence
     return frame.loc[:, list(columns)].copy()
 
 
+def _concat_non_empty_frames(frames: Sequence[pd.DataFrame], columns: Sequence[str]) -> pd.DataFrame:
+    populated = [frame for frame in frames if frame is not None and not frame.empty]
+    if not populated:
+        return _blank_frame(columns)
+    normalized: list[pd.DataFrame] = []
+    for frame in populated:
+        prepared = frame.copy()
+        for column in columns:
+            if column not in prepared.columns:
+                prepared[column] = pd.NA
+        normalized.append(prepared.loc[:, list(columns)].copy())
+    return pd.concat(normalized, ignore_index=True, sort=False)
+
+
 def dedupe_source_frames(
     *,
     existing_source_events: pd.DataFrame,
@@ -1963,9 +2006,18 @@ def dedupe_source_frames(
     new_source_headlines: pd.DataFrame,
     new_quarantine: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    source_events = pd.concat([existing_source_events, new_source_events], ignore_index=True, sort=False)
-    source_headlines = pd.concat([existing_source_headlines, new_source_headlines], ignore_index=True, sort=False)
-    quarantine = pd.concat([existing_quarantine, new_quarantine], ignore_index=True, sort=False)
+    source_events = _concat_non_empty_frames(
+        [existing_source_events, new_source_events],
+        constants.INTERNAL_SOURCE_EVENT_COLUMNS,
+    )
+    source_headlines = _concat_non_empty_frames(
+        [existing_source_headlines, new_source_headlines],
+        constants.INTERNAL_SOURCE_HEADLINE_COLUMNS,
+    )
+    quarantine = _concat_non_empty_frames(
+        [existing_quarantine, new_quarantine],
+        constants.QUARANTINE_COLUMNS,
+    )
     if not source_events.empty:
         source_events = (
             source_events.drop_duplicates(subset=["source_record_id"], keep="last")
@@ -1985,7 +2037,7 @@ def dedupe_source_frames(
             .reset_index(drop=True)
         )
     return (
-        _ensure_frame(source_events.to_dict("records"), constants.INTERNAL_SOURCE_EVENT_COLUMNS),
-        _ensure_frame(source_headlines.to_dict("records"), constants.INTERNAL_SOURCE_HEADLINE_COLUMNS),
-        _ensure_frame(quarantine.to_dict("records"), constants.QUARANTINE_COLUMNS),
+        _normalize_source_event_frame(source_events),
+        _normalize_source_headline_frame(source_headlines),
+        _normalize_quarantine_frame(quarantine),
     )

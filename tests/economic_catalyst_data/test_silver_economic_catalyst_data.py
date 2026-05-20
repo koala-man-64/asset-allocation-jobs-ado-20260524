@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from io import BytesIO
 
 import pandas as pd
 import pytest
@@ -492,6 +493,70 @@ def test_storage_staged_checkpoint_roundtrip_and_clear(monkeypatch) -> None:
     assert list(quarantine["source_name"].dropna()) == ["fred_releases"]
     assert storage.clear_staged_checkpoint_payloads(client=client) == 1
     assert store == {}
+
+
+def test_staged_source_events_with_iso_datetimes_write_to_parquet(monkeypatch) -> None:
+    store: dict[str, bytes] = {}
+
+    class _FakeSilverClient:
+        def __init__(self) -> None:
+            self.written_parquet: dict[str, bytes] = {}
+
+        def list_blob_infos(self, name_starts_with: str | None = None) -> list[dict[str, object]]:
+            prefix = str(name_starts_with or "").strip("/")
+            return [{"name": path} for path in sorted(store) if path.startswith(prefix)]
+
+        def write_parquet(self, path: str, frame: pd.DataFrame) -> None:
+            output = BytesIO()
+            frame.to_parquet(output, index=False)
+            self.written_parquet[str(path)] = output.getvalue()
+
+    client = _FakeSilverClient()
+
+    monkeypatch.setattr(
+        storage.mdc,
+        "save_json_content",
+        lambda data, file_path, client=None: store.__setitem__(str(file_path), json.dumps(data).encode("utf-8")),
+    )
+    monkeypatch.setattr(
+        storage.mdc,
+        "read_raw_bytes",
+        lambda path, *, client=None, **_kwargs: store.get(str(path), b""),
+    )
+
+    storage.write_staged_checkpoint(
+        client=client,
+        source_blob_name="economic-catalyst/runs/new/raw/fred_releases/release_dates.json",
+        source_events=pd.DataFrame(
+            [
+                {
+                    "source_record_id": "event-1",
+                    "source_name": "fred_releases",
+                    "dataset_name": "release_dates",
+                    "source_event_key": "release-1",
+                    "event_name": "FOMC Decision",
+                    "effective_at": datetime(2026, 5, 20, 18, 0, tzinfo=timezone.utc),
+                    "published_at": datetime(2026, 5, 20, 18, 1, tzinfo=timezone.utc),
+                    "source_updated_at": datetime(2026, 5, 20, 18, 2, tzinfo=timezone.utc),
+                    "ingested_at": datetime(2026, 5, 20, 18, 3, tzinfo=timezone.utc),
+                }
+            ]
+        ),
+        source_headlines=pd.DataFrame(),
+        macro_observations=pd.DataFrame(columns=list(_macro_columns())),
+        quarantine=pd.DataFrame(),
+    )
+
+    source_events, _source_headlines, _macro_observations, _quarantine, _staged_paths = (
+        storage.load_staged_checkpoint_frames_with_macro(client=client)
+    )
+
+    assert isinstance(source_events["effective_at"].dtype, pd.DatetimeTZDtype)
+
+    silver._write_source_events_raw_snapshot(silver_client=client, source_events=source_events)
+
+    output_path = constants.silver_state_table_path("source_events_raw")
+    assert client.written_parquet[output_path]
 
 
 def test_main_watermarks_only_successfully_read_payloads(monkeypatch) -> None:
