@@ -24,6 +24,11 @@ _RETRYABLE_SOURCE_FAILURE_TOKENS = (
     "RemoteProtocolError",
 )
 _RETRYABLE_SOURCE_FAILURE_STATUS_CODES = ("429", "500", "502", "503", "504")
+_OFFICIAL_SOURCE_RETRYABLE_STALE_GRACE_MINUTES = {
+    # FRED release dates are a schedule feed. A wider grace window keeps Bronze
+    # from flapping when the upstream endpoint is transiently unavailable.
+    "fred_releases": 7 * 24 * 60,
+}
 
 
 _SOURCE_ATTEMPT_DATASET_NAME = "__source__"
@@ -104,6 +109,8 @@ def _source_state_from_domain_artifact(*, client: Any) -> dict[tuple[str, str], 
                 "lastFetchedAt": updated_at,
                 "lastSuccessAt": str(entry.get("lastSuccessAt") or updated_at).strip(),
                 "lastAttemptedAt": str(entry.get("lastAttemptedAt") or updated_at).strip(),
+                "lastFailure": str(entry.get("lastFailure") or "").strip(),
+                "lastAttemptSucceeded": entry.get("lastAttemptSucceeded"),
             }
     return state
 
@@ -138,6 +145,8 @@ def _source_state_from_postgres(
             "lastFetchedAt": last_success_at,
             "lastSuccessAt": last_success_at,
             "lastAttemptedAt": last_attempted_at,
+            "lastFailure": str(metadata.get("failure") or metadata.get("lastFailure") or "").strip(),
+            "lastAttemptSucceeded": metadata.get("succeeded"),
         }
     return state
 
@@ -164,6 +173,8 @@ def _serializable_source_state(state: Mapping[tuple[str, str], Mapping[str, Any]
             "lastFetchedAt": str(entry.get("lastFetchedAt") or "").strip(),
             "lastSuccessAt": str(entry.get("lastSuccessAt") or "").strip(),
             "lastAttemptedAt": str(entry.get("lastAttemptedAt") or "").strip(),
+            "lastFailure": str(entry.get("lastFailure") or "").strip(),
+            "lastAttemptSucceeded": entry.get("lastAttemptSucceeded"),
             "payloadFormat": str(entry.get("payloadFormat") or "").strip(),
             "requestUrl": str(entry.get("requestUrl") or "").strip(),
         }
@@ -399,10 +410,23 @@ def _source_cadence_decisions(
         cadence = config.source_cadence_minutes_for(source_name)
         prior_success = last_success.get(source_name)
         prior_attempt = last_attempted.get(source_name)
+        attempt_elapsed_minutes = None
         if prior_success is not None:
             elapsed_minutes = int((now.astimezone(timezone.utc) - prior_success).total_seconds() // 60)
             due = elapsed_minutes >= cadence
             reason = "elapsed" if due else "not_due"
+            if due:
+                retry_backoff_active, attempt_elapsed_minutes = _retryable_attempt_backoff_active(
+                    config=config,
+                    source_name=source_name,
+                    now=now,
+                    prior_success=prior_success,
+                    prior_attempt=prior_attempt,
+                    prior_state=prior_state,
+                )
+                if retry_backoff_active:
+                    due = False
+                    reason = "retry_backoff"
         else:
             elapsed_minutes = None
             if source_name in constants.OFFICIAL_SOURCES:
@@ -418,6 +442,7 @@ def _source_cadence_decisions(
             "lastSuccessAt": prior_success.isoformat().replace("+00:00", "Z") if prior_success is not None else None,
             "lastAttemptedAt": prior_attempt.isoformat().replace("+00:00", "Z") if prior_attempt is not None else None,
             "elapsedMinutes": elapsed_minutes,
+            "attemptElapsedMinutes": attempt_elapsed_minutes,
             "due": due,
             "reason": reason,
         }
@@ -471,6 +496,9 @@ def _is_retryable_source_failure(message: str) -> bool:
 
 
 def _official_source_failure_stale_grace_minutes(config: EconomicCatalystConfig, source_name: str) -> int:
+    override = _OFFICIAL_SOURCE_RETRYABLE_STALE_GRACE_MINUTES.get(source_name)
+    if override is not None:
+        return override
     cadence_minutes = config.source_cadence_minutes_for(source_name)
     if cadence_minutes <= 720:
         return 24 * 60
@@ -498,6 +526,25 @@ def _format_csv(values: Sequence[str]) -> str:
     return ",".join(cleaned) or "none"
 
 
+def _retryable_attempt_backoff_active(
+    *,
+    config: EconomicCatalystConfig,
+    source_name: str,
+    now: datetime,
+    prior_success: datetime | None,
+    prior_attempt: datetime | None,
+    prior_state: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
+) -> tuple[bool, int | None]:
+    if prior_success is None or prior_attempt is None or prior_attempt <= prior_success:
+        return False, None
+    attempt_entry = (prior_state or {}).get(_state_key(source_name, _SOURCE_ATTEMPT_DATASET_NAME)) or {}
+    failure_message = str(attempt_entry.get("lastFailure") or "").strip()
+    if not failure_message or not _is_retryable_source_failure(failure_message):
+        return False, None
+    elapsed_attempt_minutes = int((now.astimezone(timezone.utc) - prior_attempt).total_seconds() // 60)
+    return elapsed_attempt_minutes < config.source_cadence_minutes_for(source_name), elapsed_attempt_minutes
+
+
 def _batch_summary_by_source(batches: Sequence[RawSourceBatch]) -> str:
     by_source: dict[str, list[RawSourceBatch]] = {}
     for batch in batches:
@@ -521,7 +568,12 @@ def _cadence_decision_summary(decisions: Mapping[str, Mapping[str, Any]]) -> str
         reason = str(decision.get("reason") or "unknown")
         elapsed = decision.get("elapsedMinutes")
         elapsed_text = "none" if elapsed is None else str(elapsed)
-        parts.append(f"{source_name}:{due},cadence={cadence},elapsed={elapsed_text},reason={reason}")
+        attempt_elapsed = decision.get("attemptElapsedMinutes")
+        attempt_elapsed_text = "none" if attempt_elapsed is None else str(attempt_elapsed)
+        parts.append(
+            f"{source_name}:{due},cadence={cadence},elapsed={elapsed_text},"
+            f"attempt_elapsed={attempt_elapsed_text},reason={reason}"
+        )
     return ";".join(parts) or "none"
 
 
@@ -559,11 +611,11 @@ def _source_failure_decision(
         return True, "no_configured_sources", failed, succeeded
     if selected and not succeeded:
         if selected <= stale_grace_failed:
-            return False, "retryable_selected_sources_with_fresh_state", failed, succeeded
+            return False, "retryable_selected_sources_with_stale_grace", failed, succeeded
         return True, "all_selected_sources_failed", failed, succeeded
     if required and not (required - failed):
         if required <= stale_grace_failed:
-            return False, "retryable_required_sources_with_fresh_state", failed, succeeded
+            return False, "retryable_required_sources_with_stale_grace", failed, succeeded
         return True, "all_required_sources_failed", failed, succeeded
     return False, "partial_source_outage", failed, succeeded
 
@@ -666,7 +718,7 @@ def main() -> int:
         warnings.extend(f"{warning_prefix}: {failure}" for failure in source_failures)
         if failure_reason.startswith("retryable_"):
             mdc.write_warning(
-                "Economic catalyst retryable source outage tolerated with fresh prior state: "
+                "Economic catalyst retryable source outage tolerated with prior state inside stale-grace window: "
                 f"reason={failure_reason} selected_sources={_format_csv(selected_sources)} "
                 f"failed_sources={','.join(sorted(failed_sources)) or 'none'} "
                 f"succeeded_sources={','.join(sorted(succeeded_sources)) or 'none'}"

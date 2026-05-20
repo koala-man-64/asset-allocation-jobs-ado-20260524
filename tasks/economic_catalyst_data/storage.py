@@ -42,8 +42,9 @@ def _macro_observation_columns() -> tuple[str, ...]:
     )
 
 
-def computed_at_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+def computed_at_iso(when: datetime | None = None) -> str:
+    current = when.astimezone(timezone.utc) if when is not None else datetime.now(timezone.utc)
+    return current.isoformat().replace("+00:00", "Z")
 
 
 def load_blob_infos(*, client: Any, prefix: str) -> list[dict[str, Any]]:

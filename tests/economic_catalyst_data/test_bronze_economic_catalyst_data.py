@@ -180,6 +180,32 @@ def test_selected_sources_keeps_required_source_due_until_first_success() -> Non
     assert decisions["fred_macro_observations"]["reason"] == "bootstrap_required"
 
 
+def test_selected_sources_back_off_recent_retryable_attempts_after_stale_success() -> None:
+    config = _config(enabled_sources=("fred_releases",))
+
+    poll_mode, selected, decisions = _selected_sources(
+        config,
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+        prior_state={
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": "2026-04-10T12:00:00Z",
+                "lastSuccessAt": "2026-04-10T12:00:00Z",
+            },
+            ("fred_releases", "__source__"): {
+                "lastSuccessAt": "2026-04-10T12:00:00Z",
+                "lastAttemptedAt": "2026-04-18T11:30:00Z",
+                "lastFailure": "fred_releases: ReadTimeout: upstream timeout",
+            },
+        },
+    )
+
+    assert poll_mode == "cadence_skip"
+    assert selected == ()
+    assert decisions["fred_releases"]["due"] is False
+    assert decisions["fred_releases"]["reason"] == "retry_backoff"
+    assert decisions["fred_releases"]["attemptElapsedMinutes"] == 30
+
+
 def test_source_failure_decision_warns_for_optional_outage_when_source_succeeds() -> None:
     should_fail, reason, failed, succeeded = bronze._source_failure_decision(
         config=_config(),
@@ -226,7 +252,27 @@ def test_source_failure_decision_tolerates_retryable_official_outage_with_fresh_
     )
 
     assert should_fail is False
-    assert reason == "retryable_selected_sources_with_fresh_state"
+    assert reason == "retryable_selected_sources_with_stale_grace"
+    assert failed == {"fred_releases"}
+    assert succeeded == set()
+
+
+def test_source_failure_decision_tolerates_retryable_fred_release_outage_with_extended_stale_grace() -> None:
+    now = datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc)
+    should_fail, reason, failed, succeeded = bronze._source_failure_decision(
+        config=_config(),
+        now=now,
+        prior_state={
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": "2026-04-13T12:00:00Z",
+            }
+        },
+        selected_sources=("fred_releases",),
+        failures=["fred_releases: ReadTimeout: upstream timeout"],
+    )
+
+    assert should_fail is False
+    assert reason == "retryable_selected_sources_with_stale_grace"
     assert failed == {"fred_releases"}
     assert succeeded == set()
 
@@ -238,7 +284,7 @@ def test_source_failure_decision_fails_when_retryable_official_outage_is_stale()
         now=now,
         prior_state={
             ("fred_releases", "release_dates"): {
-                "lastFetchedAt": "2026-04-17T10:00:00Z",
+                "lastFetchedAt": "2026-04-10T10:00:00Z",
             }
         },
         selected_sources=("fred_releases",),
@@ -471,7 +517,53 @@ def test_main_downgrades_retryable_official_outage_when_prior_state_is_fresh(mon
     assert saved_success and saved_success[0]["status"] == "succeededWithWarnings"
     assert manifest_payloads[0]["failures"] == []
     assert "retryable_source_outage: fred_releases: ReadTimeout: upstream timeout" in manifest_payloads[0]["warnings"]
-    assert any("retryable source outage tolerated with fresh prior state" in message for message in warnings)
+    assert any("retryable source outage tolerated with prior state inside stale-grace window" in message for message in warnings)
+
+
+def test_main_records_source_attempt_state_for_retryable_selected_source_failure(monkeypatch) -> None:
+    config = _config(enabled_sources=("fred_releases",))
+    saved_success: list[dict[str, object]] = []
+    warnings: list[str] = []
+    upsert_calls: list[dict[str, object]] = []
+    fresh_at = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://example")
+    monkeypatch.setattr(bronze.mdc, "log_environment_diagnostics", lambda: None)
+    monkeypatch.setattr(bronze.mdc, "get_storage_client", lambda _container: object())
+    monkeypatch.setattr(bronze.mdc, "write_error", lambda _message: None)
+    monkeypatch.setattr(bronze.mdc, "write_warning", lambda message: warnings.append(str(message)))
+    monkeypatch.setattr(bronze.mdc, "write_line", lambda _message: None)
+    monkeypatch.setattr(bronze.EconomicCatalystConfig, "from_env", staticmethod(lambda: config))
+    monkeypatch.setattr(
+        bronze,
+        "_load_prior_source_state",
+        lambda **_kwargs: {
+            ("fred_releases", "release_dates"): {
+                "lastFetchedAt": fresh_at,
+            }
+        },
+    )
+    monkeypatch.setattr(
+        bronze,
+        "fetch_requested_sources",
+        lambda *_args, **_kwargs: ([], [], ["fred_releases: ReadTimeout: upstream timeout"]),
+    )
+    monkeypatch.setattr(bronze, "_persist_source_batches", lambda **_kwargs: ([], [], {}, 0, 0))
+    monkeypatch.setattr(bronze, "_persist_manifest", lambda **_kwargs: {"manifest": "ok"})
+    monkeypatch.setattr(bronze, "write_domain_artifact", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        bronze,
+        "upsert_source_state",
+        lambda _dsn, **kwargs: upsert_calls.append(dict(kwargs)),
+    )
+    monkeypatch.setattr(bronze, "save_last_success", lambda _key, metadata: saved_success.append(dict(metadata)))
+
+    assert bronze.main() == 0
+    attempt_call = next(call for call in upsert_calls if call["dataset_name"] == bronze._SOURCE_ATTEMPT_DATASET_NAME)
+    assert attempt_call["metadata"]["succeeded"] is False
+    assert attempt_call["metadata"]["failure"] == "fred_releases: ReadTimeout: upstream timeout"
+    assert str(attempt_call["metadata"]["last_attempt_at"]).endswith("Z")
+    assert not any("computed_at_iso() takes 0 positional arguments" in message for message in warnings)
 
 
 def test_main_does_not_save_last_success_when_no_sources_are_configured(monkeypatch) -> None:
