@@ -148,9 +148,7 @@ def test_sync_script_dry_run_rejects_undocumented_env_keys(tmp_path: Path) -> No
     )
 
     assert completed.returncode != 0
-    assert ".env.web contains undocumented keys: BEA_API_KEY" in (
-        completed.stdout + completed.stderr
-    )
+    assert ".env.web contains undocumented keys: BEA_API_KEY" in (completed.stdout + completed.stderr)
 
 
 def test_env_bootstrap_scripts_handle_control_plane_bootstrap_secrets() -> None:
@@ -194,9 +192,9 @@ def test_setup_env_dry_run_uses_template_defaults_without_marking_them_prompt_re
 
     stdout = completed.stdout
     assert "CONTRACTS_REF=main [source=default; prompt_required=false]" in stdout
-    assert (
-        "ECONOMIC_CATALYST_HTTP_TIMEOUT_SECONDS=30 [source=default; prompt_required=false]" in stdout
-    )
+    assert "ECONOMIC_CATALYST_HTTP_TIMEOUT_SECONDS=30 [source=default; prompt_required=false]" in stdout
+    assert "ECONOMIC_CATALYST_FRED_RELEASE_HTTP_TIMEOUT_SECONDS=10 [source=default; prompt_required=false]" in stdout
+    assert "ECONOMIC_CATALYST_FRED_RELEASE_HTTP_MAX_ATTEMPTS=2 [source=default; prompt_required=false]" in stdout
 
 
 def test_setup_env_dry_run_still_marks_blank_default_values_prompt_required(tmp_path: Path) -> None:

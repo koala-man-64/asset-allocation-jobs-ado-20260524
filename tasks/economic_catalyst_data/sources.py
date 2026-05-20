@@ -304,7 +304,9 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
     if not config.fred_api_key:
         return []
     url = "https://api.stlouisfed.org/fred/releases/dates"
-    client = _http_client(config.http_timeout_seconds)
+    timeout_seconds = max(1.0, min(float(config.http_timeout_seconds), float(config.fred_release_http_timeout_seconds)))
+    max_attempts = max(1, int(config.fred_release_http_max_attempts))
+    client = _http_client(timeout_seconds)
     start_date = config.structured_window_start(now=now).date().isoformat()
     end_date = config.future_window_end(now=now).date().isoformat()
     limit = 1000
@@ -315,6 +317,7 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
             client,
             url,
             attempt_label="fred_releases",
+            max_attempts=max_attempts,
             params={
                 "api_key": config.fred_api_key,
                 "file_type": "json",
@@ -346,6 +349,8 @@ def _fred_release_batches(config: EconomicCatalystConfig, *, now: datetime) -> l
                     "window_end": end_date,
                     "limit": limit,
                     "offset": offset,
+                    "http_timeout_seconds": timeout_seconds,
+                    "http_max_attempts": max_attempts,
                 },
             )
         )
@@ -785,18 +790,24 @@ def fetch_requested_sources(
         if fetcher is None:
             warnings.append(f"{source_name}: no fetcher is registered.")
             continue
+        started_at = time.perf_counter()
         try:
             source_batches = fetcher(config, anchor)
+            elapsed_sec = time.perf_counter() - started_at
             batches.extend(source_batches)
             record_count, payload_bytes, datasets, formats = summarize_source_batches(source_batches)
             mdc.write_line(
                 "economic_catalyst_source_fetch "
                 f"source={source_name} status=ok batches={len(source_batches)} "
                 f"records={record_count} payload_bytes={payload_bytes} "
-                f"datasets={datasets} formats={formats}"
+                f"datasets={datasets} formats={formats} elapsed_sec={elapsed_sec:.2f}"
             )
         except Exception as exc:
+            elapsed_sec = time.perf_counter() - started_at
             message = _source_failure_message(source_name, exc)
             failures.append(message)
-            mdc.write_warning(f"Economic catalyst source fetch failed: {message}")
+            mdc.write_warning(
+                "economic_catalyst_source_fetch "
+                f"source={source_name} status=failed elapsed_sec={elapsed_sec:.2f} error={message}"
+            )
     return batches, warnings, failures

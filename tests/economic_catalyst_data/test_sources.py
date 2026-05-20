@@ -137,6 +137,56 @@ def test_fetch_requested_sources_logs_counts_and_payload_sizes(monkeypatch) -> N
         for message in logs
     )
     assert any("datasets=benzinga_news formats=json" in message for message in logs)
+    assert any("elapsed_sec=" in message for message in logs)
+
+
+def test_fetch_requested_sources_logs_failed_source_duration(monkeypatch) -> None:
+    warnings: list[str] = []
+
+    def _failing_fetcher(config: EconomicCatalystConfig, now: datetime) -> list[RawSourceBatch]:
+        raise RuntimeError("entitlement denied")
+
+    monkeypatch.setitem(source_module._FETCHERS, "nasdaq_tables", _failing_fetcher)
+    monkeypatch.setattr(source_module.mdc, "write_warning", lambda message: warnings.append(str(message)))
+
+    _, _, failures = fetch_requested_sources(
+        _config(),
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+        source_names=("nasdaq_tables",),
+    )
+
+    assert failures == ["nasdaq_tables: RuntimeError: entitlement denied"]
+    assert any(
+        "economic_catalyst_source_fetch source=nasdaq_tables status=failed elapsed_sec=" in message
+        for message in warnings
+    )
+
+
+def test_fred_release_batches_uses_bounded_timeout_and_attempts(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _http_client(timeout_seconds: float) -> object:
+        captured["timeout_seconds"] = timeout_seconds
+        return object()
+
+    def _request_json_with_retry(client, url, **kwargs):
+        captured["max_attempts"] = kwargs.get("max_attempts")
+        captured["params"] = dict(kwargs.get("params") or {})
+        return {"release_dates": [], "count": 0}
+
+    monkeypatch.setattr(source_module, "_http_client", _http_client)
+    monkeypatch.setattr(source_module, "_request_json_with_retry", _request_json_with_retry)
+
+    batches = source_module._fred_release_batches(
+        _config(fred_api_key="fred"),
+        now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert len(batches) == 1
+    assert captured["timeout_seconds"] == 10.0
+    assert captured["max_attempts"] == 2
+    assert batches[0].metadata["http_timeout_seconds"] == 10.0
+    assert batches[0].metadata["http_max_attempts"] == 2
 
 
 def test_fetch_requested_sources_rejects_selected_source_missing_config() -> None:
@@ -330,6 +380,18 @@ def test_economic_catalyst_source_cadence_envs_override_defaults(monkeypatch) ->
     assert config.source_cadence_minutes_for("fred_macro_observations") == 360
     assert config.source_cadence_minutes_for("bls_release_calendar") == 1
     assert config.source_cadence_minutes_for("unknown_source") == 60
+
+
+def test_economic_catalyst_config_reads_fred_release_http_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("FRED_API_KEY", "fred")
+    monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
+    monkeypatch.setenv("ECONOMIC_CATALYST_FRED_RELEASE_HTTP_TIMEOUT_SECONDS", "7.5")
+    monkeypatch.setenv("ECONOMIC_CATALYST_FRED_RELEASE_HTTP_MAX_ATTEMPTS", "1")
+
+    config = EconomicCatalystConfig.from_env()
+
+    assert config.fred_release_http_timeout_seconds == 7.5
+    assert config.fred_release_http_max_attempts == 1
 
 
 def test_economic_catalyst_backfill_mode_uses_explicit_source_windows(monkeypatch) -> None:

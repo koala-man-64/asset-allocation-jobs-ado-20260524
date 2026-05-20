@@ -143,10 +143,14 @@ def test_validate_repo_shared_dependency_compatibility_uses_pyproject_pins(
         return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
-    monkeypatch.setattr(module.importlib.metadata, "version", lambda package_name: {
-        "asset-allocation-contracts": CURRENT_CONTRACTS_VERSION,
-        "asset-allocation-runtime-common": CURRENT_RUNTIME_COMMON_VERSION,
-    }[package_name])
+    monkeypatch.setattr(
+        module.importlib.metadata,
+        "version",
+        lambda package_name: {
+            "asset-allocation-contracts": CURRENT_CONTRACTS_VERSION,
+            "asset-allocation-runtime-common": CURRENT_RUNTIME_COMMON_VERSION,
+        }[package_name],
+    )
 
     versions = module.validate_repo_shared_dependency_compatibility(repo_root=tmp_path, python_exe="/python")
 
@@ -1002,7 +1006,7 @@ def test_render_and_apply_manifests_reasserts_schedule_runtime_after_yaml_apply(
                 "  configuration:",
                 "    triggerType: Schedule",
                 "    scheduleTriggerConfig:",
-                "      cronExpression: \"0 */4 * * 1-5\"",
+                '      cronExpression: "0 */4 * * 1-5"',
                 "      parallelism: 1",
                 "      replicaCompletionCount: 1",
                 "    replicaRetryLimit: 3",
@@ -1082,9 +1086,7 @@ def test_render_and_apply_manifests_leaves_manual_runtime_on_yaml_apply(
     assert "--yaml" in commands[0]
 
 
-def test_render_and_apply_manifests_stamps_job_provenance_tags(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_render_and_apply_manifests_stamps_job_provenance_tags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     module = load_module("scripts/workflows/render_and_apply_job_manifests.py", "render_and_apply_job_manifests")
     deploy_dir = tmp_path / "deploy"
     deploy_dir.mkdir()
@@ -1755,6 +1757,8 @@ def test_deploy_prod_workflow_exports_bronze_runtime_cadence_vars() -> None:
     deploy_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
     assert "value: ${ECONOMIC_CATALYST_GENERAL_POLL_MINUTES}" in workflow_text
+    assert "value: ${ECONOMIC_CATALYST_FRED_RELEASE_HTTP_TIMEOUT_SECONDS}" in workflow_text
+    assert "value: ${ECONOMIC_CATALYST_FRED_RELEASE_HTTP_MAX_ATTEMPTS}" in workflow_text
     assert "python scripts/workflows/install_jobs_dependencies.py \\" in deploy_text
     assert "--requirements requirements.lock.txt \\" in deploy_text
     assert "--editable-no-deps . \\" in deploy_text
@@ -1782,11 +1786,17 @@ def test_deploy_prod_workflow_uploads_only_redacted_manifests() -> None:
 def test_deploy_prod_workflow_exports_provenance_for_job_resource_tags() -> None:
     workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
-    assert 'export RELEASE_PIPELINE_NAME="${RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME:-asset-allocation-jobs-release}"' in workflow_text
+    assert (
+        'export RELEASE_PIPELINE_NAME="${RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME:-asset-allocation-jobs-release}"'
+        in workflow_text
+    )
     assert 'export RELEASE_RUN_ID="${RESOURCES_PIPELINE_JOBSRELEASE_RUNID:-}"' in workflow_text
     assert 'export RELEASE_RUN_NUMBER="${RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME:-}"' in workflow_text
     assert '"release_pipeline": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME")' in workflow_text
-    assert '"deploy_pipeline": os.environ.get("BUILD_DEFINITIONNAME") or "asset-allocation-jobs-deploy-prod"' in workflow_text
+    assert (
+        '"deploy_pipeline": os.environ.get("BUILD_DEFINITIONNAME") or "asset-allocation-jobs-deploy-prod"'
+        in workflow_text
+    )
 
 
 def test_azure_deploy_prod_pipeline_keeps_rendered_manifests_out_of_published_artifacts() -> None:
@@ -1808,7 +1818,7 @@ def test_azure_deploy_prod_pipeline_uses_release_artifact_only() -> None:
     assert "releaseSourceSha is required when imageDigest is supplied." not in workflow_text
     assert "Manual imageDigest must be an immutable image@sha256 digest." not in workflow_text
     assert "DEPLOY_SOURCE]manual-digest" not in workflow_text
-    assert 'artifact: jobs-release' in workflow_text
+    assert "artifact: jobs-release" in workflow_text
     assert 'print("##vso[task.setvariable variable=DEPLOY_SOURCE]jobs-release")' in workflow_text
 
 

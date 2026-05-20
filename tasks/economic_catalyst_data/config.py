@@ -188,6 +188,8 @@ class EconomicCatalystConfig:
     massive_base_url: str
     alpaca_news_base_url: str
     http_timeout_seconds: float
+    fred_release_http_timeout_seconds: float = 10.0
+    fred_release_http_max_attempts: int = 2
 
     @staticmethod
     def from_env() -> "EconomicCatalystConfig":
@@ -210,6 +212,11 @@ class EconomicCatalystConfig:
             http_timeout_seconds = float(timeout_raw)
         except Exception:
             http_timeout_seconds = 30.0
+        fred_release_timeout_seconds = max(
+            1.0,
+            _env_float("ECONOMIC_CATALYST_FRED_RELEASE_HTTP_TIMEOUT_SECONDS", min(http_timeout_seconds, 10.0)),
+        )
+        fred_release_max_attempts = max(1, _env_int("ECONOMIC_CATALYST_FRED_RELEASE_HTTP_MAX_ATTEMPTS", 2))
         source_cadence_minutes = {
             source_name: max(
                 1,
@@ -271,6 +278,8 @@ class EconomicCatalystConfig:
             massive_base_url=_env_text("MASSIVE_BASE_URL", "https://api.massive.com"),
             alpaca_news_base_url=_env_text("ALPACA_NEWS_BASE_URL", "https://data.alpaca.markets/v1beta1"),
             http_timeout_seconds=http_timeout_seconds,
+            fred_release_http_timeout_seconds=fred_release_timeout_seconds,
+            fred_release_http_max_attempts=fred_release_max_attempts,
         )
 
     def configured_sources(self) -> tuple[str, ...]:
