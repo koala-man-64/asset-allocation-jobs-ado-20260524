@@ -40,6 +40,7 @@ FAST_TESTS = [
     "tests/core/test_symbol_cleanup_runtime.py",
     "tests/test_symbol_cleanup_review_simulation.py",
     "tests/tasks/test_symbol_cleanup_worker.py",
+    "tests/tasks/test_failed_job_recovery.py",
 ]
 
 BACKTESTING_RUNTIME_TESTS = [

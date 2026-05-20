@@ -1,0 +1,69 @@
+location: East US
+name: failed-job-recovery-job
+type: Microsoft.App/jobs
+tags:
+  owner: ${RESOURCE_TAG_OWNER}
+  cost-center: ${RESOURCE_TAG_COST_CENTER}
+  workload: ${RESOURCE_TAG_WORKLOAD}
+  environment: ${RESOURCE_TAG_ENVIRONMENT}
+  job-category: operational-support
+  job-key: failed-job-recovery
+  job-role: recover
+  trigger-owner: reconciler
+identity:
+  type: UserAssigned
+  userAssignedIdentities:
+    "${ACR_PULL_IDENTITY_RESOURCE_ID}": {}
+    "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}
+properties:
+  configuration:
+    triggerType: Schedule
+    scheduleTriggerConfig:
+      cronExpression: "*/10 * * * *"
+      parallelism: 1
+      replicaCompletionCount: 1
+    replicaRetryLimit: 3
+    identitySettings:
+    - identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"
+      lifecycle: None
+    - identity: "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}"
+      lifecycle: Main
+    replicaTimeout: 600
+    registries:
+    - server: assetallocationacr.azurecr.io
+      identity: "${ACR_PULL_IDENTITY_RESOURCE_ID}"
+  environmentId: ${CONTAINER_APPS_ENVIRONMENT_ID}
+  template:
+    serviceAccountName: ${SERVICE_ACCOUNT_NAME}
+    containers:
+    - env:
+      - name: LOG_FORMAT
+        value: JSON
+      - name: LOG_LEVEL
+        value: INFO
+      - name: CONTAINER_APP_JOB_NAME
+        value: failed-job-recovery-job
+      - name: AZURE_CLIENT_ID
+        value: ${JOB_RUNTIME_IDENTITY_CLIENT_ID}
+      - name: AZURE_STORAGE_ACCOUNT_NAME
+        value: ${AZURE_STORAGE_ACCOUNT_NAME}
+      - name: AZURE_CONTAINER_COMMON
+        value: ${AZURE_CONTAINER_COMMON}
+      - name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID
+        value: ${AZURE_SUBSCRIPTION_ID}
+      - name: SYSTEM_HEALTH_ARM_RESOURCE_GROUP
+        value: ${RESOURCE_GROUP}
+      - name: FAILED_JOB_RECOVERY_TARGET_JOBS
+        value: ${FAILED_JOB_RECOVERY_TARGET_JOBS}
+      - name: FAILED_JOB_RECOVERY_EXCLUDED_JOBS
+        value: ${FAILED_JOB_RECOVERY_EXCLUDED_JOBS}
+      - name: FAILED_JOB_RECOVERY_LEDGER_RETENTION_HOURS
+        value: ${FAILED_JOB_RECOVERY_LEDGER_RETENTION_HOURS}
+      image: ${JOB_IMAGE}
+      imageType: ContainerImage
+      name: failed-job-recovery-job
+      command: ["python", "-m", "tasks.maintenance.failed_job_recovery"]
+      resources:
+        cpu: 0.5
+        memory: 1Gi
+  workloadProfileName: Consumption

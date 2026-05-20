@@ -11,6 +11,7 @@
 | `backtests-job` | `strategy-compute` | `backtests` | `execute` | `control-plane` |
 | `backtests-reconcile-job` | `operational-support` | `backtests` | `reconcile` | `reconciler` |
 | `results-reconcile-job` | `operational-support` | `results-reconcile` | `reconcile` | `reconciler` |
+| `failed-job-recovery-job` | `operational-support` | `failed-job-recovery` | `recover` | `reconciler` |
 
 Regime writes gold outputs and rankings write platinum outputs, but neither job is classified as a medallion data-pipeline stage.
 
@@ -41,6 +42,12 @@ The signal metadata is typed and limited to the published regime window, row cou
 
 `results-reconcile-job` is the operational-support sweeper. It runs every 30 minutes, claims pending signals with a lease, marks successful batches `processed`, and schedules retry after transient errors.
 
+## Failed Job Recovery
+
+`failed-job-recovery-job` is the operational-support ACA watchdog. It runs every 10 minutes, lists executions for the configured `FAILED_JOB_RECOVERY_TARGET_JOBS`, skips itself and `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, and starts only jobs whose latest execution is terminal failed, ended, and not already present in the common-container ledger.
+
+The watchdog needs the custom ACA starter role with job read, execution read, job start, and job stop permissions plus `Storage Blob Data Contributor` on the storage account used by `AZURE_CONTAINER_COMMON`. Rollback is operational: remove a target from `FAILED_JOB_RECOVERY_TARGET_JOBS` or add it to `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, then redeploy or roll back the jobs image. Keep the ledger unless old failed executions should intentionally become eligible again.
+
 ## Regime Runtime Dependencies
 
 `gold-regime-job` requires `POSTGRES_DSN`, `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_CONTAINER_GOLD`, `AZURE_CONTAINER_COMMON`, `ASSET_ALLOCATION_API_BASE_URL`, `ASSET_ALLOCATION_API_SCOPE`, and `ASSET_ALLOCATION_API_TIMEOUT_SECONDS`. It also renders `GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS`, `GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS`, and `STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS` so deployed behavior matches the documented defaults.
@@ -62,6 +69,6 @@ If the new signal endpoint or scheduled reconciler is unhealthy:
 
 - `python scripts/run_quality_gate.py test-platinum-rankings`
 - `python scripts/run_quality_gate.py test-fast`
-- `python -m pytest tests/test_workflow_runtime_ownership.py tests/test_workflow_scripts.py -q`
+- `python -m pytest tests/tasks/test_failed_job_recovery.py tests/test_workflow_runtime_ownership.py tests/test_workflow_scripts.py -q`
 - `python -m pytest tests/tasks/common/test_regime_publication.py tests/tasks/test_gold_regime_data.py -q`
 - `python -m pytest tests/test_postgres_migrations.py::test_strategy_publication_reconcile_migration_creates_idempotent_signal_table -q`

@@ -35,7 +35,7 @@ Use only these workflow entry points:
 `deploy-prod.yml` applies only `deploy/job_*.yaml`.
 
 The intraday workers are normally schedule-driven; if you need to repair them manually, start `intraday-monitor-job`, `intraday-on-demand-refresh-job`, or `intraday-market-refresh-job` directly with Azure CLI.
-Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc starts, including `results-reconcile` after repair or replay workflows.
+Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc starts, including `results-reconcile` and `failed-job-recovery` after repair or replay workflows.
 
 ## Operate
 
@@ -46,6 +46,7 @@ Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAll
 - Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc operator-driven starts after deployment.
 - Treat `gold-regime-job`, `platinum-rankings-job`, and `backtests-job` as `strategy-compute`; see `docs/ops/strategy-compute-jobs.md`.
 - Treat `results-reconcile-job` as an `operational-support` scheduled reconciler. It sweeps durable publication signals every 30 minutes and operators can still start it manually for repair or replay workflows.
+- Treat `failed-job-recovery-job` as an `operational-support` scheduled reconciler. It runs every 10 minutes, inspects only `FAILED_JOB_RECOVERY_TARGET_JOBS`, excludes itself plus `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, and starts a target only when the latest ACA execution is terminal failed, ended, and not already recorded in the ledger.
 - Treat the intraday lane as queue-driven schedules. `intraday-monitor-job` only claims due watchlists, `intraday-on-demand-refresh-job` only flags enabled on-demand symbols into queued refresh batches, and `intraday-market-refresh-job` only drains queued targeted market refresh batches.
 - Treat `symbol-cleanup-job` as a queue-driven weekday schedule. It runs at `23:00 UTC` (`0 23 * * 1-5`) after Bronze day-end refreshes and drains queued symbol cleanup work in a bounded serial pass; operators can still start it manually for repair or replay workflows.
 - Treat Quiver as a split Bronze/Silver/Gold pipeline:
@@ -77,7 +78,7 @@ Run this repo-local helper after jobs exist if they need to start downstream job
 
 6. `powershell -ExecutionPolicy Bypass -File .\scripts\ensure_job_start_rbac.ps1 -ResourceGroup AssetAllocationRG -SubscriptionId <subscription-id> -StorageAccountName assetallocstorage001`
 
-When `-StorageAccountName` is provided, the helper grants the job identity `Storage Blob Data Contributor` at the storage-account scope. That role is required for jobs that use `AZURE_STORAGE_ACCOUNT_NAME` with managed identity to acquire Blob lease locks.
+When `-StorageAccountName` is provided, the helper grants the job identity `Storage Blob Data Contributor` at the storage-account scope. That role is required for jobs that use `AZURE_STORAGE_ACCOUNT_NAME` with managed identity to acquire Blob lease locks and write support ledgers. The helper also grants or updates the least-privilege custom starter role with ACA job read, execution read, start, and stop actions; `failed-job-recovery-job` needs the same view/trigger/stop surface as other operator-startable jobs so operators and automation can inspect executions, start a recovery pass, or stop a stuck execution.
 
 Deploy jobs cost guardrails from this repo with Azure CLI rather than a repo-local provisioner script:
 
@@ -132,6 +133,15 @@ Gold regime deploy vars:
 - `STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS=3`
 - `RESULTS_RECONCILE_JOB=results-reconcile-job`
 
+Failed job recovery deploy vars:
+
+- `FAILED_JOB_RECOVERY_JOB=failed-job-recovery-job`
+- `FAILED_JOB_RECOVERY_TARGET_JOBS=<comma-separated ACA job inventory>`
+- `FAILED_JOB_RECOVERY_EXCLUDED_JOBS=failed-job-recovery-job`
+- `FAILED_JOB_RECOVERY_LEDGER_RETENTION_HOURS=168`
+
+Keep the watchdog out of its own target path. Add noisy, intentionally disabled, or externally-owned jobs to `FAILED_JOB_RECOVERY_EXCLUDED_JOBS` rather than removing the whole watchdog. The ledger is stored in `AZURE_CONTAINER_COMMON` at `system/failed_job_recovery/ledger.json`.
+
 Gold regime upstream and downstream readiness:
 
 - `gold-market-job` must populate `gold.market_data` with the required regime symbols before the scheduled `gold-regime-job` run.
@@ -154,7 +164,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 3. Run `powershell -ExecutionPolicy Bypass -File scripts\setup-env.ps1`.
 4. Run `powershell -ExecutionPolicy Bypass -File scripts\sync-all-to-azure-devops.ps1`.
 5. Run the jobs test gates:
-   - `python -m pytest tests/test_env_contract.py tests/test_workflow_runtime_ownership.py tests/test_azure_provisioning_scripts.py -q`
+   - `python -m pytest tests/tasks/test_failed_job_recovery.py tests/test_env_contract.py tests/test_workflow_runtime_ownership.py tests/test_azure_provisioning_scripts.py -q`
    - `python -m pytest tests/core/test_control_plane_transport.py tests/core/test_strategy_repository.py tests/core/test_ranking_repository.py tests/core/test_universe_repository.py tests/core/test_regime_repository.py tests/core/test_backtest_repository.py -q`
 6. Build the jobs image from `Dockerfile`.
 7. Deploy the job manifests you need from `deploy/job_*.yaml`.
@@ -169,6 +179,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
    - call the control-plane at the internal service URL configured in `ASSET_ALLOCATION_API_BASE_URL`
    - for `gold-regime-job`, render `GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS`, `GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS`, `STRATEGY_PUBLICATION_SIGNAL_ATTEMPTS`, and `ASSET_ALLOCATION_API_TIMEOUT_SECONDS`
    - for `results-reconcile-job`, run the live reconciler on the `*/30 * * * *` schedule
+   - for `failed-job-recovery-job`, verify the `*/10 * * * *` schedule, target inventory, exclusions, ARM env, and common storage env, then start it once manually and confirm logs report either `eligible=0 triggered=0` or the expected rerun evidence
 
 ## Rollback
 
@@ -176,6 +187,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - Manual `workflow_dispatch` deploys the latest successful `release.yml` artifact for the selected branch.
 - Roll back to an older image by sending a `deploy_runtime` repository dispatch with `image_digest`, `release_run_id`, and `release_git_sha` from a verified successful `jobs-release` artifact.
 - Re-trigger only the affected jobs after rollback, not the whole stack.
+- If `failed-job-recovery-job` misbehaves, disable the schedule or remove the affected target from `FAILED_JOB_RECOVERY_TARGET_JOBS`/add it to `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, then roll back the jobs image. Do not delete the ledger unless an operator intentionally wants old failed executions to become eligible again.
 - If retained deploy artifacts may have exposed rendered secret values, follow `docs/ops/deploy-secret-rotation-2026-05.md` before the next prod deploy.
 - Strategy-compute rollback preserves ACA job names and operator aliases. The publication signal table is additive and should be left in place unless a database backup/restore is already part of the broader rollback.
 
@@ -188,6 +200,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - If a job logs `Startup API health probe failed` with `Name or service not known`, treat it as control-plane DNS misrouting. Short ACA service names such as `http://asset-allocation-api` only resolve when the API app is in the same Container Apps environment as the job. Verify the job `environmentId`, the API app `environmentId`, `CONTAINER_APPS_ENVIRONMENT_NAME`, `ASSET_ALLOCATION_API_BASE_URL`, and `JOB_STARTUP_API_CONTAINER_APPS`; the approved repair is to delete/recreate jobs into `asset-allocation-env` with `ASSET_ALLOCATION_API_BASE_URL=http://asset-allocation-api`.
 - If `scripts\ops\trigger_job.py` fails, verify the selected job name exists in `AssetAllocationRG`, `RESOURCE_GROUP` is set, and your Azure CLI session can run `az containerapp job start`.
 - If `results-reconcile-job` does not process regime publication signals, verify `job_results_reconcile.yaml` is deployed with the `*/30 * * * *` schedule, check `core.strategy_publication_reconcile_signals` for stale `pending` or `error` rows, and start it manually with `python scripts\ops\trigger_job.py --job results-reconcile --resource-group AssetAllocationRG` for immediate repair.
+- If `failed-job-recovery-job` does not rerun an obviously failed job, verify the failed job is present in `FAILED_JOB_RECOVERY_TARGET_JOBS`, absent from `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, and that the failed ACA execution is the latest execution with an `endTime`. Then verify the job identity has `Microsoft.App/jobs/read`, `Microsoft.App/jobs/execution/read`, `Microsoft.App/jobs/executions/read`, `Microsoft.App/jobs/start/action`, `Microsoft.App/jobs/stop/action`, `Microsoft.App/jobs/stop/execution/action`, and `Storage Blob Data Contributor` on the common storage account.
 - If intraday watchlists stay due but no runs are claimed, verify `job_intraday_monitor.yaml` is deployed, the job schedule is active, and the control plane still allows the `intraday-monitor-job` caller name.
 - If on-demand symbols are enabled but no refresh batches appear, verify `job_intraday_on_demand_refresh.yaml` is deployed, the job schedule is active, the control plane still allows the `intraday-on-demand-refresh-job` caller name, and no queued or claimed on-demand batch already contains the symbol.
 - If intraday refresh batches accumulate, verify `job_intraday_market_refresh.yaml` is deployed and that the manifest does not define `TRIGGER_NEXT_JOB_NAME`; the refresh worker is expected to run Bronze, Silver, and Gold in-process for the targeted symbols.
@@ -229,6 +242,7 @@ Deployment manifest tags are repo-owned defaults, not GitHub variables.
 - `deploy/job_intraday_monitor.yaml`
 - `deploy/job_intraday_on_demand_refresh.yaml`
 - `deploy/job_intraday_market_refresh.yaml`
+- `deploy/job_failed_job_recovery.yaml`
 - `deploy/job_bronze_market_data.yaml`
 - `deploy/job_gold_regime_data.yaml`
 - `core/control_plane_transport.py`

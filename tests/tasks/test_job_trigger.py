@@ -147,3 +147,12 @@ def test_trigger_script_catalogs_intraday_on_demand_job() -> None:
         "INTRADAY_ON_DEMAND_REFRESH_JOB",
         "intraday-on-demand-refresh-job",
     )
+
+
+def test_trigger_script_catalogs_failed_job_recovery_job() -> None:
+    from scripts.ops import trigger_job
+
+    assert trigger_job.JOB_CONFIG["failed-job-recovery"] == (
+        "FAILED_JOB_RECOVERY_JOB",
+        "failed-job-recovery-job",
+    )

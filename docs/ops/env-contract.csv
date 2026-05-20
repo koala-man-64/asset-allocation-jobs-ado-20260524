@@ -45,9 +45,13 @@ GOLD_REGIME_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name fo
 GOLD_ECONOMIC_CATALYST_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold economic catalyst sync.
 GOLD_QUIVER_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for Quiver gold sync.
 RESULTS_RECONCILE_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for durable publication signal reconciliation.
+FAILED_JOB_RECOVERY_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for failed ACA job recovery.
 PLATINUM_RANKINGS_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for platinum rankings.
 SYMBOL_CLEANUP_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for queued symbol enrichment cleanup.
 BACKTEST_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for backtests.
+FAILED_JOB_RECOVERY_TARGET_JOBS,deploy_var,variable,deploy_config,true,Comma-separated ACA job inventory inspected by failed-job recovery. Exclude the watchdog itself.
+FAILED_JOB_RECOVERY_EXCLUDED_JOBS,deploy_var,variable,deploy_config,true,Comma-separated ACA jobs that failed-job recovery must never start. Defaults to failed-job-recovery-job.
+FAILED_JOB_RECOVERY_LEDGER_RETENTION_HOURS,deploy_var,variable,deploy_config,true,Hours to retain handled execution IDs in the failed-job recovery ledger.
 JOB_STARTUP_API_CONTAINER_APPS,deploy_var,variable,deploy_config,true,Container Apps that jobs may wake before running. Default this to the internal same-environment control-plane app name.
 GOLD_REGIME_INPUT_READINESS_RETRY_ATTEMPTS,deploy_var,variable,deploy_config,true,Gold regime input-readiness retry attempts before publishing a complete window or failing.
 GOLD_REGIME_INPUT_READINESS_RETRY_SLEEP_SECONDS,deploy_var,variable,deploy_config,true,Gold regime input-readiness retry sleep interval in seconds.

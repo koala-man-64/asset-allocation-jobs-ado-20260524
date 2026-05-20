@@ -13,8 +13,8 @@ function Write-Usage {
   @"
 Usage: ensure_job_start_rbac.ps1 [-ResourceGroup <rg>] [-JobName <job>] [-SubscriptionId <sub>] [-StorageAccountName <account>] [-EnvFile <path>]
 
-Ensures Container App Job identities can start downstream jobs and wake
-container apps by assigning a least-privilege starter role at the resource group scope.
+Ensures Container App Job identities can view, start, and stop jobs and wake
+container apps by assigning a least-privilege operator role at the resource group scope.
 When a storage account is configured, also grants Blob Data Contributor at that
 storage-account scope so identity-backed storage locks can acquire leases.
 "@
@@ -154,7 +154,11 @@ $starterRoleActions = @(
   "Microsoft.App/containerApps/read",
   "Microsoft.App/containerApps/start/action",
   "Microsoft.App/jobs/read",
+  "Microsoft.App/jobs/execution/read",
+  "Microsoft.App/jobs/executions/read",
   "Microsoft.App/jobs/start/action",
+  "Microsoft.App/jobs/stop/action",
+  "Microsoft.App/jobs/stop/execution/action",
   "Microsoft.App/managedEnvironments/read",
   "Microsoft.Resources/subscriptions/resourceGroups/read"
 )
@@ -191,14 +195,10 @@ function Ensure-StarterRoleDefinition {
   } catch {
     $existingRoleId = ""
   }
-  if (-not [string]::IsNullOrWhiteSpace($existingRoleId) -and $existingRoleId -ne "None") {
-    return
-  }
-
   $roleDefinition = [ordered]@{
     Name = $RoleName
     IsCustom = $true
-    Description = "Start and read Asset Allocation Container Apps and Container App Jobs."
+    Description = "View, start, and stop Asset Allocation Container Apps Jobs and wake Container Apps."
     Actions = $Actions
     NotActions = @()
     DataActions = @()
@@ -207,6 +207,35 @@ function Ensure-StarterRoleDefinition {
   }
   $tempPath = [System.IO.Path]::GetTempFileName()
   try {
+    if (-not [string]::IsNullOrWhiteSpace($existingRoleId) -and $existingRoleId -ne "None") {
+      $existingRole = @(az role definition list --name $RoleName --only-show-errors | ConvertFrom-Json)[0]
+      $existingActions = @($existingRole.Permissions[0].Actions)
+      $normalizedExisting = @{}
+      foreach ($action in $existingActions) {
+        $normalizedExisting[$action.ToString().ToLowerInvariant()] = $true
+      }
+      $missingActions = @(
+        $Actions | Where-Object {
+          -not $normalizedExisting.ContainsKey($_.ToString().ToLowerInvariant())
+        }
+      )
+      if ($missingActions.Count -eq 0) {
+        return
+      }
+
+      $mergedActions = @($existingActions + $missingActions) | Sort-Object -Unique
+      $existingRole.Description = "View, start, and stop Asset Allocation Container Apps Jobs and wake Container Apps."
+      $existingRole.Permissions[0].Actions = $mergedActions
+      $existingScopes = @($existingRole.AssignableScopes)
+      if ($existingScopes -notcontains $Scope) {
+        $existingRole.AssignableScopes = @($existingScopes + $Scope) | Sort-Object -Unique
+      }
+      $existingRole | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $tempPath -Encoding UTF8
+      az role definition update --role-definition $tempPath --only-show-errors 1>$null
+      Write-Host "Updated custom starter role '$RoleName' with missing action(s): $($missingActions -join ', ')."
+      return
+    }
+
     $roleDefinition | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tempPath -Encoding UTF8
     az role definition create --role-definition $tempPath --only-show-errors 1>$null
     Write-Host "Created custom starter role '$RoleName' scoped to $Scope."

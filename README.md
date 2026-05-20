@@ -6,12 +6,13 @@ Runtime-owned jobs repository for:
 - provider adapters in `alpha_vantage/`, `massive_provider/`, and `alpaca/`
 - jobs-side `core/` runtime modules
 - medallion pipelines for market, finance, earnings, price targets, regime state, and multi-source economic catalysts
+- maintenance jobs that keep ACA schedules recoverable without adding API, DB, or UI surfaces
 
 Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
 python -m pip install asset-allocation-contracts==3.40.0
-python -m pip install asset-allocation-runtime-common==3.19.0
+python -m pip install asset-allocation-runtime-common==3.19.1
 python scripts/run_quality_gate.py check-fast
 ```
 
@@ -81,6 +82,12 @@ Canonical workflows live under `azure-pipelines/`.
 - `docs/ops/bronze-runtime-hardening.md` documents the Bronze deployment drift checks, safe defaults, canary order, and Log Analytics alert queries.
 - `docs/ops/networking-audit-2026-04-18.md` captures the live Azure networking posture observed on April 18, 2026 and the prioritized hardening backlog.
 - `docs/ops/economic-catalyst-data.md` documents the economic catalyst Bronze/Silver/Gold pipeline, Postgres serving tables, source precedence, and replay expectations.
+
+## Failed Job Recovery
+
+`deploy/job_failed_job_recovery.yaml` runs `failed-job-recovery-job` every 10 minutes. It inspects `FAILED_JOB_RECOVERY_TARGET_JOBS`, skips `FAILED_JOB_RECOVERY_EXCLUDED_JOBS` plus itself, and starts a target only when that target's latest ACA execution is terminal failed, ended, and not already recorded in the blob-backed ledger.
+
+This is recovery orchestration only. It does not classify root cause, inspect logs, update API payloads, mutate databases, or touch UI state. A rerun is recorded per failed execution, so a later failed execution for the same ACA job remains eligible on a later pass.
 
 ## Symbol Cleanup
 

@@ -30,6 +30,7 @@ JOB_CONFIG = {
     "platinum_rankings": ("PLATINUM_RANKINGS_JOB", "platinum-rankings-job"),
     "symbol-cleanup": ("SYMBOL_CLEANUP_JOB", "symbol-cleanup-job"),
     "results-reconcile": ("RESULTS_RECONCILE_JOB", "results-reconcile-job"),
+    "failed-job-recovery": ("FAILED_JOB_RECOVERY_JOB", "failed-job-recovery-job"),
     "backtests": ("BACKTEST_JOB", "backtests-job"),
     "backtests-reconcile": ("BACKTEST_RECONCILE_JOB", "backtests-reconcile-job"),
     "intraday-on-demand-refresh": ("INTRADAY_ON_DEMAND_REFRESH_JOB", "intraday-on-demand-refresh-job"),

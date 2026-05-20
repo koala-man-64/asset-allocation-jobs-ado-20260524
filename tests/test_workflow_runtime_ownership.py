@@ -71,6 +71,7 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_bronze_market_data.yaml": "bronze-market-job",
     "job_bronze_price_target_data.yaml": "bronze-price-target-job",
     "job_bronze_quiver.yaml": "bronze-quiver-job",
+    "job_failed_job_recovery.yaml": "failed-job-recovery-job",
     "job_gold_earnings_data.yaml": "gold-earnings-job",
     "job_gold_economic_catalyst_data.yaml": "gold-economic-catalyst-job",
     "job_gold_finance_data.yaml": "gold-finance-job",
@@ -275,6 +276,7 @@ def test_strategy_compute_target_jobs_have_required_classifications() -> None:
         "job_platinum_rankings.yaml": ("strategy-compute", "rankings", "materialize", "control-plane"),
         "job_backtests.yaml": ("strategy-compute", "backtests", "execute", "control-plane"),
         "job_backtests_reconcile.yaml": ("operational-support", "backtests", "reconcile", "reconciler"),
+        "job_failed_job_recovery.yaml": ("operational-support", "failed-job-recovery", "recover", "reconciler"),
         "job_results_reconcile.yaml": ("operational-support", "results-reconcile", "reconcile", "reconciler"),
     }
     for manifest_name, classification in expected.items():
@@ -394,8 +396,13 @@ def test_job_start_rbac_uses_least_privilege_starter_role() -> None:
     assert "roleDefinitionName=='Contributor'" not in text
     assert "Microsoft.App/containerApps/start/action" in text
     assert "Microsoft.App/jobs/start/action" in text
+    assert "Microsoft.App/jobs/stop/action" in text
+    assert "Microsoft.App/jobs/stop/execution/action" in text
     assert "Microsoft.App/containerApps/read" in text
     assert "Microsoft.App/jobs/read" in text
+    assert "Microsoft.App/jobs/execution/read" in text
+    assert "Microsoft.App/jobs/executions/read" in text
+    assert "az role definition update" in text
 
 
 def test_fast_quality_gate_includes_intraday_remediation_suite() -> None:
