@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Sequence
 
 import pandas as pd
@@ -58,6 +58,29 @@ def write_parquet_snapshot(*, client: Any, path: str, frame: pd.DataFrame) -> No
     client.write_parquet(path, frame if frame is not None else pd.DataFrame())
 
 
+def _json_safe_value(value: Any) -> Any:
+    if isinstance(value, pd.Timestamp):
+        return None if pd.isna(value) else value.isoformat()
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _json_safe_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe_value(item) for item in value]
+    scalar_item = getattr(value, "item", None)
+    if callable(scalar_item):
+        try:
+            scalar = scalar_item()
+        except Exception:
+            scalar = value
+        else:
+            if scalar is not value:
+                return _json_safe_value(scalar)
+    return None if pd.isna(value) else value
+
+
 def write_domain_artifact(
     *,
     client: Any,
@@ -83,6 +106,6 @@ def write_domain_artifact(
         "tables": {name: {"rowCount": int(len(frame))} for name, frame in tables.items()},
     }
     if extra_metadata:
-        payload["metadata"] = dict(extra_metadata)
+        payload["metadata"] = _json_safe_value(dict(extra_metadata))
     mdc.save_json_content(payload, artifact_path, client=client)
     return payload
