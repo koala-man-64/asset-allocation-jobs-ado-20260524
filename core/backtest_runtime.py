@@ -1312,6 +1312,85 @@ def _record_execution_plan_policy_events(
         )
 
 
+def _apply_position_regime_execution_plan(
+    execution_plan: TargetExecutionPlan,
+    *,
+    positions: dict[str, PositionState],
+    snapshot_index: dict[str, pd.Series],
+    market_equity_open: float,
+) -> TargetExecutionPlan:
+    filtered_quantities: dict[str, float] = {}
+    executed_weights: dict[str, float] = {}
+    policy_events = list(execution_plan.policy_events)
+
+    for symbol, target_quantity in execution_plan.target_quantities.items():
+        current_position = positions.get(symbol)
+        current_quantity = float(current_position.quantity) if current_position is not None else 0.0
+        requested_weight = float(execution_plan.requested_weights.get(symbol, 0.0))
+        row = _market_row(snapshot_index, symbol)
+        open_price = (
+            _maybe_float(row.get(f"{_PRICE_TABLE}__open")) or _maybe_float(row.get(f"{_PRICE_TABLE}__close"))
+            if row is not None
+            else None
+        )
+        current_weight = (
+            float(current_quantity * open_price / market_equity_open)
+            if open_price is not None and open_price > 0 and market_equity_open > 1e-9
+            else 0.0
+        )
+
+        if current_quantity <= 1e-9:
+            policy_events.append(
+                {
+                    "scope": "position",
+                    "policy_type": "position_regime",
+                    "decision": "blocked",
+                    "reason_code": "position_policy_regime_gate",
+                    "symbol": symbol,
+                    "observed_value": requested_weight,
+                    "threshold_value": 0.0,
+                    "action": "block_new_orders",
+                    "requested_target_weight": requested_weight,
+                    "executed_target_weight": 0.0,
+                }
+            )
+            continue
+
+        capped_quantity = min(float(target_quantity), current_quantity)
+        if float(target_quantity) > current_quantity + 1e-9:
+            policy_events.append(
+                {
+                    "scope": "position",
+                    "policy_type": "position_regime",
+                    "decision": "blocked",
+                    "reason_code": "position_policy_regime_gate",
+                    "symbol": symbol,
+                    "observed_value": requested_weight,
+                    "threshold_value": current_weight,
+                    "action": "reduce_only",
+                    "requested_target_weight": requested_weight,
+                    "executed_target_weight": current_weight,
+                }
+            )
+        filtered_quantities[symbol] = capped_quantity
+        if open_price is not None and open_price > 0 and market_equity_open > 1e-9:
+            executed_weights[symbol] = float(capped_quantity * open_price / market_equity_open)
+
+    executed_residual_cash_weight = max(0.0, 1.0 - sum(executed_weights.values()))
+    residual_reason_code = execution_plan.residual_reason_code
+    if residual_reason_code is None and executed_residual_cash_weight > execution_plan.executed_residual_cash_weight + 1e-9:
+        residual_reason_code = "position_policy_regime_gate"
+
+    return replace(
+        execution_plan,
+        target_quantities=filtered_quantities,
+        executed_weights=executed_weights,
+        executed_residual_cash_weight=float(executed_residual_cash_weight),
+        residual_reason_code=residual_reason_code,
+        policy_events=tuple(policy_events),
+    )
+
+
 def _pending_plan_from_records(
     records: Iterable[dict[str, Any]],
     *,
@@ -3467,6 +3546,13 @@ def execute_backtest_run(
                 model_name=definition.regime_model_name,
                 model_version=definition.regime_model_version,
             )
+            position_policy = getattr(definition.strategy_config, "positionPolicy", None)
+            position_gate_decision = _gate_decision(
+                getattr(position_policy, "regimeGate", None),
+                regime_row,
+                model_name=definition.regime_model_name,
+                model_version=definition.regime_model_version,
+            )
             regime_trace_rows.append(
                 {
                     "date": current_ts.isoformat(),
@@ -3494,6 +3580,7 @@ def execute_backtest_run(
                         "rebalance": rebalance_gate_decision,
                         "risk": risk_gate_decision,
                         "exit": exit_gate_decision,
+                        "position": position_gate_decision,
                     },
                 }
             )
@@ -3597,6 +3684,13 @@ def execute_backtest_run(
                     slippage_bps=slippage_bps,
                     rebalance_policy=rebalance_policy,
                 )
+                if position_policy is not None and not _gate_is_active(position_gate_decision):
+                    execution_plan = _apply_position_regime_execution_plan(
+                        execution_plan,
+                        positions=positions,
+                        snapshot_index=snapshot_index,
+                        market_equity_open=market_equity_open,
+                    )
                 target_qty_by_symbol = execution_plan.target_quantities
                 latest_requested_residual_cash_weight = execution_plan.requested_residual_cash_weight
                 latest_executed_residual_cash_weight = execution_plan.executed_residual_cash_weight

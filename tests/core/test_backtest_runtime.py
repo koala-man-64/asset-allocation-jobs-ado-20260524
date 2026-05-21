@@ -13,6 +13,8 @@ from core.backtest_runtime import (
     PolicyRuntimeState,
     RebalanceTarget,
     ResolvedBacktestDefinition,
+    TargetExecutionPlan,
+    _apply_position_regime_execution_plan,
     _apply_strategy_risk_policy,
     _assert_no_duplicate_snapshot_symbols,
     _apply_rebalance_target,
@@ -577,6 +579,62 @@ def test_target_quantities_reject_long_only_overallocation() -> None:
             commission_bps=0.0,
             slippage_bps=0.0,
         )
+
+
+def test_position_regime_gate_execution_plan_is_reduce_only() -> None:
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "MSFT", "market_data__open": 100.0},
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "NVDA", "market_data__open": 100.0},
+            ]
+        )
+    )
+    positions = {
+        "MSFT": PositionState(
+            symbol="MSFT",
+            entry_date=datetime(2026, 3, 2, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=200.0,
+        ),
+        "NVDA": PositionState(
+            symbol="NVDA",
+            entry_date=datetime(2026, 3, 2, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=400.0,
+        ),
+    }
+    plan = TargetExecutionPlan(
+        target_quantities={"MSFT": 500.0, "AAPL": 300.0, "NVDA": 100.0},
+        requested_weights={"MSFT": 0.5, "AAPL": 0.3, "NVDA": 0.1},
+        executed_weights={"MSFT": 0.5, "AAPL": 0.3, "NVDA": 0.1},
+        requested_residual_cash_weight=0.1,
+        executed_residual_cash_weight=0.1,
+    )
+
+    filtered = _apply_position_regime_execution_plan(
+        plan,
+        positions=positions,
+        snapshot_index=snapshot_index,
+        market_equity_open=100000.0,
+    )
+
+    assert filtered.target_quantities == {"MSFT": 200.0, "NVDA": 100.0}
+    assert filtered.executed_weights == {"MSFT": pytest.approx(0.2), "NVDA": pytest.approx(0.1)}
+    assert filtered.residual_reason_code == "position_policy_regime_gate"
+    assert any(
+        event["reason_code"] == "position_policy_regime_gate"
+        and event["symbol"] == "AAPL"
+        and event["action"] == "block_new_orders"
+        for event in filtered.policy_events
+    )
+    assert any(
+        event["reason_code"] == "position_policy_regime_gate"
+        and event["symbol"] == "MSFT"
+        and event["action"] == "reduce_only"
+        for event in filtered.policy_events
+    )
 
 
 def test_pending_plan_preserves_holding_period_locked_positions() -> None:
