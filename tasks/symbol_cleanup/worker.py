@@ -21,6 +21,7 @@ logger = logging.getLogger("asset-allocation.tasks.symbol-cleanup")
 
 _EXECUTION_BUDGET_SECONDS = 1500.0
 _FAILURE_REASON_LIMIT = 500
+_RECENT_SYMBOL_WINDOW_DAYS = 7
 _SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)\b(password|secret|token|key|dsn|authorization|bearer)\b\s*[:=]\s*[^,\s;]+"
 )
@@ -136,6 +137,40 @@ def _sanitize_failure_reason(error: Exception) -> str:
     if len(reason) <= _FAILURE_REASON_LIMIT:
         return reason
     return f"{reason[: _FAILURE_REASON_LIMIT - 3]}..."
+
+
+def _count_recent_symbols_missing_description(
+    dsn: str, *, window_days: int = _RECENT_SYMBOL_WINDOW_DAYS
+) -> tuple[int, int]:
+    with connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS recently_updated_count,
+                    COUNT(*) FILTER (
+                        WHERE NULLIF(BTRIM(description), '') IS NULL
+                    ) AS missing_description_count
+                FROM core.symbols
+                WHERE updated_at >= now() - (%s::int * INTERVAL '1 day')
+                """,
+                (window_days,),
+            )
+            row = cur.fetchone()
+    if row is None:
+        return 0, 0
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def _log_recent_symbol_description_gap(*, dsn: str, execution_name: str | None) -> None:
+    recently_updated_count, missing_description_count = _count_recent_symbols_missing_description(dsn)
+    _log_lifecycle(
+        "recent_symbols_description_gap",
+        execution_name=execution_name,
+        window_days=_RECENT_SYMBOL_WINDOW_DAYS,
+        recently_updated_count=recently_updated_count,
+        missing_description_count=missing_description_count,
+    )
 
 
 def _validate_claimed_work(work: SymbolCleanupWorkItem, *, execution_name: str | None) -> None:
@@ -342,6 +377,17 @@ def main() -> int:
                 symbol=work.symbol,
                 result_applied=result is not None,
                 completed_count=completed_count,
+            )
+
+        try:
+            _log_recent_symbol_description_gap(dsn=dsn, execution_name=execution_name)
+        except Exception as exc:
+            failure_reason = _sanitize_failure_reason(exc)
+            logger.warning("Symbol cleanup recent symbol description audit failed: %s", failure_reason)
+            _log_lifecycle(
+                "recent_symbols_description_gap_failed",
+                execution_name=execution_name,
+                failure_reason=failure_reason,
             )
 
         _log_lifecycle(

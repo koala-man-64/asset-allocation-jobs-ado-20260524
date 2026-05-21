@@ -619,7 +619,7 @@ def test_symbol_cleanup_job_is_scheduled_and_points_to_worker_module() -> None:
     text = (repo_root() / "deploy" / "job_symbol_cleanup.yaml").read_text(encoding="utf-8")
     assert "triggerType: Schedule" in text
     assert "scheduleTriggerConfig:" in text
-    assert 'cronExpression: "0 23 * * 1-5"' in text
+    assert 'cronExpression: "0 23 * * 1"' in text
     assert 'command: ["python", "-m", "tasks.symbol_cleanup.worker"]' in text
     assert "ASSET_ALLOCATION_API_TIMEOUT_SECONDS" in text
 

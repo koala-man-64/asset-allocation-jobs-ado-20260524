@@ -13,6 +13,15 @@ from core.symbol_cleanup_runtime import SymbolCleanupContext
 from tasks.symbol_cleanup import worker
 
 
+@pytest.fixture(autouse=True)
+def _stub_recent_symbol_description_gap_count(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    if request.node.name == "test_count_recent_symbols_missing_description_queries_recent_core_symbols":
+        return
+    monkeypatch.setattr(worker, "_count_recent_symbols_missing_description", lambda _dsn: (0, 0))
+
+
 def _provider_facts(**overrides):
     payload = {
         "symbol": "SPY",
@@ -115,6 +124,45 @@ def test_preflight_dependencies_probes_postgres_schema_and_control_plane(monkeyp
     assert transport.closed is True
 
 
+def test_count_recent_symbols_missing_description_queries_recent_core_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _AuditCursor:
+        def __enter__(self) -> "_AuditCursor":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def execute(self, query: str, params: tuple[object, ...]) -> None:
+            calls.append((query, params))
+
+        def fetchone(self):
+            return (12, 3)
+
+    class _AuditConnection:
+        def __enter__(self) -> "_AuditConnection":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def cursor(self) -> _AuditCursor:
+            return _AuditCursor()
+
+    monkeypatch.setattr(worker, "connect", lambda _dsn: _AuditConnection())
+
+    assert worker._count_recent_symbols_missing_description("postgresql://test", window_days=7) == (12, 3)
+    assert calls
+    query, params = calls[0]
+    assert "FROM core.symbols" in query
+    assert "updated_at >= now()" in query
+    assert "NULLIF(BTRIM(description), '') IS NULL" in query
+    assert params == (7,)
+
+
 def test_main_returns_one_when_postgres_dsn_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POSTGRES_DSN", raising=False)
     monkeypatch.setattr(worker.logger, "exception", lambda *args, **kwargs: None)
@@ -127,6 +175,7 @@ def test_main_returns_zero_when_no_work_available(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
     monkeypatch.setattr(worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport())
     monkeypatch.setattr(worker.logger, "info", lambda *args, **kwargs: None)
+    lifecycle_events: list[tuple[str, dict[str, object]]] = []
 
     class _FakeRepo:
         def __init__(self, *, transport) -> None:
@@ -136,8 +185,61 @@ def test_main_returns_zero_when_no_work_available(monkeypatch: pytest.MonkeyPatc
             return None
 
     monkeypatch.setattr(worker, "SymbolEnrichmentRepository", _FakeRepo)
+    monkeypatch.setattr(worker, "_count_recent_symbols_missing_description", lambda _dsn: (8, 2))
+    monkeypatch.setattr(
+        worker,
+        "_log_lifecycle",
+        lambda phase, **fields: lifecycle_events.append((phase, fields)),
+    )
 
     assert worker.main() == 0
+    assert (
+        "recent_symbols_description_gap",
+        {
+            "execution_name": None,
+            "window_days": 7,
+            "recently_updated_count": 8,
+            "missing_description_count": 2,
+        },
+    ) in lifecycle_events
+
+
+def test_main_sanitizes_recent_symbol_description_audit_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+    monkeypatch.setattr(worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport())
+    monkeypatch.setattr(worker.logger, "info", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker.logger, "exception", lambda *args, **kwargs: None)
+    warning_messages: list[str] = []
+    lifecycle_events: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeRepo:
+        def __init__(self, *, transport) -> None:
+            self.transport = transport
+
+        def claim_work(self, *, execution_name=None):
+            return None
+
+    def _raise_audit_failure(_dsn: str):
+        raise RuntimeError("token=secret-value postgresql://user:password@example/db")
+
+    monkeypatch.setattr(worker, "SymbolEnrichmentRepository", _FakeRepo)
+    monkeypatch.setattr(worker, "_count_recent_symbols_missing_description", _raise_audit_failure)
+    monkeypatch.setattr(worker.logger, "warning", lambda message, *args: warning_messages.append(message % args))
+    monkeypatch.setattr(
+        worker,
+        "_log_lifecycle",
+        lambda phase, **fields: lifecycle_events.append((phase, fields)),
+    )
+
+    assert worker.main() == 0
+    assert warning_messages
+    assert all("secret-value" not in message for message in warning_messages)
+    assert all("password" not in message for message in warning_messages)
+    failure_event = next(event for event in lifecycle_events if event[0] == "recent_symbols_description_gap_failed")
+    assert failure_event[1]["failure_reason"] == "token=<redacted> postgresql://<redacted>@example/db"
 
 
 def test_process_work_item_merges_deterministic_and_ai_updates(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -19,7 +19,7 @@ properties:
   configuration:
     triggerType: Schedule
     scheduleTriggerConfig:
-      cronExpression: "0 23 * * 1-5"
+      cronExpression: "0 23 * * 1"
       parallelism: 1
       replicaCompletionCount: 1
     replicaRetryLimit: 3
