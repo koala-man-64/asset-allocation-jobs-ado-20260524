@@ -73,14 +73,6 @@ def main() -> int:
                 end_date=end_date,
                 triggered_by="job",
             )
-            repo.complete_refresh(
-                strategy_name,
-                claim_token=claim_token,
-                run_id=str(result.get("runId") or "").strip() or None,
-                dependency_fingerprint=str(work.get("dependencyFingerprint") or "").strip() or None,
-                dependency_state=work.get("dependencyState") if isinstance(work.get("dependencyState"), dict) else None,
-            )
-            completed_count += 1
         except Exception as exc:
             failures.append(strategy_name)
             logger.exception(
@@ -96,6 +88,42 @@ def main() -> int:
                 )
             continue
 
+        run_id = str(result.get("runId") or "").strip() or None
+        try:
+            repo.complete_refresh(
+                strategy_name,
+                claim_token=claim_token,
+                run_id=run_id,
+                dependency_fingerprint=str(work.get("dependencyFingerprint") or "").strip() or None,
+                dependency_state=work.get("dependencyState") if isinstance(work.get("dependencyState"), dict) else None,
+            )
+        except Exception as exc:
+            failures.append(strategy_name)
+            logger.exception(
+                "Ranking refresh completion failed after materialization; reconciliation required.",
+                extra={
+                    "context": {
+                        "strategyName": strategy_name,
+                        "startDate": start_date,
+                        "endDate": end_date,
+                        "runId": run_id,
+                    }
+                },
+            )
+            try:
+                repo.fail_refresh(
+                    strategy_name,
+                    claim_token=claim_token,
+                    error=f"Ranking materialization completed but refresh completion failed: {exc}",
+                )
+            except Exception:
+                logger.exception(
+                    "Ranking refresh failure reporting failed.",
+                    extra={"context": {"strategyName": strategy_name}},
+                )
+            continue
+
+        completed_count += 1
         status = str(result.get("status") or "success")
         message = "Ranking materialization skipped." if status == "noop" else "Ranking materialization complete."
         logger.info(

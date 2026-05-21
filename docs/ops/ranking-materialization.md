@@ -2,11 +2,22 @@
 
 Ranking materialization turns a saved strategy configuration plus a saved ranking schema into a strategy-specific platinum table in Postgres. Strategies and ranking schemas each resolve their own saved universe configuration, and the materializer ranks only the symbol/date rows that satisfy both universes.
 
+## Boundary
+
+Platinum ranking materialization is a pure ranking-signal job. It writes ranked symbol signals for a strategy/date window; it does not perform full strategy execution.
+
+The platinum output remains limited to `date`, `symbol`, `rank`, `score`, and `last_updated_date`. Downstream backtesting, execution, and portfolio services own selection, sizing, rebalance timing, risk controls, exit rules, and full portfolio state.
+
+Current strategy configs may include `componentRefs`, pinned ranking and universe revisions, regime sources, risk settings, rebalance policy, strategy risk policy, and exit definitions. The materializer honors ranking and universe identity, including component refs and revision pins where the runtime-common package supports them, but those execution-oriented strategy controls are outside this job's output contract.
+
+`RankingSchemaConfig.regimeGate` is ignored by design in pure-signal materialization. Regime gates are evaluated downstream where a regime schedule and strategy execution context exist.
+
 ## Control Plane Objects
 
 - `core.strategies`
-  - stores `config.universeConfigName`
-  - stores `config.rankingSchemaName`
+  - stores `config.universeConfigName` / `config.componentRefs.universe`
+  - stores `config.rankingSchemaName` / `config.componentRefs.ranking`
+  - stores optional `rankingSchemaVersion` and `universeConfigVersion` pins
   - stores `output_table_name`
 - `core.universe_configs`
   - stores reusable universe definitions referenced by strategies and ranking schemas
@@ -81,6 +92,7 @@ Behavior:
 
 - Production materialization logic lives in `asset-allocation-runtime-common`; this repo owns the ACA worker, package pin, Docker image, and control-plane claim loop.
 - The worker claims one pending ranking refresh at a time, materializes the claimed strategy/date window, calls `complete` on success or `fail` on error, then continues until no work remains.
+- If materialization succeeds but claim completion fails, the worker reports the claim as reconciliation-required, exits non-zero, and does not refresh the system-health marker.
 - If any claimed item fails, the worker exits non-zero after processing the rest of the claim stream.
 - The system-health marker is written only after a clean invocation with at least one completed item. Mixed success/failure runs do not refresh freshness monitoring.
 - If `start_date` and `end_date` are omitted, runtime-common defaults incrementally:

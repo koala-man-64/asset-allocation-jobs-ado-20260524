@@ -8,8 +8,9 @@ import tasks.ranking.platinum_rankings as platinum_rankings
 class _FakeRankingRepository:
     work_items: list[dict[str, object]] = []
     claims: list[str | None] = []
-    completions: list[tuple[str, str, str | None]] = []
+    completions: list[tuple[str, str, str | None, str | None, dict[str, object] | None]] = []
     failures: list[tuple[str, str]] = []
+    complete_errors: dict[str, Exception] = {}
 
     def __init__(self, _dsn: str) -> None:
         type(self).claims = []
@@ -31,14 +32,25 @@ class _FakeRankingRepository:
         dependency_fingerprint: str | None = None,
         dependency_state: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        _ = dependency_fingerprint, dependency_state
-        type(self).completions.append((strategy_name, claim_token, run_id))
+        error = type(self).complete_errors.get(strategy_name)
+        if error is not None:
+            raise error
+        type(self).completions.append((strategy_name, claim_token, run_id, dependency_fingerprint, dependency_state))
         return {"status": "ok"}
 
     def fail_refresh(self, strategy_name: str, *, claim_token: str, error: str) -> dict[str, object]:
         _ = claim_token
         type(self).failures.append((strategy_name, error))
         return {"status": "ok"}
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_repository() -> None:
+    _FakeRankingRepository.work_items = []
+    _FakeRankingRepository.claims = []
+    _FakeRankingRepository.completions = []
+    _FakeRankingRepository.failures = []
+    _FakeRankingRepository.complete_errors = {}
 
 
 def test_main_claims_and_materializes_each_pending_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,8 +113,8 @@ def test_main_claims_and_materializes_each_pending_window(monkeypatch: pytest.Mo
     ]
     assert _FakeRankingRepository.claims == ["job-run-1", "job-run-1", "job-run-1"]
     assert _FakeRankingRepository.completions == [
-        ("alpha", "claim-1", "run-alpha"),
-        ("zeta", "claim-2", "run-zeta"),
+        ("alpha", "claim-1", "run-alpha", "fp-1", {"domains": {}}),
+        ("zeta", "claim-2", "run-zeta", "fp-2", {"domains": {}}),
     ]
     assert markers == [
         {
@@ -200,7 +212,7 @@ def test_main_suppresses_marker_when_later_claim_fails(monkeypatch: pytest.Monke
     result = platinum_rankings.main()
 
     assert result == 1
-    assert _FakeRankingRepository.completions == [("alpha", "claim-1", "run-alpha")]
+    assert _FakeRankingRepository.completions == [("alpha", "claim-1", "run-alpha", "fp-1", {"domains": {}})]
     assert _FakeRankingRepository.failures == [("zeta", "zeta failed")]
     assert markers == []
 
@@ -254,9 +266,63 @@ def test_main_suppresses_marker_when_later_claim_has_invalid_date_window(
     result = platinum_rankings.main()
 
     assert result == 1
-    assert _FakeRankingRepository.completions == [("alpha", "claim-1", "run-alpha")]
+    assert _FakeRankingRepository.completions == [("alpha", "claim-1", "run-alpha", None, None)]
     assert _FakeRankingRepository.failures == [
         ("zeta", "Ranking refresh work item was missing a valid date window.")
+    ]
+    assert markers == []
+
+
+def test_main_reports_completion_failure_after_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    markers: list[dict[str, object]] = []
+    materialized: list[str] = []
+    _FakeRankingRepository.work_items = [
+        {
+            "strategyName": "alpha",
+            "claimToken": "claim-1",
+            "startDate": "2026-03-01",
+            "endDate": "2026-03-03",
+            "dependencyFingerprint": "fp-1",
+            "dependencyState": {"domains": {}},
+        }
+    ]
+    _FakeRankingRepository.complete_errors = {"alpha": RuntimeError("complete unavailable")}
+    monkeypatch.setattr(platinum_rankings, "_configure_job_logging", lambda: None)
+    monkeypatch.setattr(platinum_rankings, "RankingRepository", _FakeRankingRepository)
+    monkeypatch.setattr(
+        platinum_rankings,
+        "write_system_health_marker",
+        lambda **kwargs: markers.append(kwargs) or True,
+    )
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test")
+
+    def fake_materialize(_dsn: str, **kwargs: object) -> dict[str, object]:
+        strategy_name = str(kwargs["strategy_name"])
+        materialized.append(strategy_name)
+        return {
+            "strategyName": strategy_name,
+            "rankingSchemaName": "quality",
+            "outputTableName": "platinum_table",
+            "rowCount": 1,
+            "dateCount": 1,
+            "runId": f"run-{strategy_name}",
+            "status": "success",
+            "startDate": str(kwargs["start_date"]),
+            "endDate": str(kwargs["end_date"]),
+            "previousWatermark": None,
+            "currentWatermark": str(kwargs["end_date"]),
+            "reason": None,
+        }
+
+    monkeypatch.setattr(platinum_rankings, "materialize_strategy_rankings", fake_materialize)
+
+    result = platinum_rankings.main()
+
+    assert result == 1
+    assert materialized == ["alpha"]
+    assert _FakeRankingRepository.completions == []
+    assert _FakeRankingRepository.failures == [
+        ("alpha", "Ranking materialization completed but refresh completion failed: complete unavailable")
     ]
     assert markers == []
 

@@ -140,6 +140,8 @@ Parameter rules:
 
 Path: `Postgres table platinum.<strategy_output_table>`
 
+This is a pure ranking-signal output. It identifies ranked symbols and scores for a strategy/date, not selected holdings, target weights, trade instructions, rebalance state, risk decisions, or exits.
+
 | Column | Type | Description |
 | --- | --- | --- |
 | `date` | date | Ranking as-of date. |
@@ -153,6 +155,8 @@ Path: `Postgres table platinum.<strategy_output_table>`
 `core.ranking_runs` and `core.ranking_watermarks` are the durable source of truth for ranking materialization state. The platinum rankings system-health marker is only an operational freshness signal and is emitted only after a clean worker invocation with at least one completed claim.
 
 Runtime materialization is owned by `asset-allocation-runtime-common`. It advances `core.ranking_watermarks.last_ranked_date` only after successful platinum writes, only through source-ready dates, and never backward during historical backfills.
+
+Strategy and ranking configs can carry component references and revision pins. Platinum materialization resolves the ranking schema and universe identities for signal generation, while strategy execution controls such as rebalance timing, risk policy, position sizing, regime gates, and exit rules remain downstream execution concerns.
 
 ## Strategies
 
