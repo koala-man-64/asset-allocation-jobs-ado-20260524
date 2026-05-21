@@ -239,22 +239,67 @@ Gold responsibilities:
 
 Silver should only guarantee that the underlying observations are complete, typed, and traceable enough for that Gold step.
 
-## Backfill and Regime Validation
+## Backfill and Regime Recovery
 
-Initial production recovery should run the economic catalyst lane first, then run regime validation after Postgres
-contains the Gold macro frame. The expected sequence is:
+This is the durable recovery path for gold-regime historical completeness. The source of truth consumed by
+`gold-regime-job` is the Postgres table `gold.regime_macro_inputs_daily`; storage parquet is only the Gold artifact
+that feeds that serving table. A successful recovery must prove this table has historical coverage for every required
+macro field and overlaps with the VIX coverage in `gold.market_data`.
 
-1. Run `bronze-economic-catalyst-job` with a backfill window that includes at least `2024-01-01` through the current
-   date, and confirm `fred_macro_observations` succeeds for `DGS2`, `DGS10`, and `BAMLH0A0HYM2`.
-2. Run `silver-economic-catalyst-job` and confirm `macro_observations.parquet` contains valid rows for all three
-   mapped fields.
-3. Run `gold-economic-catalyst-job` and confirm the console log includes
-   `gold_economic_catalyst_regime_macro_coverage status=ready` or, at minimum, `complete_rows` greater than zero for
-   the live date range required by regime.
-4. Confirm `POSTGRES_DSN` was configured for the Gold job and `gold.regime_macro_inputs_daily` was replaced.
-5. Run `gold-regime-job` manually for validation or wait for the next scheduled run after the Gold apply completes.
+Required macro fields:
 
-Validation SQL:
+- `rate_2y`
+- `rate_10y`
+- `curve_2s10s`
+- `hy_oas`
+- `hy_oas_z_20d`
+- `rates_event_flag`
+
+Producer sequence:
+
+1. Run `bronze-economic-catalyst-job` in a bounded historical backfill window. The window must include the full regime
+   validation history plus at least 20 valid high-yield spread observations before the first required regime date so
+   `hy_oas_z_20d` can be populated. Use `2024-01-01` as the normal minimum start unless the model validation window
+   requires earlier history.
+2. Confirm Bronze `fred_macro_observations` succeeded for `DGS2`, `DGS10`, and `BAMLH0A0HYM2`. Do not advance the
+   recovery if the provider response is empty for all three series or if the manifest only records failed attempts.
+3. Run `silver-economic-catalyst-job` until the macro backlog is fully compacted. `status=partial_checkpoint` is healthy
+   progress, not a Gold handoff signal. Confirm `macro_observations.parquet` contains valid rows for `rate_2y`,
+   `rate_10y`, and `hy_oas`.
+4. Run `gold-economic-catalyst-job` with `POSTGRES_DSN` configured. Gold must write
+   `${AZURE_CONTAINER_GOLD}/${AZURE_FOLDER_ECONOMIC_CATALYST}/regime_macro_inputs_daily.parquet` and apply the same
+   frame to `gold.regime_macro_inputs_daily`.
+5. Confirm the Gold log emits `gold_economic_catalyst_regime_macro_coverage status=ready`, or a deliberately accepted
+   `status=partial` only for the initial rows before `hy_oas_z_20d` can exist.
+6. Run `gold-regime-job` only after the macro and VIX validation queries below pass for the intended historical window.
+   The jobs are data-dependent but not directly chained: `bronze-economic-catalyst-job -> silver-economic-catalyst-job
+   -> gold-economic-catalyst-job -> gold-regime-job`.
+
+Pre-backfill gates:
+
+- Capture the current `gold.regime_macro_inputs_daily` row count, date range, latest `computed_at`, and
+  `core.economic_catalyst_source_state` metadata for `source_name='gold_economic_catalyst'` and
+  `dataset_name='regime_macro_inputs_daily'`.
+- Capture current VIX coverage for `^VIX`/`I:VIX` and `^VIX3M`/`I:VIX3M` in `gold.market_data`.
+- Keep `gold-regime-job` stopped or unscheduled while Gold economic catalyst is rebuilding the macro serving table.
+- Use a bounded date window. Do not run an open-ended historical replay without an explicit retention decision because
+  Silver backlog drain time and provider retry volume scale with the window.
+- Confirm `POSTGRES_DSN` is configured for the Gold job before treating storage output as production-ready. Without the
+  Postgres apply, `gold-regime-job` still sees the old or empty macro frame.
+
+Post-backfill gates:
+
+- `gold.regime_macro_inputs_daily` has non-zero `complete_rows` for the intended validation window.
+- Missing macro dates are explained by market holidays or by the first 19 valid high-yield spread observations needed
+  for `hy_oas_z_20d`; unexplained business-day gaps block regime publication.
+- `gold.market_data` has overlapping `^VIX` or `I:VIX` and `^VIX3M` or `I:VIX3M` close values for every target regime
+  market date.
+- `core.economic_catalyst_source_state.metadata` for `regime_macro_inputs_daily` does not report
+  `readinessReady=false`.
+- The first `gold-regime-job` run after recovery must not emit `macro_coverage=no rows` or
+  `gold regime inputs contain no complete multi-label regime rows`.
+
+Coverage summary SQL:
 
 ```sql
 SELECT
@@ -278,6 +323,151 @@ SELECT
 FROM gold.regime_macro_inputs_daily;
 ```
 
+Missing macro coverage by market date:
+
+```sql
+WITH params AS (
+    SELECT DATE '2024-01-01' AS start_date, CURRENT_DATE AS end_date
+),
+market_calendar AS (
+    SELECT DISTINCT md.date AS as_of_date
+    FROM gold.market_data AS md
+    CROSS JOIN params AS p
+    WHERE md.symbol = 'SPY'
+      AND md.date BETWEEN p.start_date AND p.end_date
+),
+macro AS (
+    SELECT
+        as_of_date,
+        rate_2y,
+        rate_10y,
+        curve_2s10s,
+        hy_oas,
+        hy_oas_z_20d,
+        rates_event_flag
+    FROM gold.regime_macro_inputs_daily
+)
+SELECT
+    mc.as_of_date,
+    CASE
+        WHEN m.as_of_date IS NULL THEN 'missing_row'
+        WHEN m.rate_2y IS NULL THEN 'missing_rate_2y'
+        WHEN m.rate_10y IS NULL THEN 'missing_rate_10y'
+        WHEN m.curve_2s10s IS NULL THEN 'missing_curve_2s10s'
+        WHEN m.hy_oas IS NULL THEN 'missing_hy_oas'
+        WHEN m.hy_oas_z_20d IS NULL THEN 'missing_hy_oas_z_20d'
+        WHEN m.rates_event_flag IS NULL THEN 'missing_rates_event_flag'
+        ELSE 'complete'
+    END AS macro_gap_reason
+FROM market_calendar AS mc
+LEFT JOIN macro AS m
+    ON m.as_of_date = mc.as_of_date
+WHERE m.as_of_date IS NULL
+   OR m.rate_2y IS NULL
+   OR m.rate_10y IS NULL
+   OR m.curve_2s10s IS NULL
+   OR m.hy_oas IS NULL
+   OR m.hy_oas_z_20d IS NULL
+   OR m.rates_event_flag IS NULL
+ORDER BY mc.as_of_date;
+```
+
+Missing VIX coverage by market date:
+
+```sql
+WITH params AS (
+    SELECT DATE '2024-01-01' AS start_date, CURRENT_DATE AS end_date
+),
+market_calendar AS (
+    SELECT DISTINCT md.date AS as_of_date
+    FROM gold.market_data AS md
+    CROSS JOIN params AS p
+    WHERE md.symbol = 'SPY'
+      AND md.date BETWEEN p.start_date AND p.end_date
+),
+vix AS (
+    SELECT
+        md.date AS as_of_date,
+        MAX(md.close) FILTER (WHERE md.symbol IN ('^VIX', 'I:VIX')) AS vix_spot_close,
+        MAX(md.close) FILTER (WHERE md.symbol IN ('^VIX3M', 'I:VIX3M')) AS vix3m_close
+    FROM gold.market_data AS md
+    CROSS JOIN params AS p
+    WHERE md.symbol IN ('^VIX', 'I:VIX', '^VIX3M', 'I:VIX3M')
+      AND md.date BETWEEN p.start_date AND p.end_date
+    GROUP BY md.date
+)
+SELECT
+    mc.as_of_date,
+    CASE
+        WHEN v.as_of_date IS NULL THEN 'missing_vix_row'
+        WHEN v.vix_spot_close IS NULL THEN 'missing_vix_spot_close'
+        WHEN v.vix3m_close IS NULL THEN 'missing_vix3m_close'
+        ELSE 'complete'
+    END AS vix_gap_reason
+FROM market_calendar AS mc
+LEFT JOIN vix AS v
+    ON v.as_of_date = mc.as_of_date
+WHERE v.as_of_date IS NULL
+   OR v.vix_spot_close IS NULL
+   OR v.vix3m_close IS NULL
+ORDER BY mc.as_of_date;
+```
+
+Producer readiness metadata:
+
+```sql
+SELECT
+    updated_at,
+    metadata ->> 'coverageStatus' AS coverage_status,
+    metadata ->> 'readinessReady' AS readiness_ready,
+    metadata ->> 'readinessReason' AS readiness_reason,
+    metadata ->> 'latestCompleteAsOfDate' AS latest_complete_as_of_date,
+    metadata ->> 'applyStatus' AS apply_status
+FROM core.economic_catalyst_source_state
+WHERE source_name = 'gold_economic_catalyst'
+  AND dataset_name = 'regime_macro_inputs_daily'
+  AND state_type = 'gold_apply'
+ORDER BY updated_at DESC
+LIMIT 5;
+```
+
+End-to-end readiness query:
+
+```sql
+WITH params AS (
+    SELECT DATE '2024-01-01' AS start_date, CURRENT_DATE AS end_date
+),
+macro_complete AS (
+    SELECT as_of_date
+    FROM gold.regime_macro_inputs_daily AS m
+    CROSS JOIN params AS p
+    WHERE m.as_of_date BETWEEN p.start_date AND p.end_date
+      AND m.rate_2y IS NOT NULL
+      AND m.rate_10y IS NOT NULL
+      AND m.curve_2s10s IS NOT NULL
+      AND m.hy_oas IS NOT NULL
+      AND m.hy_oas_z_20d IS NOT NULL
+      AND m.rates_event_flag IS NOT NULL
+),
+vix_complete AS (
+    SELECT md.date AS as_of_date
+    FROM gold.market_data AS md
+    CROSS JOIN params AS p
+    WHERE md.symbol IN ('^VIX', 'I:VIX', '^VIX3M', 'I:VIX3M')
+      AND md.date BETWEEN p.start_date AND p.end_date
+    GROUP BY md.date
+    HAVING COUNT(*) FILTER (WHERE md.symbol IN ('^VIX', 'I:VIX') AND md.close IS NOT NULL) > 0
+       AND COUNT(*) FILTER (WHERE md.symbol IN ('^VIX3M', 'I:VIX3M') AND md.close IS NOT NULL) > 0
+)
+SELECT
+    MIN(m.as_of_date) AS first_complete_as_of_date,
+    MAX(m.as_of_date) AS last_complete_as_of_date,
+    COUNT(*) AS complete_overlap_rows
+FROM macro_complete AS m
+JOIN vix_complete AS v
+    ON v.as_of_date = m.as_of_date;
+```
+
 The `hy_oas_z_20d` field requires 20 valid high-yield spread observations before it becomes non-null. A short or
 single-day replay can therefore be `partial` even when the raw FRED feed is working. Regime validation should require a
 non-zero `complete_rows` count for the intended live window, not merely non-empty `rate_2y` or `rate_10y` rows.
@@ -285,6 +475,19 @@ non-zero `complete_rows` count for the intended live window, not merely non-empt
 `gold-economic-catalyst-job` should not directly chain into `gold-regime-job`. Regime is a `strategy-compute` job with
 its own schedule and durable publication signal. The operational dependency is data readiness: Gold economic catalyst
 must populate `gold.regime_macro_inputs_daily` before the scheduled or manually triggered regime publication starts.
+
+Rollback gates:
+
+- Bronze rollback is not destructive. Keep raw payloads and manifests; fix the window or source issue and rerun Bronze.
+- Silver rollback restores the prior compacted `macro_observations.parquet` version or reruns Silver from a known-good
+  Bronze manifest. Do not delete quarantine rows during rollback.
+- Gold rollback must restore the previous Gold macro frame and reapply `gold.regime_macro_inputs_daily` through the Gold
+  job path, not manual ad hoc table truncation. After rollback, rerun the coverage summary and missing macro/VIX queries.
+- If a bad macro frame reached `gold-regime-job`, hold further regime publication, restore the macro frame first, then
+  rerun `gold-regime-job` so `gold.regime_inputs_daily`, `gold.regime_history`, `gold.regime_latest`, and
+  `gold.regime_transitions` are rebuilt from corrected inputs.
+- Resume scheduled regime publication only after the post-backfill gates pass and the latest manual regime run completes
+  without an input-readiness fast-fail.
 
 ## Operations
 

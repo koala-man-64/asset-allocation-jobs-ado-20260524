@@ -979,6 +979,15 @@ def _published_inputs(inputs: pd.DataFrame, *, window: _RegimePublishWindow) -> 
     return inputs.loc[as_of_dates <= pd.Timestamp(window.published_as_of_date)].copy()
 
 
+def _published_regime_inputs(inputs: pd.DataFrame, *, window: _RegimePublishWindow) -> pd.DataFrame:
+    published = _published_inputs(inputs, window=window)
+    if "inputs_complete_flag" not in published.columns:
+        return published
+
+    complete_rows = published["inputs_complete_flag"].fillna(False).astype(bool)
+    return published.loc[complete_rows].copy()
+
+
 def _build_revision_inputs(
     inputs: pd.DataFrame,
     *,
@@ -1218,7 +1227,7 @@ def main() -> int:
         publication_reason = _INPUT_READINESS_RETRY_EXHAUSTED_REASON
         publication_failure_mode = _INPUT_READINESS_FAILURE_MODE
 
-    published_inputs = _published_inputs(inputs, window=publish_window)
+    published_inputs = _published_regime_inputs(inputs, window=publish_window)
     published_macro_inputs = _published_inputs(macro_inputs, window=publish_window)
 
     history_frames: list[pd.DataFrame] = []

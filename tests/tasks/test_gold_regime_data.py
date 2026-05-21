@@ -117,6 +117,22 @@ def _complete_regime_input_row(as_of_date: str, *, complete: bool = True, **over
     return base
 
 
+def _assert_published_regime_inputs_ready(
+    published_inputs: pd.DataFrame,
+    *,
+    published_as_of_date: date,
+) -> None:
+    regime_job._assert_regime_publish_frames_ready(
+        published_inputs=published_inputs,
+        published_macro_inputs=pd.DataFrame({"as_of_date": [pd.Timestamp(published_as_of_date)]}),
+        history=pd.DataFrame({"as_of_date": [pd.Timestamp(published_as_of_date)]}),
+        latest=pd.DataFrame({"as_of_date": [pd.Timestamp(published_as_of_date)]}),
+        transitions=pd.DataFrame({"effective_from_date": [pd.Timestamp(published_as_of_date)]}),
+        active_models=[("default-regime", 3)],
+        published_as_of_date=published_as_of_date,
+    )
+
+
 def test_regime_job_uses_shared_required_market_symbol_contract() -> None:
     assert regime_job.REGIME_REQUIRED_MARKET_SYMBOLS == REGIME_REQUIRED_MARKET_SYMBOLS
     assert REGIME_REQUIRED_MARKET_SYMBOLS == ("SPY", "QQQ", "IWM", "ACWI", "^VIX", "^VIX3M")
@@ -376,57 +392,43 @@ def test_build_inputs_daily_joins_market_and_macro_inputs_and_marks_complete_row
     assert bool(inputs.iloc[1]["inputs_complete_flag"]) is False
 
 
+def test_publish_window_omits_leading_historical_incomplete_rows_from_published_inputs() -> None:
+    inputs = pd.DataFrame(
+        [
+            _complete_regime_input_row("2026-03-18", complete=False),
+            _complete_regime_input_row("2026-03-19", complete=True),
+            _complete_regime_input_row("2026-03-20", complete=True),
+        ]
+    )
+    market_series = regime_job._normalize_market_series(
+        pd.DataFrame([_market_row(symbol, "2026-03-20") for symbol in REGIME_REQUIRED_MARKET_SYMBOLS])
+    )
+    macro_inputs = regime_job._normalize_macro_inputs(
+        pd.DataFrame([_macro_row("2026-03-19"), _macro_row("2026-03-20")])
+    )
+
+    window = regime_job._resolve_publish_window(inputs, market_series=market_series, macro_inputs=macro_inputs)
+    published_inputs = regime_job._published_regime_inputs(inputs, window=window)
+
+    assert window.published_as_of_date == date(2026, 3, 20)
+    assert window.input_as_of_date == date(2026, 3, 20)
+    assert window.skipped_trailing_input_dates == ()
+    assert pd.to_datetime(published_inputs["as_of_date"]).dt.date.tolist() == [
+        date(2026, 3, 19),
+        date(2026, 3, 20),
+    ]
+    assert published_inputs["inputs_complete_flag"].astype(bool).all()
+    _assert_published_regime_inputs_ready(
+        published_inputs,
+        published_as_of_date=date(2026, 3, 20),
+    )
+
+
 def test_publish_window_skips_trailing_incomplete_rows() -> None:
     inputs = pd.DataFrame(
         [
-            {
-                **_macro_row("2026-03-20"),
-                "spy_close": 110.0,
-                "qqq_close": 120.0,
-                "iwm_close": 95.0,
-                "acwi_close": 88.0,
-                "return_1d": 0.01,
-                "return_20d": 0.04,
-                "qqq_return_20d": 0.05,
-                "iwm_return_20d": 0.01,
-                "acwi_return_20d": 0.02,
-                "spy_sma_200d": 100.0,
-                "qqq_sma_200d": 105.0,
-                "atr_14d": 2.5,
-                "gap_atr": 0.2,
-                "bb_width_20d": 0.1,
-                "rsi_14d": 55.0,
-                "volume_pct_rank_252d": 0.55,
-                "vix_spot_close": 14.0,
-                "vix3m_close": 15.0,
-                "vix_slope": 1.0,
-                "vix_gt_32_streak": 0,
-                "inputs_complete_flag": True,
-            },
-            {
-                **_macro_row("2026-03-21", rate_10y=None),
-                "spy_close": 111.0,
-                "qqq_close": 121.0,
-                "iwm_close": 96.0,
-                "acwi_close": 89.0,
-                "return_1d": 0.01,
-                "return_20d": 0.04,
-                "qqq_return_20d": 0.05,
-                "iwm_return_20d": 0.01,
-                "acwi_return_20d": 0.02,
-                "spy_sma_200d": 100.0,
-                "qqq_sma_200d": 105.0,
-                "atr_14d": 2.5,
-                "gap_atr": 0.2,
-                "bb_width_20d": 0.1,
-                "rsi_14d": 55.0,
-                "volume_pct_rank_252d": 0.55,
-                "vix_spot_close": 14.0,
-                "vix3m_close": 15.0,
-                "vix_slope": 1.0,
-                "vix_gt_32_streak": 0,
-                "inputs_complete_flag": False,
-            },
+            _complete_regime_input_row("2026-03-20", complete=True),
+            _complete_regime_input_row("2026-03-21", complete=False),
         ]
     )
     market_series = regime_job._normalize_market_series(
@@ -435,12 +437,17 @@ def test_publish_window_skips_trailing_incomplete_rows() -> None:
     macro_inputs = regime_job._normalize_macro_inputs(pd.DataFrame([_macro_row("2026-03-20")]))
 
     window = regime_job._resolve_publish_window(inputs, market_series=market_series, macro_inputs=macro_inputs)
-    published_inputs = regime_job._published_inputs(inputs, window=window)
+    published_inputs = regime_job._published_regime_inputs(inputs, window=window)
 
     assert window.published_as_of_date == date(2026, 3, 20)
     assert window.input_as_of_date == date(2026, 3, 21)
     assert window.skipped_trailing_input_dates == (date(2026, 3, 21),)
     assert pd.to_datetime(published_inputs["as_of_date"]).dt.date.tolist() == [date(2026, 3, 20)]
+    assert published_inputs["inputs_complete_flag"].astype(bool).all()
+    _assert_published_regime_inputs_ready(
+        published_inputs,
+        published_as_of_date=date(2026, 3, 20),
+    )
 
 
 def test_write_storage_parquet_outputs_writes_macro_and_regime_surfaces(monkeypatch: pytest.MonkeyPatch) -> None:
