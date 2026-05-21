@@ -548,3 +548,33 @@ def test_quiver_gold_postgres_sync_migration_creates_serving_tables_indexes_and_
     assert "mentions_30d INTEGER" in text
     assert "patent_count_30d INTEGER" in text
     assert "holding_count_30d INTEGER" in text
+
+
+def test_alternative_data_universe_seed_migration_uses_governed_fields() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0048_seed_alternative_data_universe.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    assert "'alternative-data-mentioned'::TEXT AS name" in text
+    assert "INSERT INTO core.universe_configs" in text
+    assert "INSERT INTO core.universe_config_revisions" in text
+    assert "ON CONFLICT (name) DO NOTHING" in text
+
+    for field_id in (
+        "alternative.wall_street_bets_observed_date",
+        "alternative.insider_trading_observed_date",
+        "alternative.congressional_trading_observed_date",
+        "alternative.government_contract_observed_date",
+        "alternative.institutional_holding_observed_date",
+        "alternative.patent_observed_date",
+        "alternative.congress_holding_observed_date",
+    ):
+        assert f"'field', '{field_id}'" in text
+    assert "'operator', 'is_not_null'" in text

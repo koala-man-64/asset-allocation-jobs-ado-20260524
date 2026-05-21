@@ -196,6 +196,8 @@ Path: `Postgres table core.universe_configs`
 
 Universe configurations are first-class saved objects reused by both strategies and ranking schemas. Revisions are appended to `core.universe_config_revisions`.
 
+Seeded universe: `alternative-data-mentioned` includes stocks observed at least once in the available Quiver alternative-data history: Wall Street Bets, insider trading, congressional trading, government contracts, institutional holdings, patents, and congress holdings.
+
 | Column | Type | Description |
 | --- | --- | --- |
 | `name` | string | Unique universe configuration identifier. |
