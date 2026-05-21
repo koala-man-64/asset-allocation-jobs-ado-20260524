@@ -30,11 +30,13 @@ from core.backtest_runtime import (
     _maybe_update_heartbeat,
     _regime_context_for_session,
     _periods_per_year_from_bar_size,
+    _playbook_should_target_zero,
     _prepared_dynamic_slow_frames_for_timestamp,
     _rolling_window_periods,
     _score_snapshot,
     _split_slow_required_columns,
     _slow_frame_point_in_time_filter,
+    _strategy_regime_playbook_decision,
     _compute_rolling_metrics,
     _compute_summary,
     _target_quantities_for_pending_targets,
@@ -1204,6 +1206,106 @@ def test_regime_gate_decision_empty_block_list_stays_active_without_snapshot() -
     assert decision["state"] == "active"
     assert decision["reasonCode"] == "allowed_regime"
     assert decision["targetWeightMultiplier"] == pytest.approx(1.0)
+
+
+def test_strategy_regime_playbook_combines_active_gate_allocations() -> None:
+    strategy_config = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "regimeSource": {"modelName": "default-regime", "modelVersion": 1},
+            "regimeGates": {
+                "macro": {
+                    "when": {"requiredRegimes": ["macro_alignment"]},
+                    "allocations": [
+                        {
+                            "strategyRef": {"name": "quality-reversion", "version": 4},
+                            "weight": 2,
+                        }
+                    ],
+                },
+                "stress": {
+                    "when": {"requiredRegimes": ["liquidity_stress"]},
+                    "allocations": [
+                        {
+                            "strategyRef": {"name": "cash-defense", "version": 1},
+                            "weight": 1,
+                        }
+                    ],
+                },
+                "trend": {
+                    "when": {"requiredRegimes": ["trending_up"]},
+                    "allocations": [
+                        {
+                            "strategyRef": {"name": "trend-follow", "version": 2},
+                            "weight": 1,
+                        },
+                        {
+                            "strategyRef": {"name": "quality-reversion", "version": 4},
+                            "weight": 1,
+                        },
+                    ],
+                },
+            },
+            "exits": [],
+        }
+    )
+
+    decision = _strategy_regime_playbook_decision(
+        strategy_config,
+        {"active_regimes": ["trending_up", "macro_alignment"], "halt_flag": False},
+        model_name="default-regime",
+        model_version=1,
+    )
+
+    assert decision["state"] == "active"
+    assert decision["reasonCode"] == "active_strategy_regime_gate"
+    allocations = {row["strategyName"]: row for row in decision["allocations"]}
+    assert allocations["quality-reversion"]["rawWeight"] == pytest.approx(3.0)
+    assert allocations["quality-reversion"]["normalizedWeight"] == pytest.approx(0.75)
+    assert allocations["trend-follow"]["rawWeight"] == pytest.approx(1.0)
+    assert allocations["trend-follow"]["normalizedWeight"] == pytest.approx(0.25)
+    assert {gate["gateName"]: gate["state"] for gate in decision["gates"]} == {
+        "macro": "active",
+        "stress": "inactive",
+        "trend": "active",
+    }
+
+
+def test_strategy_regime_playbook_targets_zero_when_no_gate_is_active() -> None:
+    strategy_config = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "regimeSource": {"modelName": "default-regime", "modelVersion": 1},
+            "regimeGates": {
+                "macro": {
+                    "when": {"requiredRegimes": ["macro_alignment"]},
+                    "allocations": [
+                        {
+                            "strategyRef": {"name": "quality-reversion", "version": 4},
+                            "weight": 1,
+                        }
+                    ],
+                }
+            },
+            "exits": [],
+        }
+    )
+
+    decision = _strategy_regime_playbook_decision(
+        strategy_config,
+        {"active_regimes": ["trending_up"], "halt_flag": False},
+        model_name="default-regime",
+        model_version=1,
+    )
+
+    assert decision["state"] == "inactive"
+    assert decision["reasonCode"] == "no_active_strategy_regime_gate"
+    assert decision["targetWeightMultiplier"] == pytest.approx(0.0)
+    assert decision["allocations"] == []
+    assert decision["gates"][0]["reasonCode"] == "missing_required_regime"
+    assert _playbook_should_target_zero(decision) is True
 
 
 def test_strategy_config_rejects_legacy_default_regime_policy() -> None:

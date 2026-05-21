@@ -5,8 +5,8 @@ FROM python:3.14-slim-bookworm@sha256:a9bee15510a364124aa24692899d269835683b883d
 WORKDIR /app
 RUN addgroup --system app && adduser --system --ingroup app app
 
-ARG CONTRACTS_VERSION=3.40.0
-ARG RUNTIME_COMMON_VERSION=3.19.2
+ARG CONTRACTS_VERSION=3.42.0
+ARG RUNTIME_COMMON_VERSION=3.20.0
 
 COPY requirements.lock.txt ./
 RUN --mount=type=secret,id=pipconfig,target=/etc/pip.conf,required=false \
