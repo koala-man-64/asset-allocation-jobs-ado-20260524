@@ -30,12 +30,14 @@ BRONZE_FINANCE_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name
 BRONZE_PRICE_TARGET_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for bronze price-target sync.
 BRONZE_EARNINGS_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for bronze earnings sync.
 BRONZE_ECONOMIC_CATALYST_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for bronze economic catalyst sync.
+BRONZE_CURRENCY_INTRADAY_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for bronze currency intraday sync.
 BRONZE_QUIVER_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for consolidated Quiver bronze sync. Scheduled executions run incremental mode; operator-triggered executions can override to historical_backfill.
 SILVER_MARKET_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver market sync.
 SILVER_FINANCE_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver finance sync.
 SILVER_PRICE_TARGET_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver price-target sync.
 SILVER_EARNINGS_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver earnings sync.
 SILVER_ECONOMIC_CATALYST_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver economic catalyst sync.
+SILVER_CURRENCY_INTRADAY_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for silver currency intraday sync.
 SILVER_QUIVER_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for Quiver silver sync.
 GOLD_MARKET_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold market sync.
 GOLD_FINANCE_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold finance sync.
@@ -43,6 +45,7 @@ GOLD_PRICE_TARGET_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource n
 GOLD_EARNINGS_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold earnings sync.
 GOLD_REGIME_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for regime recompute.
 GOLD_ECONOMIC_CATALYST_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold economic catalyst sync.
+GOLD_CURRENCY_INTRADAY_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for gold currency intraday sync.
 GOLD_QUIVER_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for Quiver gold sync.
 RESULTS_RECONCILE_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for durable publication signal reconciliation.
 FAILED_JOB_RECOVERY_JOB,deploy_var,variable,deploy_config,true,ACA Jobs resource name for failed ACA job recovery.
@@ -74,6 +77,13 @@ MASSIVE_CIRCUIT_FAILURE_THRESHOLD,deploy_var,variable,deploy_config,true,Massive
 MASSIVE_CIRCUIT_OPEN_SECONDS,deploy_var,variable,deploy_config,true,Massive direct-client timeout circuit cooldown window in seconds. Use 0 to disable.
 MASSIVE_GATEWAY_CIRCUIT_FAILURE_THRESHOLD,deploy_var,variable,deploy_config,true,Massive gateway timeout circuit consecutive failure threshold.
 MASSIVE_GATEWAY_CIRCUIT_OPEN_SECONDS,deploy_var,variable,deploy_config,true,Massive gateway timeout circuit cooldown window in seconds. Use 0 to disable.
+CURRENCY_INTRADAY_PAIRS,deploy_var,variable,deploy_config,true,Comma-separated currency pairs for the currency intraday pipeline. Defaults to BTCUSD.
+CURRENCY_INTRADAY_INTERVALS,deploy_var,variable,deploy_config,true,Comma-separated currency intraday intervals. Supported values are 1m, 5m, and 15m.
+CURRENCY_INTRADAY_OVERLAP_MINUTES,deploy_var,variable,deploy_config,true,Overlap subtracted from the last provider timestamp when building currency intraday scheduled windows.
+CURRENCY_INTRADAY_BOOTSTRAP_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Initial lookback in days for currency intraday Bronze when no prior watermark exists.
+CURRENCY_INTRADAY_LIMIT,deploy_var,variable,deploy_config,true,Maximum Massive aggregate rows requested per currency intraday provider call.
+CURRENCY_INTRADAY_ADJUSTED,deploy_var,variable,deploy_config,true,Whether currency intraday provider requests should ask for adjusted bars.
+CURRENCY_INTRADAY_PAGINATION,deploy_var,variable,deploy_config,true,Whether currency intraday provider requests should follow Massive pagination.
 ECONOMIC_CATALYST_STRUCTURED_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Rolling structured-event replay window for economic catalyst ingestion.
 ECONOMIC_CATALYST_HEADLINE_CORRECTION_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Rolling headline replay window for economic catalyst ingestion.
 ECONOMIC_CATALYST_FUTURE_SCHEDULE_DAYS,deploy_var,variable,deploy_config,true,Forward schedule horizon in days for economic catalyst event pulls.

@@ -56,6 +56,12 @@ MARKET_PIPELINE_JOB_MANIFESTS = (
     "job_gold_market_data.yaml",
 )
 
+CURRENCY_INTRADAY_PIPELINE_JOB_MANIFESTS = (
+    "job_bronze_currency_intraday.yaml",
+    "job_silver_currency_intraday.yaml",
+    "job_gold_currency_intraday.yaml",
+)
+
 QUIVER_PIPELINE_JOB_MANIFESTS = (
     "job_bronze_quiver.yaml",
     "job_silver_quiver_data.yaml",
@@ -67,6 +73,7 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_backtests_reconcile.yaml": "backtests-reconcile-job",
     "job_bronze_earnings_data.yaml": "bronze-earnings-job",
     "job_bronze_economic_catalyst_data.yaml": "bronze-economic-catalyst-job",
+    "job_bronze_currency_intraday.yaml": "bronze-currency-intraday-job",
     "job_bronze_finance_data.yaml": "bronze-finance-job",
     "job_bronze_market_data.yaml": "bronze-market-job",
     "job_bronze_price_target_data.yaml": "bronze-price-target-job",
@@ -74,6 +81,7 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_failed_job_recovery.yaml": "failed-job-recovery-job",
     "job_gold_earnings_data.yaml": "gold-earnings-job",
     "job_gold_economic_catalyst_data.yaml": "gold-economic-catalyst-job",
+    "job_gold_currency_intraday.yaml": "gold-currency-intraday-job",
     "job_gold_finance_data.yaml": "gold-finance-job",
     "job_gold_market_data.yaml": "gold-market-job",
     "job_gold_price_target_data.yaml": "gold-price-target-job",
@@ -86,6 +94,7 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_results_reconcile.yaml": "results-reconcile-job",
     "job_silver_earnings_data.yaml": "silver-earnings-job",
     "job_silver_economic_catalyst_data.yaml": "silver-economic-catalyst-job",
+    "job_silver_currency_intraday.yaml": "silver-currency-intraday-job",
     "job_silver_finance_data.yaml": "silver-finance-job",
     "job_silver_market_data.yaml": "silver-market-job",
     "job_silver_price_target_data.yaml": "silver-price-target-job",
@@ -438,6 +447,15 @@ def test_quiver_job_manifests_use_contract_storage_account_variable() -> None:
         assert "value: assetallocstorage001" not in text, manifest_name
 
 
+def test_currency_intraday_job_manifests_use_contract_storage_account_variable() -> None:
+    deploy_dir = repo_root() / "deploy"
+    for manifest_name in CURRENCY_INTRADAY_PIPELINE_JOB_MANIFESTS:
+        text = (deploy_dir / manifest_name).read_text(encoding="utf-8")
+        assert "name: AZURE_STORAGE_ACCOUNT_NAME" in text, manifest_name
+        assert "value: ${AZURE_STORAGE_ACCOUNT_NAME}" in text, manifest_name
+        assert "value: assetallocstorage001" not in text, manifest_name
+
+
 def test_market_job_manifests_keep_folder_envs_aligned_to_contract_names() -> None:
     expected_lines = {
         "job_bronze_market_data.yaml": (
@@ -498,6 +516,31 @@ def test_quiver_job_manifests_keep_expected_trigger_types_and_chaining() -> None
     assert "value: ${GOLD_QUIVER_JOB}" in silver_text
 
     gold_text = (deploy_dir / "job_gold_quiver_data.yaml").read_text(encoding="utf-8")
+    assert "triggerType: Manual" in gold_text
+    assert "manualTriggerConfig:" in gold_text
+    assert "TRIGGER_NEXT_JOB_NAME" not in gold_text
+
+
+def test_currency_intraday_manifests_keep_expected_trigger_types_and_chaining() -> None:
+    deploy_dir = repo_root() / "deploy"
+
+    bronze_text = (deploy_dir / "job_bronze_currency_intraday.yaml").read_text(encoding="utf-8")
+    assert "triggerType: Schedule" in bronze_text
+    assert 'cronExpression: "*/15 * * * *"' in bronze_text
+    assert "name: TRIGGER_NEXT_JOB_NAME" in bronze_text
+    assert "value: ${SILVER_CURRENCY_INTRADAY_JOB}" in bronze_text
+    assert "name: CURRENCY_INTRADAY_PAIRS" in bronze_text
+    assert "value: ${CURRENCY_INTRADAY_PAIRS}" in bronze_text
+    assert "name: CURRENCY_INTRADAY_PAGINATION" in bronze_text
+    assert "value: ${CURRENCY_INTRADAY_PAGINATION}" in bronze_text
+
+    silver_text = (deploy_dir / "job_silver_currency_intraday.yaml").read_text(encoding="utf-8")
+    assert "triggerType: Manual" in silver_text
+    assert "manualTriggerConfig:" in silver_text
+    assert "name: TRIGGER_NEXT_JOB_NAME" in silver_text
+    assert "value: ${GOLD_CURRENCY_INTRADAY_JOB}" in silver_text
+
+    gold_text = (deploy_dir / "job_gold_currency_intraday.yaml").read_text(encoding="utf-8")
     assert "triggerType: Manual" in gold_text
     assert "manualTriggerConfig:" in gold_text
     assert "TRIGGER_NEXT_JOB_NAME" not in gold_text
