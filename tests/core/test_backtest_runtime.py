@@ -16,6 +16,8 @@ from core.backtest_runtime import (
     TargetExecutionPlan,
     _apply_position_regime_execution_plan,
     _apply_strategy_risk_policy,
+    _apply_vix_spike_halt_policy,
+    _apply_vix_spike_reduce_only_execution_plan,
     _assert_no_duplicate_snapshot_symbols,
     _apply_rebalance_target,
     _apply_trade_to_position,
@@ -944,6 +946,205 @@ def test_apply_strategy_risk_policy_reduces_exposure_and_sets_cooldown() -> None
     assert state.strategy_cooldown_until_index == 15
     assert state.strategy_approval_required is True
     assert policy_event_rows[0]["reason_code"] == "nav_drawdown_stop_loss"
+
+
+def test_apply_vix_spike_halt_policy_requires_streak_and_sets_cooldown() -> None:
+    policy = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "strategyRiskPolicy": {
+                "scope": "strategy",
+                "enabled": True,
+                "vixSpikeHalt": {"threshold": 32.0, "streakBars": 2, "cooldownBars": 2},
+            },
+            "exits": [],
+        }
+    ).strategyRiskPolicy
+    assert policy is not None
+    state = PolicyRuntimeState()
+    policy_event_rows: list[dict[str, object]] = []
+    data_quality_event_rows: list[dict[str, object]] = []
+
+    for bar_index in (4, 5):
+        snapshot_index = _build_snapshot_symbol_index(
+            pd.DataFrame([{"symbol": "^VIX", "market_data__close": 33.0}])
+        )
+        _apply_vix_spike_halt_policy(
+            policy,
+            state=state,
+            snapshot_index=snapshot_index,
+            current_ts=datetime(2026, 3, 4, 20, bar_index, tzinfo=timezone.utc),
+            bar_index=bar_index,
+            run_id="run-vix",
+            research_integrity_mode="strict",
+            data_quality_event_rows=data_quality_event_rows,
+            policy_event_rows=policy_event_rows,
+        )
+
+    assert state.vix_spike_streak == 2
+    assert state.vix_spike_halt_until_index == 7
+    assert len(policy_event_rows) == 1
+    assert policy_event_rows[0]["reason_code"] == "vix_spike_halt"
+    assert policy_event_rows[0]["observed_value"] == pytest.approx(33.0)
+    assert policy_event_rows[0]["threshold_value"] == pytest.approx(32.0)
+    assert policy_event_rows[0]["details"]["cooldownUntilBarIndex"] == 7
+    assert data_quality_event_rows == []
+
+
+def test_apply_vix_spike_halt_policy_resets_streak_below_threshold() -> None:
+    policy = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "strategyRiskPolicy": {
+                "scope": "strategy",
+                "enabled": True,
+                "vixSpikeHalt": {"threshold": 32.0, "streakBars": 2, "cooldownBars": 2},
+            },
+            "exits": [],
+        }
+    ).strategyRiskPolicy
+    assert policy is not None
+    state = PolicyRuntimeState(vix_spike_streak=1)
+    policy_event_rows: list[dict[str, object]] = []
+
+    _apply_vix_spike_halt_policy(
+        policy,
+        state=state,
+        snapshot_index=_build_snapshot_symbol_index(pd.DataFrame([{"symbol": "^VIX", "market_data__close": 31.0}])),
+        current_ts=datetime(2026, 3, 4, 20, 0, tzinfo=timezone.utc),
+        bar_index=6,
+        run_id="run-vix",
+        research_integrity_mode="strict",
+        data_quality_event_rows=[],
+        policy_event_rows=policy_event_rows,
+    )
+
+    assert state.vix_spike_streak == 0
+    assert state.vix_spike_halt_until_index is None
+    assert policy_event_rows == []
+
+
+def test_apply_vix_spike_halt_policy_fails_strict_when_vix_missing() -> None:
+    policy = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "strategyRiskPolicy": {
+                "scope": "strategy",
+                "enabled": True,
+                "vixSpikeHalt": {"threshold": 32.0, "streakBars": 1, "cooldownBars": 2},
+            },
+            "exits": [],
+        }
+    ).strategyRiskPolicy
+    assert policy is not None
+    data_quality_event_rows: list[dict[str, object]] = []
+
+    with pytest.raises(BacktestDataQualityError) as exc:
+        _apply_vix_spike_halt_policy(
+            policy,
+            state=PolicyRuntimeState(),
+            snapshot_index=_build_snapshot_symbol_index(pd.DataFrame([{"symbol": "AAPL", "market_data__close": 100.0}])),
+            current_ts=datetime(2026, 3, 4, 20, 0, tzinfo=timezone.utc),
+            bar_index=1,
+            run_id="run-vix",
+            research_integrity_mode="strict",
+            data_quality_event_rows=data_quality_event_rows,
+            policy_event_rows=[],
+        )
+
+    assert exc.value.event["reason_code"] == "vix_spike_halt_missing_vix_close"
+    assert data_quality_event_rows[0]["symbol"] == "^VIX"
+
+
+def test_apply_vix_spike_halt_policy_records_legacy_missing_vix_skip() -> None:
+    policy = StrategyConfig.model_validate(
+        {
+            "universeConfigName": "large-cap-quality",
+            "rankingSchemaName": "quality",
+            "strategyRiskPolicy": {
+                "scope": "strategy",
+                "enabled": True,
+                "vixSpikeHalt": {"threshold": 32.0, "streakBars": 1, "cooldownBars": 2},
+            },
+            "exits": [],
+        }
+    ).strategyRiskPolicy
+    assert policy is not None
+    policy_event_rows: list[dict[str, object]] = []
+    data_quality_event_rows: list[dict[str, object]] = []
+
+    _apply_vix_spike_halt_policy(
+        policy,
+        state=PolicyRuntimeState(),
+        snapshot_index=_build_snapshot_symbol_index(pd.DataFrame([{"symbol": "AAPL", "market_data__close": 100.0}])),
+        current_ts=datetime(2026, 3, 4, 20, 0, tzinfo=timezone.utc),
+        bar_index=1,
+        run_id="run-vix",
+        research_integrity_mode="legacy_replay",
+        data_quality_event_rows=data_quality_event_rows,
+        policy_event_rows=policy_event_rows,
+    )
+
+    assert data_quality_event_rows == []
+    assert policy_event_rows[0]["decision"] == "skipped"
+    assert policy_event_rows[0]["reason_code"] == "vix_spike_halt_missing_vix_close"
+
+
+def test_vix_spike_reduce_only_execution_plan_blocks_positive_delta_only() -> None:
+    positions = {
+        "AAPL": PositionState(
+            symbol="AAPL",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=100.0,
+            quantity=10.0,
+        ),
+        "GOOG": PositionState(
+            symbol="GOOG",
+            entry_date=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+            entry_price=20.0,
+            quantity=10.0,
+        ),
+    }
+    snapshot_index = _build_snapshot_symbol_index(
+        pd.DataFrame(
+            [
+                {"symbol": "AAPL", "market_data__open": 100.0},
+                {"symbol": "GOOG", "market_data__open": 20.0},
+                {"symbol": "MSFT", "market_data__open": 50.0},
+            ]
+        )
+    )
+    execution_plan = TargetExecutionPlan(
+        target_quantities={"AAPL": 12.0, "GOOG": 5.0, "MSFT": 4.0},
+        requested_weights={"AAPL": 0.6, "GOOG": 0.1, "MSFT": 0.2},
+        executed_weights={"AAPL": 0.6, "GOOG": 0.1, "MSFT": 0.2},
+        requested_residual_cash_weight=0.1,
+        executed_residual_cash_weight=0.1,
+    )
+    policy_event_rows: list[dict[str, object]] = []
+
+    reduced = _apply_vix_spike_reduce_only_execution_plan(
+        execution_plan,
+        state=PolicyRuntimeState(vix_spike_halt_until_index=5),
+        positions=positions,
+        snapshot_index=snapshot_index,
+        market_equity_open=2_000.0,
+        current_ts=datetime(2026, 3, 4, 14, 35, tzinfo=timezone.utc),
+        bar_index=4,
+        policy_event_rows=policy_event_rows,
+    )
+
+    assert reduced.target_quantities == {"AAPL": 10.0, "GOOG": 5.0, "MSFT": 0.0}
+    assert reduced.executed_weights["AAPL"] == pytest.approx(0.5)
+    assert reduced.executed_weights["GOOG"] == pytest.approx(0.05)
+    assert reduced.executed_weights["MSFT"] == pytest.approx(0.0)
+    assert policy_event_rows[0]["reason_code"] == "vix_spike_halt"
+    assert policy_event_rows[0]["action"] == "block_positive_delta"
+    suppressed = policy_event_rows[0]["details"]["suppressedSymbols"]
+    assert [item["symbol"] for item in suppressed] == ["AAPL", "MSFT"]
 
 
 def test_target_quantities_apply_turnover_cap_with_partial_rebalance() -> None:

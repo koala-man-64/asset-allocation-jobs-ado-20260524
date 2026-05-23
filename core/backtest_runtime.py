@@ -81,6 +81,7 @@ _TRADING_DAYS_PER_YEAR = 252.0
 _TRADING_MINUTES_PER_DAY = 390.0
 _DEFAULT_ROLLING_WINDOW_DAYS = 63
 _RANKING_COLUMNS = ["rebalance_ts", "symbol", "score", "ordinal", "selected", "target_weight", "target_notional"]
+_VIX_SYMBOL = "^VIX"
 _RESEARCH_INTEGRITY_STRICT = "strict"
 _RESEARCH_INTEGRITY_LEGACY = "legacy_replay"
 _SLOW_AVAILABILITY_COLUMNS = (
@@ -162,6 +163,9 @@ class PolicyRuntimeState:
     strategy_nav_baseline: float | None = None
     strategy_nav_peak: float | None = None
     strategy_cooldown_until_index: int | None = None
+    vix_spike_streak: int = 0
+    vix_spike_halt_until_index: int | None = None
+    vix_spike_missing_event_emitted: bool = False
     strategy_approval_required: bool = False
     strategy_approval_emitted: bool = False
     strategy_exposure_multiplier: float = 1.0
@@ -1676,6 +1680,260 @@ def _record_policy_event(
             "executed_residual_cash_weight": executed_residual_cash_weight,
             "details": details or {},
         }
+    )
+
+
+def _vix_spike_halt_policy(policy: Any) -> Any | None:
+    if policy is None or not bool(getattr(policy, "enabled", False)):
+        return None
+    return getattr(policy, "vixSpikeHalt", None)
+
+
+def _vix_spike_halt_active(state: PolicyRuntimeState, *, bar_index: int) -> bool:
+    return state.vix_spike_halt_until_index is not None and bar_index <= state.vix_spike_halt_until_index
+
+
+def _maybe_clear_expired_vix_spike_halt(state: PolicyRuntimeState, *, bar_index: int) -> None:
+    if state.vix_spike_halt_until_index is not None and bar_index > state.vix_spike_halt_until_index:
+        state.vix_spike_halt_until_index = None
+
+
+def _vix_close_from_snapshot(
+    snapshot_index: dict[str, pd.Series],
+    *,
+    state: PolicyRuntimeState,
+    run_id: str,
+    current_ts: datetime,
+    research_integrity_mode: str,
+    data_quality_event_rows: list[dict[str, Any]],
+    policy_event_rows: list[dict[str, Any]],
+) -> float | None:
+    row = _market_row(snapshot_index, _VIX_SYMBOL)
+    raw_close = row.get(f"{_PRICE_TABLE}__close") if row is not None else None
+    vix_close = _maybe_float(raw_close)
+    reason_code = None
+    if vix_close is None:
+        reason_code = "vix_spike_halt_missing_vix_close"
+    elif vix_close <= 0.0:
+        reason_code = "vix_spike_halt_invalid_vix_close"
+    if reason_code is None:
+        state.vix_spike_missing_event_emitted = False
+        return float(vix_close)
+
+    details = {
+        "researchIntegrityMode": research_integrity_mode,
+        "sourceSymbol": _VIX_SYMBOL,
+    }
+    if _strict_research_integrity(research_integrity_mode):
+        _fail_strict_data_quality(
+            data_quality_event_rows,
+            run_id=run_id,
+            bar_ts=current_ts,
+            table_name=_PRICE_TABLE,
+            symbol=_VIX_SYMBOL,
+            field_name="close",
+            reason_code=reason_code,
+            details=details,
+        )
+    if not state.vix_spike_missing_event_emitted:
+        _record_policy_event(
+            policy_event_rows,
+            ts=current_ts,
+            scope="strategy",
+            policy_type="strategy_risk",
+            decision="skipped",
+            reason_code=reason_code,
+            symbol=_VIX_SYMBOL,
+            action="skip_vix_halt_evaluation",
+            details=details,
+        )
+        state.vix_spike_missing_event_emitted = True
+    return None
+
+
+def _apply_vix_spike_halt_policy(
+    policy: Any,
+    *,
+    state: PolicyRuntimeState,
+    snapshot_index: dict[str, pd.Series],
+    current_ts: datetime,
+    bar_index: int,
+    run_id: str,
+    research_integrity_mode: str,
+    data_quality_event_rows: list[dict[str, Any]],
+    policy_event_rows: list[dict[str, Any]],
+) -> None:
+    vix_policy = _vix_spike_halt_policy(policy)
+    if vix_policy is None:
+        return
+
+    _maybe_clear_expired_vix_spike_halt(state, bar_index=bar_index)
+    vix_close = _vix_close_from_snapshot(
+        snapshot_index,
+        state=state,
+        run_id=run_id,
+        current_ts=current_ts,
+        research_integrity_mode=research_integrity_mode,
+        data_quality_event_rows=data_quality_event_rows,
+        policy_event_rows=policy_event_rows,
+    )
+    if vix_close is None:
+        return
+
+    threshold = float(vix_policy.threshold)
+    if vix_close <= threshold:
+        state.vix_spike_streak = 0
+        return
+
+    state.vix_spike_streak += 1
+    streak_bars = max(int(vix_policy.streakBars or 1), 1)
+    if state.vix_spike_streak < streak_bars:
+        return
+
+    cooldown_bars = max(int(vix_policy.cooldownBars or 1), 1)
+    cooldown_until_index = bar_index + cooldown_bars
+    if state.vix_spike_halt_until_index is not None:
+        cooldown_until_index = max(cooldown_until_index, int(state.vix_spike_halt_until_index))
+    state.vix_spike_halt_until_index = cooldown_until_index
+    _record_policy_event(
+        policy_event_rows,
+        ts=current_ts,
+        scope="strategy",
+        policy_type="strategy_risk",
+        decision="applied",
+        reason_code="vix_spike_halt",
+        symbol=_VIX_SYMBOL,
+        observed_value=float(vix_close),
+        threshold_value=float(threshold),
+        action="freeze_new_buys",
+        details={
+            "sourceSymbol": _VIX_SYMBOL,
+            "streakBars": streak_bars,
+            "observedStreakBars": int(state.vix_spike_streak),
+            "cooldownBars": cooldown_bars,
+            "cooldownUntilBarIndex": int(cooldown_until_index),
+            "barIndex": int(bar_index),
+        },
+    )
+
+
+def _cap_target_weights_reduce_only(
+    target_weights: dict[str, float],
+    *,
+    current_weights: dict[str, float],
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    capped: dict[str, float] = {}
+    suppressed: list[dict[str, Any]] = []
+    for symbol, target_weight in target_weights.items():
+        current_weight = max(0.0, float(current_weights.get(symbol, 0.0)))
+        requested_weight = max(0.0, float(target_weight))
+        capped_weight = min(requested_weight, current_weight)
+        if capped_weight > 1e-12:
+            capped[symbol] = capped_weight
+        if requested_weight > capped_weight + 1e-9:
+            suppressed.append(
+                {
+                    "symbol": symbol,
+                    "requestedTargetWeight": requested_weight,
+                    "executedTargetWeight": capped_weight,
+                    "currentWeight": current_weight,
+                }
+            )
+    return capped, suppressed
+
+
+def _apply_vix_spike_reduce_only_target_weights(
+    target_weights: dict[str, float],
+    *,
+    state: PolicyRuntimeState,
+    current_weights: dict[str, float],
+    current_ts: datetime,
+    bar_index: int,
+    policy_event_rows: list[dict[str, Any]],
+) -> dict[str, float]:
+    if not _vix_spike_halt_active(state, bar_index=bar_index):
+        return target_weights
+    capped, suppressed = _cap_target_weights_reduce_only(
+        target_weights,
+        current_weights=current_weights,
+    )
+    if suppressed:
+        _record_policy_event(
+            policy_event_rows,
+            ts=current_ts,
+            scope="strategy",
+            policy_type="strategy_risk",
+            decision="blocked",
+            reason_code="vix_spike_halt",
+            action="block_positive_delta",
+            details={
+                "barIndex": int(bar_index),
+                "cooldownUntilBarIndex": int(state.vix_spike_halt_until_index or bar_index),
+                "suppressedSymbols": suppressed,
+            },
+        )
+    return capped
+
+
+def _apply_vix_spike_reduce_only_execution_plan(
+    execution_plan: TargetExecutionPlan,
+    *,
+    state: PolicyRuntimeState,
+    positions: dict[str, PositionState],
+    snapshot_index: dict[str, pd.Series],
+    market_equity_open: float,
+    current_ts: datetime,
+    bar_index: int,
+    policy_event_rows: list[dict[str, Any]],
+) -> TargetExecutionPlan:
+    if not _vix_spike_halt_active(state, bar_index=bar_index):
+        return execution_plan
+
+    capped_quantities: dict[str, float] = {}
+    executed_weights: dict[str, float] = {}
+    suppressed: list[dict[str, Any]] = []
+    for symbol, target_quantity in execution_plan.target_quantities.items():
+        requested_quantity = max(0.0, float(target_quantity))
+        current_quantity = max(0.0, float(positions[symbol].quantity)) if symbol in positions else 0.0
+        capped_quantity = min(requested_quantity, current_quantity)
+        capped_quantities[symbol] = capped_quantity
+        row = _market_row(snapshot_index, symbol)
+        open_price = _maybe_float(row.get(f"{_PRICE_TABLE}__open")) if row is not None else None
+        executed_weights[symbol] = (
+            float(capped_quantity * open_price / market_equity_open)
+            if open_price is not None and market_equity_open > 1e-9
+            else 0.0
+        )
+        if requested_quantity > capped_quantity + 1e-9:
+            suppressed.append(
+                {
+                    "symbol": symbol,
+                    "requestedQuantity": requested_quantity,
+                    "executedQuantity": capped_quantity,
+                    "currentQuantity": current_quantity,
+                }
+            )
+
+    if suppressed:
+        _record_policy_event(
+            policy_event_rows,
+            ts=current_ts,
+            scope="strategy",
+            policy_type="strategy_risk",
+            decision="blocked",
+            reason_code="vix_spike_halt",
+            action="block_positive_delta",
+            details={
+                "barIndex": int(bar_index),
+                "cooldownUntilBarIndex": int(state.vix_spike_halt_until_index or bar_index),
+                "suppressedSymbols": suppressed,
+            },
+        )
+    return replace(
+        execution_plan,
+        target_quantities=capped_quantities,
+        executed_weights=executed_weights,
+        executed_residual_cash_weight=max(0.0, 1.0 - sum(executed_weights.values())),
     )
 
 
@@ -3353,6 +3611,14 @@ def execute_backtest_run(
                     for symbol, target_weight in filtered_targets.items()
                     if symbol in current_weights
                 }
+            filtered_targets = _apply_vix_spike_reduce_only_target_weights(
+                filtered_targets,
+                state=policy_state,
+                current_weights=current_weights,
+                current_ts=current_ts,
+                bar_index=signal_bar_index,
+                policy_event_rows=policy_event_rows,
+            )
             normalized_records: list[dict[str, Any]] = []
             for row in ranking_records:
                 updated_row = dict(row)
@@ -3585,6 +3851,18 @@ def execute_backtest_run(
                 }
             )
             if not first_signal_computed:
+                if active_risk_policy is not None:
+                    _apply_vix_spike_halt_policy(
+                        active_risk_policy,
+                        state=policy_state,
+                        snapshot_index=snapshot_index,
+                        current_ts=current_ts,
+                        bar_index=global_bar_index,
+                        run_id=run_id,
+                        research_integrity_mode=research_integrity_mode,
+                        data_quality_event_rows=data_quality_event_rows,
+                        policy_event_rows=policy_event_rows,
+                    )
                 if (
                     strategy_playbook_active
                     and global_bar_index >= warmup_signal_start_index
@@ -3691,6 +3969,16 @@ def execute_backtest_run(
                         snapshot_index=snapshot_index,
                         market_equity_open=market_equity_open,
                     )
+                execution_plan = _apply_vix_spike_reduce_only_execution_plan(
+                    execution_plan,
+                    state=policy_state,
+                    positions=positions,
+                    snapshot_index=snapshot_index,
+                    market_equity_open=market_equity_open,
+                    current_ts=current_ts,
+                    bar_index=global_bar_index,
+                    policy_event_rows=policy_event_rows,
+                )
                 target_qty_by_symbol = execution_plan.target_quantities
                 latest_requested_residual_cash_weight = execution_plan.requested_residual_cash_weight
                 latest_executed_residual_cash_weight = execution_plan.executed_residual_cash_weight
@@ -4040,6 +4328,17 @@ def execute_backtest_run(
                     details={"researchIntegrityMode": research_integrity_mode, "portfolio_value": close_equity},
                 )
             if active_risk_policy is not None:
+                _apply_vix_spike_halt_policy(
+                    active_risk_policy,
+                    state=policy_state,
+                    snapshot_index=snapshot_index,
+                    current_ts=current_ts,
+                    bar_index=global_bar_index,
+                    run_id=run_id,
+                    research_integrity_mode=research_integrity_mode,
+                    data_quality_event_rows=data_quality_event_rows,
+                    policy_event_rows=policy_event_rows,
+                )
                 _apply_strategy_risk_policy(
                     active_risk_policy,
                     state=policy_state,
