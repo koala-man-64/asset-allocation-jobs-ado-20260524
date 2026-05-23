@@ -60,6 +60,10 @@ properties:
         value: INFO
       - name: DEBUG_SYMBOLS
         value: "${DEBUG_SYMBOLS}"
+      - name: MARKET_LAYOUT_SHADOW_WRITE
+        value: ${MARKET_LAYOUT_SHADOW_WRITE}
+      - name: MARKET_BRONZE_LAYOUT_WRITE
+        value: ${MARKET_BRONZE_LAYOUT_WRITE}
       - name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID
         value: ${AZURE_SUBSCRIPTION_ID}
       - name: SYSTEM_HEALTH_ARM_RESOURCE_GROUP

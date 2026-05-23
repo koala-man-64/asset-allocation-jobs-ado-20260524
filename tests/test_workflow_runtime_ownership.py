@@ -463,6 +463,8 @@ def test_market_job_manifests_keep_folder_envs_aligned_to_contract_names() -> No
             "value: ${AZURE_FOLDER_FINANCE}",
             "value: ${AZURE_FOLDER_EARNINGS}",
             "value: ${AZURE_FOLDER_TARGETS}",
+            "value: ${MARKET_LAYOUT_SHADOW_WRITE}",
+            "value: ${MARKET_BRONZE_LAYOUT_WRITE}",
             "name: ALPHA_VANTAGE_API_KEY",
             "secretRef: alpha-vantage-api-key",
         ),
@@ -471,12 +473,18 @@ def test_market_job_manifests_keep_folder_envs_aligned_to_contract_names() -> No
             "value: ${AZURE_FOLDER_FINANCE}",
             "value: ${AZURE_FOLDER_EARNINGS}",
             "value: ${AZURE_FOLDER_TARGETS}",
+            "value: ${MARKET_LAYOUT_SHADOW_WRITE}",
+            "value: ${MARKET_SILVER_LAYOUT_READ}",
+            "value: ${MARKET_SILVER_LAYOUT_WRITE}",
         ),
         "job_gold_market_data.yaml": (
             "value: ${AZURE_FOLDER_MARKET}",
             "value: ${AZURE_FOLDER_FINANCE}",
             "value: ${AZURE_FOLDER_EARNINGS}",
             "value: ${AZURE_FOLDER_TARGETS}",
+            "value: ${MARKET_LAYOUT_SHADOW_WRITE}",
+            "value: ${MARKET_GOLD_COMPUTE_PARTITION}",
+            "value: ${MARKET_POSTGRES_SYNC_MODE}",
         ),
     }
     deploy_dir = repo_root() / "deploy"

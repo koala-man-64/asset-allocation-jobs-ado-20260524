@@ -550,6 +550,27 @@ def test_quiver_gold_postgres_sync_migration_creates_serving_tables_indexes_and_
     assert "holding_count_30d INTEGER" in text
 
 
+def test_gold_market_sync_shard_state_migration_is_additive_control_state() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0050_gold_market_sync_shard_state.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    assert "CREATE TABLE IF NOT EXISTS core.gold_sync_shard_state" in text
+    assert "PRIMARY KEY (domain, layout_version, date_start, date_end, shard_key)" in text
+    assert "CHECK (date_start <= date_end)" in text
+    assert "CREATE INDEX IF NOT EXISTS idx_gold_sync_shard_state_domain_date_shard" in text
+    assert "GRANT SELECT ON TABLE core.gold_sync_shard_state TO backtest_service;" in text
+    assert "ALTER TABLE gold.market_data" not in text
+    assert "DROP TABLE" not in text
+
+
 def test_alternative_data_universe_seed_migration_uses_governed_fields() -> None:
     repo_root = _repo_root()
     migration = (

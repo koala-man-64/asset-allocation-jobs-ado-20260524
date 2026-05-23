@@ -59,6 +59,12 @@ properties:
         value: INFO
       - name: BACKFILL_START_DATE
         value: ${BACKFILL_START_DATE}
+      - name: MARKET_LAYOUT_SHADOW_WRITE
+        value: ${MARKET_LAYOUT_SHADOW_WRITE}
+      - name: MARKET_GOLD_COMPUTE_PARTITION
+        value: ${MARKET_GOLD_COMPUTE_PARTITION}
+      - name: MARKET_POSTGRES_SYNC_MODE
+        value: ${MARKET_POSTGRES_SYNC_MODE}
       - name: SYSTEM_HEALTH_ARM_SUBSCRIPTION_ID
         value: ${AZURE_SUBSCRIPTION_ID}
       - name: SYSTEM_HEALTH_ARM_RESOURCE_GROUP
