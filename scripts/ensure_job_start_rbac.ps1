@@ -224,7 +224,15 @@ function Ensure-StarterRoleDefinition {
       }
 
       $mergedActions = @($existingActions + $missingActions) | Sort-Object -Unique
-      $existingRole.Description = "View, start, and stop Asset Allocation Container Apps Jobs and wake Container Apps."
+      $description = "View, start, and stop Asset Allocation Container Apps Jobs and wake Container Apps."
+      $descriptionProperty = @(
+        $existingRole.PSObject.Properties | Where-Object { $_.Name -ieq "description" } | Select-Object -First 1
+      )
+      if ($descriptionProperty.Count -gt 0) {
+        $descriptionProperty[0].Value = $description
+      } else {
+        $existingRole | Add-Member -NotePropertyName "description" -NotePropertyValue $description -Force
+      }
       $existingRole.Permissions[0].Actions = $mergedActions
       $existingScopes = @($existingRole.AssignableScopes)
       if ($existingScopes -notcontains $Scope) {
@@ -244,6 +252,161 @@ function Ensure-StarterRoleDefinition {
   }
 }
 
+function Get-ObjectPropertyValue {
+  param(
+    [object]$Object,
+    [string]$Name
+  )
+
+  if ($null -eq $Object) {
+    return $null
+  }
+
+  $property = $Object.PSObject.Properties[$Name]
+  if ($null -eq $property) {
+    return $null
+  }
+
+  return $property.Value
+}
+
+function Get-JobContainerEnvValue {
+  param(
+    [object]$JobResource,
+    [string]$Key
+  )
+
+  $properties = Get-ObjectPropertyValue -Object $JobResource -Name "properties"
+  $template = Get-ObjectPropertyValue -Object $properties -Name "template"
+  $containers = @(Get-ObjectPropertyValue -Object $template -Name "containers")
+
+  foreach ($container in $containers) {
+    if ($null -eq $container) { continue }
+    $envItems = @(Get-ObjectPropertyValue -Object $container -Name "env")
+    foreach ($envItem in $envItems) {
+      if ($null -eq $envItem) { continue }
+      $name = Get-ObjectPropertyValue -Object $envItem -Name "name"
+      if ($name -eq $Key) {
+        return Get-ObjectPropertyValue -Object $envItem -Name "value"
+      }
+    }
+  }
+
+  return $null
+}
+
+function Get-FirstEnvOrProcessValue {
+  param(
+    [string[]]$Keys,
+    [string[]]$Lines
+  )
+
+  foreach ($key in $Keys) {
+    $value = Get-EnvValue -Key $key -Lines $Lines
+    if ([string]::IsNullOrWhiteSpace($value)) {
+      $envItem = Get-Item -Path "Env:$key" -ErrorAction SilentlyContinue
+      if ($null -ne $envItem) {
+        $value = $envItem.Value
+      }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($value)) {
+      return $value
+    }
+  }
+
+  return $null
+}
+
+function New-ResolvedIdentity {
+  param(
+    [string]$PrincipalId,
+    [string]$ClientId = "",
+    [string]$ResourceId = ""
+  )
+
+  return [pscustomobject]@{
+    PrincipalId = $PrincipalId
+    ClientId = $ClientId
+    ResourceId = $ResourceId
+  }
+}
+
+function Resolve-JobRuntimeIdentity {
+  param(
+    [string]$ResourceGroup,
+    [string]$JobName,
+    [string[]]$EnvLines
+  )
+
+  $jobResource = @(az containerapp job show -g $ResourceGroup -n $JobName -o json --only-show-errors | ConvertFrom-Json)[0]
+  $identity = Get-ObjectPropertyValue -Object $jobResource -Name "identity"
+  $identityType = Get-ObjectPropertyValue -Object $identity -Name "type"
+
+  if (-not ($identityType -like "*UserAssigned*")) {
+    $principalId = Get-ObjectPropertyValue -Object $identity -Name "principalId"
+    return New-ResolvedIdentity -PrincipalId $principalId
+  }
+
+  $userAssignedIdentities = Get-ObjectPropertyValue -Object $identity -Name "userAssignedIdentities"
+  $identityProperties = @()
+  if ($null -ne $userAssignedIdentities) {
+    $identityProperties = @($userAssignedIdentities.PSObject.Properties)
+  }
+
+  if ($identityProperties.Count -eq 0) {
+    throw "Job '$JobName' is UserAssigned but has no userAssignedIdentities entries."
+  }
+
+  $runtimeClientId = Get-JobContainerEnvValue -JobResource $jobResource -Key "AZURE_CLIENT_ID"
+  if ([string]::IsNullOrWhiteSpace($runtimeClientId)) {
+    $runtimeClientId = Get-FirstEnvOrProcessValue -Keys @("JOB_RUNTIME_IDENTITY_CLIENT_ID", "AZURE_CLIENT_ID") -Lines $EnvLines
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($runtimeClientId)) {
+    $matchingByClient = @(
+      $identityProperties | Where-Object {
+        $clientId = Get-ObjectPropertyValue -Object $_.Value -Name "clientId"
+        -not [string]::IsNullOrWhiteSpace($clientId) -and $clientId -eq $runtimeClientId
+      }
+    )
+    if ($matchingByClient.Count -eq 1) {
+      return New-ResolvedIdentity `
+        -PrincipalId (Get-ObjectPropertyValue -Object $matchingByClient[0].Value -Name "principalId") `
+        -ClientId (Get-ObjectPropertyValue -Object $matchingByClient[0].Value -Name "clientId") `
+        -ResourceId $matchingByClient[0].Name
+    }
+    if ($matchingByClient.Count -gt 1) {
+      throw "Job '$JobName' has multiple identities matching AZURE_CLIENT_ID '$runtimeClientId'."
+    }
+    throw "Job '$JobName' sets AZURE_CLIENT_ID '$runtimeClientId', but that clientId is not assigned to the job."
+  }
+
+  $runtimeIdentityResourceId = Get-FirstEnvOrProcessValue -Keys @("JOB_RUNTIME_IDENTITY_RESOURCE_ID") -Lines $EnvLines
+  if (-not [string]::IsNullOrWhiteSpace($runtimeIdentityResourceId)) {
+    $matchingByResourceId = @(
+      $identityProperties | Where-Object {
+        $_.Name -eq $runtimeIdentityResourceId
+      }
+    )
+    if ($matchingByResourceId.Count -eq 1) {
+      return New-ResolvedIdentity `
+        -PrincipalId (Get-ObjectPropertyValue -Object $matchingByResourceId[0].Value -Name "principalId") `
+        -ClientId (Get-ObjectPropertyValue -Object $matchingByResourceId[0].Value -Name "clientId") `
+        -ResourceId $matchingByResourceId[0].Name
+    }
+    throw "Job '$JobName' has JOB_RUNTIME_IDENTITY_RESOURCE_ID '$runtimeIdentityResourceId', but that identity is not assigned to the job."
+  }
+
+  if ($identityProperties.Count -eq 1) {
+    return New-ResolvedIdentity `
+      -PrincipalId (Get-ObjectPropertyValue -Object $identityProperties[0].Value -Name "principalId") `
+      -ClientId (Get-ObjectPropertyValue -Object $identityProperties[0].Value -Name "clientId") `
+      -ResourceId $identityProperties[0].Name
+  }
+
+  throw "Job '$JobName' has multiple user-assigned identities but no runtime identity could be resolved from container AZURE_CLIENT_ID or JOB_RUNTIME_IDENTITY_RESOURCE_ID."
+}
+
 $failed = 0
 
 try {
@@ -257,27 +420,31 @@ foreach ($job in $jobNames) {
   $jobName = $job.ToString().Trim()
   if ([string]::IsNullOrWhiteSpace($jobName)) { continue }
 
-  $identityType = (az containerapp job show -g $resolvedResourceGroup -n $jobName --query "identity.type" -o tsv) -replace "`r", ""
-
-  $principalId = ""
-  $clientId = ""
-  if ($identityType -like "*UserAssigned*") {
-    $principalId = (az containerapp job show -g $resolvedResourceGroup -n $jobName --query "identity.userAssignedIdentities.*.principalId | [0]" -o tsv) -replace "`r", ""
-    $clientId = (az containerapp job show -g $resolvedResourceGroup -n $jobName --query "identity.userAssignedIdentities.*.clientId | [0]" -o tsv) -replace "`r", ""
-  } else {
-    $principalId = (az containerapp job show -g $resolvedResourceGroup -n $jobName --query "identity.principalId" -o tsv) -replace "`r", ""
-  }
-
-  if ([string]::IsNullOrWhiteSpace($principalId) -or $principalId -eq "None") {
-    Write-Warning "Could not resolve job identity principalId for '$jobName' in RG '$resolvedResourceGroup'. Identity type: '$identityType'."
+  try {
+    $resolvedIdentity = Resolve-JobRuntimeIdentity -ResourceGroup $resolvedResourceGroup -JobName $jobName -EnvLines $envLines
+  } catch {
+    Write-Warning "Failed to resolve runtime identity for '$jobName': $($_.Exception.Message)"
     $failed += 1
     continue
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($clientId) -and $clientId -ne "None") {
-    Write-Host "Resolved job identity: job=$jobName principalId=$principalId clientId=$clientId"
+  $principalId = $resolvedIdentity.PrincipalId
+  $clientId = $resolvedIdentity.ClientId
+  $resourceId = $resolvedIdentity.ResourceId
+
+  if ([string]::IsNullOrWhiteSpace($principalId) -or $principalId -eq "None") {
+    Write-Warning "Could not resolve runtime identity principalId for '$jobName' in RG '$resolvedResourceGroup'."
+    $failed += 1
+    continue
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($clientId) -and $clientId -ne "None" -and
+      -not [string]::IsNullOrWhiteSpace($resourceId) -and $resourceId -ne "None") {
+    Write-Host "Resolved job runtime identity: job=$jobName principalId=$principalId clientId=$clientId resourceId=$resourceId"
+  } elseif (-not [string]::IsNullOrWhiteSpace($clientId) -and $clientId -ne "None") {
+    Write-Host "Resolved job runtime identity: job=$jobName principalId=$principalId clientId=$clientId"
   } else {
-    Write-Host "Resolved job identity: job=$jobName principalId=$principalId"
+    Write-Host "Resolved job runtime identity: job=$jobName principalId=$principalId"
   }
 
   $existing = "0"
