@@ -44,7 +44,6 @@ def _build_strategy_config(*, ranking_schema_name: str = "quality") -> StrategyC
 def _build_ranking_schema_config() -> RankingSchemaConfig:
     return RankingSchemaConfig.model_validate(
         {
-            "universeConfigName": "quality-universe",
             "groups": [
                 {
                     "name": "quality",
@@ -471,7 +470,6 @@ def test_compute_rankings_dataframe_intersects_strategy_and_ranking_universes(mo
         ),
         ranking_schema=RankingSchemaConfig.model_validate(
             {
-                "universeConfigName": "quality-universe",
                 "groups": [
                     {
                         "name": "quality",
@@ -495,6 +493,7 @@ def test_compute_rankings_dataframe_intersects_strategy_and_ranking_universes(mo
         ),
         start_date=date(2026, 3, 7),
         end_date=date(2026, 3, 7),
+        ranking_universe=ranking_universe,
     )
 
     assert ranked.to_dict("records") == [
@@ -570,7 +569,6 @@ def test_compute_rankings_dataframe_excludes_null_piotroski_rows(monkeypatch) ->
         ),
         ranking_schema=RankingSchemaConfig.model_validate(
             {
-                "universeConfigName": "quality-universe",
                 "groups": [
                     {
                         "name": "quality",
@@ -594,6 +592,7 @@ def test_compute_rankings_dataframe_excludes_null_piotroski_rows(monkeypatch) ->
         ),
         start_date=date(2026, 3, 7),
         end_date=date(2026, 3, 7),
+        ranking_universe=ranking_universe,
     )
 
     assert ranked.to_dict("records") == [

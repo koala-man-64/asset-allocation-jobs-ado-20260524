@@ -20,7 +20,10 @@ from asset_allocation_runtime_common import BACKTEST_RESULTS_SCHEMA_VERSION, per
 from asset_allocation_runtime_common.backtest_repository import BacktestRepository
 from asset_allocation_runtime_common.foundation.postgres import connect
 from asset_allocation_runtime_common.ranking_engine import service as ranking_service
-from asset_allocation_runtime_common.ranking_engine.compat import normalize_ranking_schema_config_payload
+from asset_allocation_runtime_common.ranking_engine.compat import (
+    extract_legacy_ranking_universe_config_name,
+    normalize_ranking_schema_config_payload,
+)
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
 try:
     from asset_allocation_contracts.backtest import BacktestExecutionSettings
@@ -758,15 +761,17 @@ def resolve_backtest_definition_from_config(
     )
     if not ranking_record:
         raise ValueError(f"Ranking schema '{resolved_ranking_schema_name}' not found.")
+    ranking_schema_config = ranking_record.get("config") or {}
     ranking_schema = RankingSchemaConfig.model_validate(
-        normalize_ranking_schema_config_payload(ranking_record.get("config") or {})
+        normalize_ranking_schema_config_payload(ranking_schema_config)
     )
+    legacy_ranking_universe_name = extract_legacy_ranking_universe_config_name(ranking_schema_config)
 
     resolved_universe_name = str(
         universe_name
         or (universe_ref.name if universe_ref else None)
-        or ranking_record.get("config", {}).get("universeConfigName")
-        or ranking_schema.universeConfigName
+        or legacy_ranking_universe_name
+        or strategy_config.universeConfigName
         or ""
     ).strip() or None
     resolved_universe_version = universe_version or (universe_ref.version if universe_ref else None)

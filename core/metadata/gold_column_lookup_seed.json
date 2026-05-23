@@ -4227,6 +4227,17 @@
     {
       "schema_name": "gold",
       "table_name": "quiver_insider_trading_daily",
+      "column_name": "buy_count_1d",
+      "description": "One-day count of insider buy disclosures for the symbol.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "quiver_insider_trading_daily",
       "column_name": "buy_count_30d",
       "description": "Trailing 30-day count of insider buy disclosures for the symbol.",
       "calculation_type": "derived_python",
@@ -4240,6 +4251,17 @@
       "table_name": "quiver_insider_trading_daily",
       "column_name": "buy_count_90d",
       "description": "Trailing 90-day count of insider buy disclosures for the symbol.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "quiver_insider_trading_daily",
+      "column_name": "sell_count_1d",
+      "description": "One-day count of insider sell disclosures for the symbol.",
       "calculation_type": "derived_python",
       "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs.",
       "calculation_expression": null,
@@ -4264,6 +4286,17 @@
       "description": "Trailing 90-day count of insider sell disclosures for the symbol.",
       "calculation_type": "derived_python",
       "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "quiver_insider_trading_daily",
+      "column_name": "notional_proxy_1d",
+      "description": "One-day insider notional proxy aggregated from shares and price-per-share disclosures.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs; this is a proxy, not audited dollar flow.",
       "calculation_expression": null,
       "calculation_dependencies": [],
       "status": "reviewed"
@@ -4425,6 +4458,17 @@
     {
       "schema_name": "gold",
       "table_name": "quiver_wall_street_bets_daily",
+      "column_name": "mentions_1d",
+      "description": "One-day sum of Wall Street Bets mentions for the symbol.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs; this is mention activity, not dollars.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "quiver_wall_street_bets_daily",
       "column_name": "mentions_30d",
       "description": "Trailing 30-day sum of Wall Street Bets mentions for the symbol.",
       "calculation_type": "derived_python",
@@ -4440,6 +4484,17 @@
       "description": "Trailing 90-day sum of Wall Street Bets mentions for the symbol.",
       "calculation_type": "derived_python",
       "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs.",
+      "calculation_expression": null,
+      "calculation_dependencies": [],
+      "status": "reviewed"
+    },
+    {
+      "schema_name": "gold",
+      "table_name": "quiver_wall_street_bets_daily",
+      "column_name": "active_symbol_count_1d",
+      "description": "One-day active-symbol indicator for Wall Street Bets activity on the symbol.",
+      "calculation_type": "derived_python",
+      "calculation_notes": "Computed by the Quiver gold ETL pipeline from silver-domain inputs for source-level active symbol aggregation.",
       "calculation_expression": null,
       "calculation_dependencies": [],
       "status": "reviewed"

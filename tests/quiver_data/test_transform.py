@@ -150,8 +150,14 @@ def test_build_insider_and_political_features_generate_rolling_columns() -> None
     insider_features = build_insider_trading_features(insider_frame)
     political_features = build_political_trading_features(political_frame)
 
+    assert "buy_count_1d" in insider_features.columns
     assert "buy_count_30d" in insider_features.columns
+    assert "sell_count_1d" in insider_features.columns
+    assert "notional_proxy_1d" in insider_features.columns
     assert "notional_proxy_30d" in insider_features.columns
+    assert insider_features.iloc[0]["buy_count_1d"] == 1
+    assert insider_features.iloc[-1]["sell_count_1d"] == 1
+    assert insider_features.iloc[-1]["notional_proxy_1d"] == 550.0
     assert "net_amount_proxy_30d" in political_features.columns
     assert "senate_count_30d" in political_features.columns
 
@@ -189,7 +195,9 @@ def test_build_wall_street_bets_features_generate_mentions_and_active_day_rollup
 
     features = build_wall_street_bets_features(frame)
 
+    assert features.iloc[-1]["mentions_1d"] == 7
     assert features.iloc[-1]["mentions_30d"] == 18
+    assert features.iloc[-1]["active_symbol_count_1d"] == 1
     assert features.iloc[-1]["active_days_30d"] == 2
 
 

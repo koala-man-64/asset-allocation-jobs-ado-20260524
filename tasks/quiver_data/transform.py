@@ -258,6 +258,8 @@ def _build_daily_activity_features(
     *,
     value_column: str,
     value_series: pd.Series,
+    windows: tuple[int, ...] = (30, 90),
+    active_day_1d_name: str | None = None,
 ) -> pd.DataFrame:
     base = _daily_base(feature_safe_frame(frame))
     if base.empty:
@@ -269,7 +271,10 @@ def _build_daily_activity_features(
         .sort_values(["symbol", "as_of_date"])
     )
     daily["active_days"] = 1
-    return _rolling_features(daily, value_columns=[value_column, "active_days"], windows=(30, 90))
+    features = _rolling_features(daily, value_columns=[value_column, "active_days"], windows=windows)
+    if active_day_1d_name and "active_days_1d" in features.columns:
+        features = features.rename(columns={"active_days_1d": active_day_1d_name})
+    return features
 
 
 def build_insider_trading_features(frame: pd.DataFrame) -> pd.DataFrame:
@@ -292,7 +297,7 @@ def build_insider_trading_features(frame: pd.DataFrame) -> pd.DataFrame:
         .sum()
         .sort_values(["symbol", "as_of_date"])
     )
-    return _rolling_features(daily, value_columns=["buy_count", "sell_count", "notional_proxy"], windows=(30, 90))
+    return _rolling_features(daily, value_columns=["buy_count", "sell_count", "notional_proxy"], windows=(1, 30, 90))
 
 
 def build_institutional_holding_change_features(frame: pd.DataFrame) -> pd.DataFrame:
@@ -361,7 +366,13 @@ def build_government_contract_features(frame: pd.DataFrame) -> pd.DataFrame:
 def build_wall_street_bets_features(frame: pd.DataFrame) -> pd.DataFrame:
     safe = feature_safe_frame(frame)
     mentions = pd.to_numeric(_series(safe, "mentions", 0.0), errors="coerce").fillna(0.0)
-    return _build_daily_activity_features(safe, value_column="mentions", value_series=mentions)
+    return _build_daily_activity_features(
+        safe,
+        value_column="mentions",
+        value_series=mentions,
+        windows=(1, 30, 90),
+        active_day_1d_name="active_symbol_count_1d",
+    )
 
 
 def build_patent_features(frame: pd.DataFrame) -> pd.DataFrame:

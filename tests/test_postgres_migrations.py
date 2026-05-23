@@ -545,9 +545,34 @@ def test_quiver_gold_postgres_sync_migration_creates_serving_tables_indexes_and_
         assert f"GRANT SELECT ON TABLE gold.{table_name}_by_date TO backtest_service;" in text
 
     assert "PRIMARY KEY (as_of_date, symbol)" in text
+    assert "buy_count_1d INTEGER" in text
     assert "mentions_30d INTEGER" in text
+    assert "mentions_1d INTEGER" in text
+    assert "active_symbol_count_1d INTEGER" in text
     assert "patent_count_30d INTEGER" in text
     assert "holding_count_30d INTEGER" in text
+
+
+def test_market_signals_quiver_daily_measures_migration_is_additive() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0051_market_signals_quiver_daily_measures.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    assert "ALTER TABLE gold.quiver_insider_trading_daily" in text
+    assert "ADD COLUMN IF NOT EXISTS buy_count_1d INTEGER" in text
+    assert "ADD COLUMN IF NOT EXISTS sell_count_1d INTEGER" in text
+    assert "ADD COLUMN IF NOT EXISTS notional_proxy_1d DOUBLE PRECISION" in text
+    assert "ALTER TABLE gold.quiver_wall_street_bets_daily" in text
+    assert "ADD COLUMN IF NOT EXISTS mentions_1d INTEGER" in text
+    assert "ADD COLUMN IF NOT EXISTS active_symbol_count_1d INTEGER" in text
+    assert "DROP TABLE" not in text
 
 
 def test_gold_market_sync_shard_state_migration_is_additive_control_state() -> None:

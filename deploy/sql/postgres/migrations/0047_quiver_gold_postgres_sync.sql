@@ -31,10 +31,13 @@ CREATE TABLE IF NOT EXISTS gold.quiver_government_contracts_daily (
 CREATE TABLE IF NOT EXISTS gold.quiver_insider_trading_daily (
     as_of_date DATE NOT NULL,
     symbol TEXT NOT NULL,
+    buy_count_1d INTEGER,
     buy_count_30d INTEGER,
     buy_count_90d INTEGER,
+    sell_count_1d INTEGER,
     sell_count_30d INTEGER,
     sell_count_90d INTEGER,
+    notional_proxy_1d DOUBLE PRECISION,
     notional_proxy_30d DOUBLE PRECISION,
     notional_proxy_90d DOUBLE PRECISION,
     PRIMARY KEY (as_of_date, symbol)
@@ -57,8 +60,10 @@ CREATE TABLE IF NOT EXISTS gold.quiver_institutional_holding_changes_daily (
 CREATE TABLE IF NOT EXISTS gold.quiver_wall_street_bets_daily (
     as_of_date DATE NOT NULL,
     symbol TEXT NOT NULL,
+    mentions_1d INTEGER,
     mentions_30d INTEGER,
     mentions_90d INTEGER,
+    active_symbol_count_1d INTEGER,
     active_days_30d INTEGER,
     active_days_90d INTEGER,
     PRIMARY KEY (as_of_date, symbol)
