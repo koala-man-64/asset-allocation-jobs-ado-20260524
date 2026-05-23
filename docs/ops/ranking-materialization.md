@@ -1,6 +1,6 @@
 # Ranking Materialization
 
-Ranking materialization turns a saved strategy configuration plus a saved ranking schema into a strategy-specific platinum table in Postgres. Strategies and ranking schemas each resolve their own saved universe configuration, and the materializer ranks only the symbol/date rows that satisfy both universes.
+Ranking materialization turns a saved strategy configuration plus a saved ranking schema into a strategy-specific platinum table in Postgres. The selected strategy owns universe eligibility, and the materializer ranks only the symbol/date rows that satisfy that strategy universe plus the configured ranking factors.
 
 ## Boundary
 
@@ -8,7 +8,7 @@ Platinum ranking materialization is a pure ranking-signal job. It writes ranked 
 
 The platinum output remains limited to `date`, `symbol`, `rank`, `score`, and `last_updated_date`. Downstream backtesting, execution, and portfolio services own selection, sizing, rebalance timing, risk controls, exit rules, and full portfolio state.
 
-Current strategy configs may include `componentRefs`, pinned ranking and universe revisions, regime sources, risk settings, rebalance policy, strategy risk policy, and exit definitions. The materializer honors ranking and universe identity, including component refs and revision pins where the runtime-common package supports them, but those execution-oriented strategy controls are outside this job's output contract.
+Current strategy configs may include `componentRefs`, pinned ranking and universe revisions, regime sources, risk settings, rebalance policy, strategy risk policy, and exit definitions. The materializer honors strategy-owned universe and ranking identity, including component refs and revision pins where the runtime-common package supports them, but those execution-oriented strategy controls are outside this job's output contract.
 
 `RankingSchemaConfig.regimeGate` is ignored by design in pure-signal materialization. Regime gates are evaluated downstream where a regime schedule and strategy execution context exist.
 
@@ -20,11 +20,11 @@ Current strategy configs may include `componentRefs`, pinned ranking and univers
   - stores optional `rankingSchemaVersion` and `universeConfigVersion` pins
   - stores `output_table_name`
 - `core.universe_configs`
-  - stores reusable universe definitions referenced by strategies and ranking schemas
+  - stores reusable universe definitions referenced by strategies and preserved for legacy ranking-schema metadata
 - `core.universe_config_revisions`
   - stores immutable saved universe revisions
 - `core.ranking_schemas`
-  - stores `config.universeConfigName`
+  - may store legacy `config.universeConfigName`
   - stores the active schema definition
 - `core.ranking_schema_revisions`
   - stores immutable saved revisions
