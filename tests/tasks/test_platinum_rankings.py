@@ -10,12 +10,14 @@ class _FakeRankingRepository:
     claims: list[str | None] = []
     completions: list[tuple[str, str, str | None, str | None, dict[str, object] | None]] = []
     failures: list[tuple[str, str]] = []
+    guards: list[tuple[str, str]] = []
     complete_errors: dict[str, Exception] = {}
 
     def __init__(self, _dsn: str) -> None:
         type(self).claims = []
         type(self).completions = []
         type(self).failures = []
+        type(self).guards = []
 
     def claim_next_refresh(self, *, execution_name: str | None = None) -> dict[str, object] | None:
         type(self).claims.append(execution_name)
@@ -43,6 +45,11 @@ class _FakeRankingRepository:
         type(self).failures.append((strategy_name, error))
         return {"status": "ok"}
 
+    def guard_refresh(self, strategy_name: str, *, claim_token: str, error: str) -> dict[str, object]:
+        _ = claim_token
+        type(self).guards.append((strategy_name, error))
+        return {"status": "ok"}
+
 
 @pytest.fixture(autouse=True)
 def _reset_fake_repository() -> None:
@@ -50,6 +57,7 @@ def _reset_fake_repository() -> None:
     _FakeRankingRepository.claims = []
     _FakeRankingRepository.completions = []
     _FakeRankingRepository.failures = []
+    _FakeRankingRepository.guards = []
     _FakeRankingRepository.complete_errors = {}
 
 
@@ -156,6 +164,43 @@ def test_main_marks_failed_claim_and_returns_non_zero(monkeypatch: pytest.Monkey
 
     assert result == 1
     assert _FakeRankingRepository.failures == [("alpha", "boom")]
+    assert _FakeRankingRepository.guards == []
+    assert markers == []
+
+
+def test_main_guards_full_history_claim_and_returns_non_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    markers: list[dict[str, object]] = []
+    _FakeRankingRepository.work_items = [
+        {
+            "strategyName": "alpha",
+            "claimToken": "claim-1",
+            "startDate": "2026-03-01",
+            "endDate": "2026-03-03",
+            "dependencyFingerprint": "fp-1",
+            "dependencyState": {"domains": {}},
+        }
+    ]
+    monkeypatch.setattr(platinum_rankings, "_configure_job_logging", lambda: None)
+    monkeypatch.setattr(platinum_rankings, "RankingRepository", _FakeRankingRepository)
+    monkeypatch.setattr(
+        platinum_rankings,
+        "write_system_health_marker",
+        lambda **kwargs: markers.append(kwargs) or True,
+    )
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test")
+    monkeypatch.setattr(
+        platinum_rankings,
+        "materialize_strategy_rankings",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            platinum_rankings.FullHistoryRankingClaimGuardError("guarded full history")
+        ),
+    )
+
+    result = platinum_rankings.main()
+
+    assert result == 1
+    assert _FakeRankingRepository.failures == []
+    assert _FakeRankingRepository.guards == [("alpha", "guarded full history")]
     assert markers == []
 
 
@@ -214,6 +259,7 @@ def test_main_suppresses_marker_when_later_claim_fails(monkeypatch: pytest.Monke
     assert result == 1
     assert _FakeRankingRepository.completions == [("alpha", "claim-1", "run-alpha", "fp-1", {"domains": {}})]
     assert _FakeRankingRepository.failures == [("zeta", "zeta failed")]
+    assert _FakeRankingRepository.guards == []
     assert markers == []
 
 
@@ -270,6 +316,7 @@ def test_main_suppresses_marker_when_later_claim_has_invalid_date_window(
     assert _FakeRankingRepository.failures == [
         ("zeta", "Ranking refresh work item was missing a valid date window.")
     ]
+    assert _FakeRankingRepository.guards == []
     assert markers == []
 
 
@@ -324,6 +371,7 @@ def test_main_reports_completion_failure_after_materialization(monkeypatch: pyte
     assert _FakeRankingRepository.failures == [
         ("alpha", "Ranking materialization completed but refresh completion failed: complete unavailable")
     ]
+    assert _FakeRankingRepository.guards == []
     assert markers == []
 
 

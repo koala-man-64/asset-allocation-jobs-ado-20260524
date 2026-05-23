@@ -44,7 +44,6 @@ def _build_strategy_config(*, ranking_schema_name: str = "quality") -> StrategyC
 def _build_ranking_schema_config() -> RankingSchemaConfig:
     return RankingSchemaConfig.model_validate(
         {
-            "universeConfigName": "quality-universe",
             "groups": [
                 {
                     "name": "quality",
@@ -96,7 +95,6 @@ def _build_context() -> _MaterializationContext:
         ranking_schema_version=3,
         ranking_schema=_build_ranking_schema_config(),
         strategy_universe=universe,
-        ranking_universe=universe,
         table_specs={},
         required_columns={"market_data": {"return_20d"}},
     )
@@ -343,7 +341,6 @@ def test_resolve_date_range_defaults_to_watermark_plus_one_day(monkeypatch: pyte
         end_date=None,
         table_specs={"market_data": object()},
         strategy_universe=_build_universe(),
-        ranking_universe=_build_universe(),
         required_columns={"market_data": {"close"}},
     )
 
@@ -374,7 +371,6 @@ def test_resolve_date_range_returns_noop_when_output_is_current(monkeypatch: pyt
         end_date=None,
         table_specs={"market_data": object()},
         strategy_universe=_build_universe(),
-        ranking_universe=_build_universe(),
         required_columns={"market_data": {"close"}},
     )
 
@@ -403,35 +399,74 @@ def test_resolve_date_range_rejects_invalid_explicit_range(monkeypatch: pytest.M
             end_date=date(2026, 3, 10),
             table_specs={"market_data": object()},
             strategy_universe=_build_universe(),
-            ranking_universe=_build_universe(),
             required_columns={"market_data": {"close"}},
         )
 
 
-def test_compute_rankings_dataframe_intersects_strategy_and_ranking_universes(monkeypatch) -> None:
-    strategy_universe = _build_universe()
-    ranking_universe = SimpleNamespace(
-        source="postgres_gold",
-        root={
-            "kind": "group",
-            "operator": "and",
-            "clauses": [
-                {
-                    "kind": "condition",
-                    "field": "quality.piotroski_f_score",
-                    "operator": "gte",
-                    "value": 7,
-                }
-            ],
-        },
+def test_resolve_date_range_guards_unexpected_full_history_reprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        service_module,
+        "_load_source_date_bounds",
+        lambda _dsn, **_kwargs: (date(2026, 3, 1), date(2026, 3, 10)),
     )
+    monkeypatch.setattr(
+        service_module,
+        "_get_ranking_watermark",
+        lambda _dsn, _strategy_name: date(2026, 3, 7),
+    )
+
+    with pytest.raises(service_module.FullHistoryRankingClaimGuardError, match="full available history"):
+        _resolve_date_range(
+            "postgresql://test",
+            strategy_name="alpha",
+            strategy_config=_build_strategy_config(),
+            ranking_schema=_build_ranking_schema_config(),
+            start_date=date(2026, 3, 1),
+            end_date=date(2026, 3, 10),
+            table_specs={"market_data": object()},
+            strategy_universe=_build_universe(),
+            required_columns={"market_data": {"close"}},
+        )
+
+
+def test_resolve_date_range_allows_explicit_full_history_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        service_module,
+        "_load_source_date_bounds",
+        lambda _dsn, **_kwargs: (date(2026, 3, 1), date(2026, 3, 10)),
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_get_ranking_watermark",
+        lambda _dsn, _strategy_name: date(2026, 3, 7),
+    )
+
+    resolved = _resolve_date_range(
+        "postgresql://test",
+        strategy_name="alpha",
+        strategy_config=_build_strategy_config(),
+        ranking_schema=_build_ranking_schema_config(),
+        start_date=date(2026, 3, 1),
+        end_date=date(2026, 3, 10),
+        table_specs={"market_data": object()},
+        strategy_universe=_build_universe(),
+        required_columns={"market_data": {"close"}},
+        allow_full_reprocess=True,
+    )
+
+    assert resolved.start_date == date(2026, 3, 1)
+    assert resolved.end_date == date(2026, 3, 10)
+    assert resolved.previous_watermark == date(2026, 3, 7)
+
+
+def test_compute_rankings_dataframe_filters_by_strategy_universe_only(monkeypatch) -> None:
+    strategy_universe = _build_universe()
     monkeypatch.setattr(
         service_module.universe_service,
         "_load_gold_table_specs",
         lambda _dsn: {},
     )
     monkeypatch.setattr(service_module, "_resolve_strategy_universe", lambda _dsn, _config: strategy_universe)
-    monkeypatch.setattr(service_module, "_resolve_ranking_universe", lambda _dsn, _schema: ranking_universe)
     monkeypatch.setattr(
         service_module,
         "_load_table_frames",
@@ -471,7 +506,6 @@ def test_compute_rankings_dataframe_intersects_strategy_and_ranking_universes(mo
         ),
         ranking_schema=RankingSchemaConfig.model_validate(
             {
-                "universeConfigName": "quality-universe",
                 "groups": [
                     {
                         "name": "quality",
@@ -503,34 +537,24 @@ def test_compute_rankings_dataframe_intersects_strategy_and_ranking_universes(mo
             "symbol": "AAPL",
             "score": 0.3,
             "rank": 1,
+        },
+        {
+            "date": date(2026, 3, 7),
+            "symbol": "MSFT",
+            "score": 0.2,
+            "rank": 2,
         }
     ]
 
 
-def test_compute_rankings_dataframe_excludes_null_piotroski_rows(monkeypatch) -> None:
+def test_compute_rankings_dataframe_excludes_rows_missing_required_factor_values(monkeypatch) -> None:
     strategy_universe = _build_universe()
-    ranking_universe = SimpleNamespace(
-        source="postgres_gold",
-        root={
-            "kind": "group",
-            "operator": "and",
-            "clauses": [
-                {
-                    "kind": "condition",
-                    "field": "quality.piotroski_f_score",
-                    "operator": "gte",
-                    "value": 7,
-                }
-            ],
-        },
-    )
     monkeypatch.setattr(
         service_module.universe_service,
         "_load_gold_table_specs",
         lambda _dsn: {},
     )
     monkeypatch.setattr(service_module, "_resolve_strategy_universe", lambda _dsn, _config: strategy_universe)
-    monkeypatch.setattr(service_module, "_resolve_ranking_universe", lambda _dsn, _schema: ranking_universe)
     monkeypatch.setattr(
         service_module,
         "_load_table_frames",
@@ -540,14 +564,7 @@ def test_compute_rankings_dataframe_excludes_null_piotroski_rows(monkeypatch) ->
                     "date": [date(2026, 3, 7), date(2026, 3, 7)],
                     "symbol": ["AAPL", "MSFT"],
                     "market_data__close": [20.0, 22.0],
-                    "market_data__return_20d": [0.3, 0.2],
-                }
-            ),
-            "finance_data": pd.DataFrame(
-                {
-                    "date": [date(2026, 3, 7), date(2026, 3, 7)],
-                    "symbol": ["AAPL", "MSFT"],
-                    "finance_data__piotroski_f_score": [pd.NA, 8],
+                    "market_data__return_20d": [pd.NA, 0.2],
                 }
             ),
         },
@@ -570,7 +587,6 @@ def test_compute_rankings_dataframe_excludes_null_piotroski_rows(monkeypatch) ->
         ),
         ranking_schema=RankingSchemaConfig.model_validate(
             {
-                "universeConfigName": "quality-universe",
                 "groups": [
                     {
                         "name": "quality",

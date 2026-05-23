@@ -6,7 +6,10 @@ from datetime import date
 from typing import Any
 
 from asset_allocation_runtime_common.foundation.logging_config import configure_logging
-from asset_allocation_runtime_common.ranking_engine.service import materialize_strategy_rankings
+from asset_allocation_runtime_common.ranking_engine.service import (
+    FullHistoryRankingClaimGuardError,
+    materialize_strategy_rankings,
+)
 from asset_allocation_runtime_common.ranking_repository import RankingRepository
 from tasks.common.system_health_markers import write_system_health_marker
 
@@ -73,6 +76,20 @@ def main() -> int:
                 end_date=end_date,
                 triggered_by="job",
             )
+        except FullHistoryRankingClaimGuardError as exc:
+            failures.append(strategy_name)
+            logger.exception(
+                "Ranking materialization claim was guarded.",
+                extra={"context": {"strategyName": strategy_name, "startDate": start_date, "endDate": end_date}},
+            )
+            try:
+                repo.guard_refresh(strategy_name, claim_token=claim_token, error=str(exc))
+            except Exception:
+                logger.exception(
+                    "Ranking refresh guard reporting failed.",
+                    extra={"context": {"strategyName": strategy_name}},
+                )
+            continue
         except Exception as exc:
             failures.append(strategy_name)
             logger.exception(
