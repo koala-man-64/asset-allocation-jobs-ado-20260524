@@ -34,7 +34,7 @@ Use only these workflow entry points:
 
 `deploy-prod.yml` applies only `deploy/job_*.yaml`.
 
-The intraday workers are normally schedule-driven; if you need to repair them manually, start `intraday-monitor-job`, `intraday-on-demand-refresh-job`, or `intraday-market-refresh-job` directly with Azure CLI.
+The intraday workers are normally schedule-driven; if you need to repair them manually, start `intraday-monitor-job`, `intraday-on-demand-refresh-job`, `intraday-market-refresh-job`, or `intraday-currency-refresh-job` directly with Azure CLI.
 Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAllocationRG` for ad hoc starts, including `results-reconcile` and `failed-job-recovery` after repair or replay workflows.
 
 ## Operate
@@ -47,7 +47,7 @@ Use `python scripts\ops\trigger_job.py --job <job-key> --resource-group AssetAll
 - Treat `gold-regime-job`, `platinum-rankings-job`, and `backtests-job` as `strategy-compute`; see `docs/ops/strategy-compute-jobs.md`.
 - Treat `results-reconcile-job` as an `operational-support` scheduled reconciler. It sweeps durable publication signals every 30 minutes and operators can still start it manually for repair or replay workflows.
 - Treat `failed-job-recovery-job` as an `operational-support` scheduled reconciler. It runs every 10 minutes, inspects only `FAILED_JOB_RECOVERY_TARGET_JOBS`, excludes itself plus `FAILED_JOB_RECOVERY_EXCLUDED_JOBS`, and starts a target only when the latest ACA execution is terminal failed, ended, and not already recorded in the ledger.
-- Treat the intraday lane as queue-driven schedules. `intraday-monitor-job` only claims due watchlists, `intraday-on-demand-refresh-job` only flags enabled on-demand symbols into queued refresh batches, and `intraday-market-refresh-job` only drains queued targeted market refresh batches.
+- Treat the intraday lane as queue-driven schedules. `intraday-monitor-job` only claims due watchlists, `intraday-on-demand-refresh-job` only flags enabled on-demand symbols into queued refresh batches, `intraday-market-refresh-job` drains queued market refresh batches, and `intraday-currency-refresh-job` drains queued currency refresh batches.
 - Treat `symbol-cleanup-job` as a queue-driven weekday schedule. It runs at `23:00 UTC` (`0 23 * * 1-5`) after Bronze day-end refreshes and drains queued symbol cleanup work in a bounded serial pass; operators can still start it manually for repair or replay workflows.
 - Treat Quiver as a split Bronze/Silver/Gold pipeline:
   - `bronze-quiver-job` is the weekday four-hour incremental run at `0 */4 * * 1-5`

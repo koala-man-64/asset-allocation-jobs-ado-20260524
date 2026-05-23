@@ -9,7 +9,7 @@ import pandas as pd
 
 from asset_allocation_runtime_common.market_data import core as mdc
 
-from tasks.currency_intraday import constants
+from tasks.currency.intraday import constants
 
 
 def computed_at_iso() -> str:

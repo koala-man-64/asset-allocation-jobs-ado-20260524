@@ -6,8 +6,9 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 import pytest
 
-from tasks.intraday_monitor import on_demand_worker, refresh_worker, worker
 from tasks.common.secret_redaction import redact_text
+from tasks.currency.intraday import refresh_worker as currency_refresh_worker
+from tasks.intraday_monitor import on_demand_worker, refresh_worker, worker
 from tasks.market_data import gold_market_data as gold
 from tasks.market_data import silver_market_data as silver
 
@@ -105,9 +106,85 @@ def test_intraday_monitor_worker_completes_and_only_queues_stale_symbols(
     complete_body = requests[-1][2]
     assert complete_body is not None
     assert complete_body["refreshSymbols"] == ["AAPL"]
+    assert complete_body["refreshRequests"] == [{"domain": "market", "symbols": ["AAPL"]}]
     statuses = {item["symbol"]: item for item in complete_body["symbolStatuses"]}
+    assert {item["domain"] for item in complete_body["symbolStatuses"]} == {"market"}
     assert statuses["AAPL"]["monitorStatus"] == "refresh_queued"
     assert statuses["MSFT"]["monitorStatus"] == "observed"
+
+
+def test_intraday_monitor_worker_queues_each_enabled_refresh_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(UTC)
+    requests: list[tuple[str, str, dict | None]] = []
+
+    claim_payload = {
+        "run": {
+            "runId": "run-1",
+            "watchlistId": "watch-1",
+            "watchlistName": "Core",
+            "triggerKind": "scheduled",
+            "status": "claimed",
+            "forceRefresh": False,
+            "symbolCount": 2,
+        },
+        "watchlist": {
+            "watchlistId": "watch-1",
+            "name": "Core",
+            "description": "core list",
+            "enabled": True,
+            "symbolCount": 2,
+            "pollIntervalMinutes": 5,
+            "refreshCooldownMinutes": 15,
+            "autoRefreshEnabled": True,
+            "marketSession": "us_equities_regular",
+            "refreshDomains": ["market", "currency"],
+            "symbols": ["EURUSD", "GBPUSD"],
+        },
+        "currentSymbolStatuses": [],
+        "claimToken": "claim-1",
+    }
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-monitor/claim":
+            return claim_payload
+        if path == "/api/internal/intraday-monitor/runs/run-1/complete":
+            return {"status": "ok"}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    class _FakeMassiveClient:
+        def get_unified_snapshot(self, *, symbols: list[str], asset_type: str):
+            assert symbols == ["EURUSD", "GBPUSD"]
+            assert asset_type == "stocks"
+            return {
+                "results": [
+                    {"ticker": "EURUSD", "last_trade": {"price": 1.08, "timestamp": now.isoformat()}},
+                    {"ticker": "GBPUSD", "last_trade": {"price": 1.27, "timestamp": now.isoformat()}},
+                ]
+            }
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+    monkeypatch.setattr(worker.MassiveGatewayClient, "from_env", lambda: _FakeMassiveClient())
+
+    assert worker.main() == 0
+
+    complete_body = requests[-1][2]
+    assert complete_body is not None
+    assert complete_body["refreshSymbols"] == ["EURUSD", "GBPUSD"]
+    assert complete_body["refreshRequests"] == [
+        {"domain": "market", "symbols": ["EURUSD", "GBPUSD"]},
+        {"domain": "currency", "symbols": ["EURUSD", "GBPUSD"]},
+    ]
+    statuses = {(item["domain"], item["symbol"]): item for item in complete_body["symbolStatuses"]}
+    assert statuses[("market", "EURUSD")]["monitorStatus"] == "refresh_queued"
+    assert statuses[("currency", "EURUSD")]["monitorStatus"] == "refresh_queued"
+    assert len(statuses) == 4
 
 
 def test_intraday_monitor_worker_reports_failure_when_snapshot_fetch_fails(
@@ -204,10 +281,91 @@ def test_intraday_refresh_worker_scopes_symbols_and_restores_debug_env(
     )
 
     assert refresh_worker.main() == 0
+    assert requests[0][2] == {"domain": "market"}
     assert debug_values == ["AAPL,MSFT", "AAPL,MSFT", "AAPL,MSFT"]
     assert os.environ.get("DEBUG_SYMBOLS") == "SPY"
     assert os.environ.get("MARKET_REFRESH_SCOPE_MODE") is None
     assert os.environ.get("MARKET_REFRESH_SCOPE_SYMBOLS") is None
+
+
+def test_intraday_currency_refresh_worker_scopes_pairs_and_restores_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+    pair_values: list[str | None] = []
+    monkeypatch.setenv("CURRENCY_INTRADAY_PAIRS", "USDJPY")
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {
+                "batch": {
+                    "batchId": "batch-1",
+                    "runId": "run-1",
+                    "watchlistId": "watch-1",
+                    "watchlistName": "Core",
+                    "domain": "currency",
+                    "bucketLetter": "E",
+                    "status": "claimed",
+                    "symbols": ["eurusd", "GBPUSD"],
+                    "symbolCount": 2,
+                },
+                "claimToken": "claim-1",
+            }
+        if path == "/api/internal/intraday-refresh/batches/batch-1/complete":
+            return {"status": "ok"}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(currency_refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(currency_refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+    monkeypatch.setattr(
+        currency_refresh_worker.bronze_currency_intraday,
+        "main",
+        lambda: pair_values.append(os.environ.get("CURRENCY_INTRADAY_PAIRS")) or 0,
+    )
+    monkeypatch.setattr(
+        currency_refresh_worker.silver_currency_intraday,
+        "main",
+        lambda: pair_values.append(os.environ.get("CURRENCY_INTRADAY_PAIRS")) or 0,
+    )
+    monkeypatch.setattr(
+        currency_refresh_worker.gold_currency_intraday,
+        "main",
+        lambda: pair_values.append(os.environ.get("CURRENCY_INTRADAY_PAIRS")) or 0,
+    )
+
+    assert currency_refresh_worker.main() == 0
+    assert requests[0][2] == {"domain": "currency"}
+    assert pair_values == ["EURUSD,GBPUSD", "EURUSD,GBPUSD", "EURUSD,GBPUSD"]
+    assert os.environ.get("CURRENCY_INTRADAY_PAIRS") == "USDJPY"
+
+
+def test_intraday_currency_refresh_rejects_non_currency_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {
+                "batch": {
+                    "batchId": "batch-1",
+                    "runId": "run-1",
+                    "watchlistId": "watch-1",
+                    "domain": "market",
+                    "bucketLetter": "A",
+                    "status": "claimed",
+                    "symbols": ["AAPL"],
+                    "symbolCount": 1,
+                },
+                "claimToken": "claim-1",
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(currency_refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(currency_refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert currency_refresh_worker.main() == 1
+    assert requests == [("POST", "/api/internal/intraday-refresh/claim", {"domain": "currency"})]
 
 
 def test_intraday_on_demand_worker_enqueues_enabled_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -474,7 +632,7 @@ def test_intraday_monitor_snapshot_timestamp_issues_fail_symbol_without_observed
     )
     monkeypatch.setattr(worker, "_fetch_snapshot_rows", lambda _symbols: {"AAPL": row})
 
-    statuses, events, refresh_symbols = worker._build_completion_payload(
+    statuses, events, refresh_requests, refresh_symbols = worker._build_completion_payload(
         run=run,
         watchlist=watchlist,
         current_statuses=[current],
@@ -483,6 +641,7 @@ def test_intraday_monitor_snapshot_timestamp_issues_fail_symbol_without_observed
     assert statuses[0].monitorStatus == "failed"
     assert statuses[0].lastSnapshotAt == current.lastSnapshotAt
     assert issue in str(statuses[0].lastError)
+    assert [(request.domain, request.symbols) for request in refresh_requests] == [("market", ["AAPL"])]
     assert refresh_symbols == ["AAPL"]
     assert any(event.eventType == "snapshot_timestamp_invalid" for event in events)
 

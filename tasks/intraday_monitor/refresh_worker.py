@@ -194,7 +194,10 @@ def main() -> int:
                 transport.request_json(
                     "POST",
                     "/api/internal/intraday-refresh/claim",
-                    json_body=IntradayRefreshClaimRequest(executionName=execution_name).model_dump(
+                    json_body=IntradayRefreshClaimRequest(
+                        executionName=execution_name,
+                        domain="market",
+                    ).model_dump(
                         mode="json",
                         exclude_none=True,
                     ),

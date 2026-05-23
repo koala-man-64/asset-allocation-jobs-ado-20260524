@@ -42,9 +42,9 @@ _REQUIRED_QUIVER_RUNTIME = {
     "gold-quiver-data-job": {"triggerType": "manual"},
 }
 _REQUIRED_CURRENCY_INTRADAY_RUNTIME = {
-    "bronze-currency-intraday-job": {
+    "intraday-currency-refresh-job": {
         "triggerType": "schedule",
-        "cronExpression": "*/15 * * * *",
+        "cronExpression": "*/5 * * * 1-5",
         "env": {
             "CURRENCY_INTRADAY_PAIRS": "BTCUSD",
             "CURRENCY_INTRADAY_INTERVALS": "1m,5m,15m",
@@ -53,16 +53,8 @@ _REQUIRED_CURRENCY_INTRADAY_RUNTIME = {
             "CURRENCY_INTRADAY_LIMIT": "50000",
             "CURRENCY_INTRADAY_ADJUSTED": "true",
             "CURRENCY_INTRADAY_PAGINATION": "true",
-            "TRIGGER_NEXT_JOB_NAME": "silver-currency-intraday-job",
         },
     },
-    "silver-currency-intraday-job": {
-        "triggerType": "manual",
-        "env": {
-            "TRIGGER_NEXT_JOB_NAME": "gold-currency-intraday-job",
-        },
-    },
-    "gold-currency-intraday-job": {"triggerType": "manual"},
 }
 
 

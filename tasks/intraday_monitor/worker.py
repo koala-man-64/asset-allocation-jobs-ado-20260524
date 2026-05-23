@@ -18,6 +18,7 @@ from tasks.common.intraday_contracts_compat import (
     IntradayMonitorEvent,
     IntradayMonitorFailRequest,
     IntradayMonitorRunSummary,
+    IntradayRefreshRequest,
     IntradaySymbolStatus,
     IntradayWatchlistDetail,
 )
@@ -245,9 +246,15 @@ def _refresh_due(
         return True
     if not watchlist.autoRefreshEnabled:
         return False
-    if current_status is None or current_status.lastSuccessfulMarketRefreshAt is None:
+    last_successful_refresh = None
+    if current_status is not None:
+        last_successful_refresh = (
+            current_status.lastSuccessfulRefreshAt
+            or current_status.lastSuccessfulMarketRefreshAt
+        )
+    if last_successful_refresh is None:
         return True
-    last_refresh = current_status.lastSuccessfulMarketRefreshAt
+    last_refresh = last_successful_refresh
     if last_refresh.tzinfo is None:
         last_refresh = last_refresh.replace(tzinfo=UTC)
     return last_refresh <= observed_at - timedelta(minutes=watchlist.refreshCooldownMinutes)
@@ -258,11 +265,21 @@ def _build_completion_payload(
     run: IntradayMonitorRunSummary,
     watchlist: IntradayWatchlistDetail,
     current_statuses: list[IntradaySymbolStatus],
-) -> tuple[list[IntradaySymbolStatus], list[IntradayMonitorEvent], list[str]]:
+) -> tuple[list[IntradaySymbolStatus], list[IntradayMonitorEvent], list[IntradayRefreshRequest], list[str]]:
     observed_at = datetime.now(UTC)
-    current_status_by_symbol = {item.symbol: item for item in current_statuses}
+    current_status_by_domain_symbol = {
+        (str(getattr(item, "domain", "market") or "market").strip().lower(), item.symbol): item
+        for item in current_statuses
+    }
+    refresh_domains = [
+        str(domain or "").strip().lower()
+        for domain in getattr(watchlist, "refreshDomains", None) or ["market"]
+    ]
+    refresh_domains = list(dict.fromkeys(domain for domain in refresh_domains if domain))
+    if not refresh_domains:
+        refresh_domains = ["market"]
     fetch_started = time.perf_counter()
-    snapshot_rows = _fetch_snapshot_rows(list(watchlist.symbols))
+    snapshot_rows = _fetch_snapshot_rows(list(watchlist.symbols)) if "market" in refresh_domains else {}
     _log_metric(
         "snapshot_fetch",
         duration_ms=int((time.perf_counter() - fetch_started) * 1000),
@@ -272,24 +289,57 @@ def _build_completion_payload(
 
     symbol_statuses: list[IntradaySymbolStatus] = []
     events: list[IntradayMonitorEvent] = []
-    refresh_symbols: list[str] = []
+    refresh_symbols_by_domain: dict[str, list[str]] = {domain: [] for domain in refresh_domains}
 
     for raw_symbol in watchlist.symbols:
         symbol = _normalize_symbol(raw_symbol)
-        current_status = current_status_by_symbol.get(symbol)
-        queue_refresh = _refresh_due(
-            run=run,
-            watchlist=watchlist,
-            current_status=current_status,
-            observed_at=observed_at,
-        )
-        snapshot_row = snapshot_rows.get(symbol)
-        if snapshot_row is None:
-            if queue_refresh:
-                refresh_symbols.append(symbol)
+        for domain in refresh_domains:
+            if domain == "market":
+                continue
+            current_domain_status = current_status_by_domain_symbol.get((domain, symbol))
+            queue_domain_refresh = _refresh_due(
+                run=run,
+                watchlist=watchlist,
+                current_status=current_domain_status,
+                observed_at=observed_at,
+            )
+            if queue_domain_refresh:
+                refresh_symbols_by_domain.setdefault(domain, []).append(symbol)
             symbol_statuses.append(
                 IntradaySymbolStatus(
                     watchlistId=watchlist.watchlistId,
+                    domain=domain,
+                    symbol=symbol,
+                    monitorStatus="refresh_queued" if queue_domain_refresh else "observed",
+                    lastSuccessfulRefreshAt=(
+                        current_domain_status.lastSuccessfulRefreshAt if current_domain_status is not None else None
+                    ),
+                    lastRunId=run.runId,
+                    lastError=None,
+                )
+            )
+
+        current_status = current_status_by_domain_symbol.get(("market", symbol))
+        queue_refresh = (
+            _refresh_due(
+                run=run,
+                watchlist=watchlist,
+                current_status=current_status,
+                observed_at=observed_at,
+            )
+            if "market" in refresh_domains
+            else False
+        )
+        snapshot_row = snapshot_rows.get(symbol)
+        if "market" not in refresh_domains:
+            continue
+        if snapshot_row is None:
+            if queue_refresh:
+                refresh_symbols_by_domain.setdefault("market", []).append(symbol)
+            symbol_statuses.append(
+                IntradaySymbolStatus(
+                    watchlistId=watchlist.watchlistId,
+                    domain="market",
                     symbol=symbol,
                     monitorStatus="failed",
                     lastSnapshotAt=current_status.lastSnapshotAt if current_status is not None else None,
@@ -317,11 +367,12 @@ def _build_completion_payload(
         timestamp_issue = _snapshot_timestamp_issue(observation.timestamp, observed_at=observed_at)
         if timestamp_issue is not None:
             if queue_refresh:
-                refresh_symbols.append(symbol)
+                refresh_symbols_by_domain.setdefault("market", []).append(symbol)
             message = f"Snapshot timestamp is not usable: {timestamp_issue}."
             symbol_statuses.append(
                 IntradaySymbolStatus(
                     watchlistId=watchlist.watchlistId,
+                    domain="market",
                     symbol=symbol,
                     monitorStatus="failed",
                     lastSnapshotAt=current_status.lastSnapshotAt if current_status is not None else None,
@@ -353,11 +404,12 @@ def _build_completion_payload(
 
         monitor_status = "refresh_queued" if queue_refresh else "observed"
         if queue_refresh:
-            refresh_symbols.append(symbol)
+            refresh_symbols_by_domain.setdefault("market", []).append(symbol)
 
         symbol_statuses.append(
             IntradaySymbolStatus(
                 watchlistId=watchlist.watchlistId,
+                domain="market",
                 symbol=symbol,
                 monitorStatus=monitor_status,
                 lastSnapshotAt=observation.timestamp,
@@ -386,6 +438,15 @@ def _build_completion_payload(
         )
 
     failed_count = sum(1 for item in symbol_statuses if item.monitorStatus == "failed")
+    refresh_requests = [
+        IntradayRefreshRequest(domain=domain, symbols=symbols)
+        for domain, symbols in refresh_symbols_by_domain.items()
+        if symbols
+    ]
+    refresh_symbols = next(
+        (request.symbols for request in refresh_requests if request.domain == "market"),
+        [],
+    )
     events.append(
         IntradayMonitorEvent(
             runId=run.runId,
@@ -396,12 +457,13 @@ def _build_completion_payload(
             details={
                 "observedSymbolCount": len(symbol_statuses) - failed_count,
                 "failedSymbolCount": failed_count,
-                "eligibleRefreshCount": len(refresh_symbols),
+                "eligibleRefreshCount": sum(len(request.symbols) for request in refresh_requests),
                 "forceRefresh": run.forceRefresh,
+                "refreshDomains": refresh_domains,
             },
         )
     )
-    return symbol_statuses, events, refresh_symbols
+    return symbol_statuses, events, refresh_requests, refresh_symbols
 
 
 def preflight_dependencies() -> None:
@@ -499,7 +561,7 @@ def main() -> int:
 
         try:
             build_started = time.perf_counter()
-            symbol_statuses, events, refresh_symbols = _build_completion_payload(
+            symbol_statuses, events, refresh_requests, refresh_symbols = _build_completion_payload(
                 run=run,
                 watchlist=watchlist,
                 current_statuses=list(claim.currentSymbolStatuses),
@@ -508,6 +570,7 @@ def main() -> int:
                 claimToken=claim_token,
                 symbolStatuses=symbol_statuses,
                 events=events,
+                refreshRequests=refresh_requests,
                 refreshSymbols=refresh_symbols,
             )
             complete_body = complete_payload.model_dump(mode="json", exclude_none=True)
@@ -517,7 +580,7 @@ def main() -> int:
                 status="ok",
                 duration_ms=int((time.perf_counter() - build_started) * 1000),
                 observed_symbol_count=len(symbol_statuses),
-                refresh_symbol_count=len(refresh_symbols),
+                refresh_symbol_count=sum(len(request.symbols) for request in refresh_requests),
                 payload_bytes=payload_bytes,
             )
         except Exception as exc:

@@ -46,6 +46,7 @@ API_BOOTSTRAP_JOB_MANIFESTS = (
     "job_intraday_monitor.yaml",
     "job_intraday_on_demand_refresh.yaml",
     "job_intraday_market_refresh.yaml",
+    "job_intraday_currency_refresh.yaml",
     "job_platinum_rankings.yaml",
     "job_symbol_cleanup.yaml",
 )
@@ -57,9 +58,7 @@ MARKET_PIPELINE_JOB_MANIFESTS = (
 )
 
 CURRENCY_INTRADAY_PIPELINE_JOB_MANIFESTS = (
-    "job_bronze_currency_intraday.yaml",
-    "job_silver_currency_intraday.yaml",
-    "job_gold_currency_intraday.yaml",
+    "job_intraday_currency_refresh.yaml",
 )
 
 QUIVER_PIPELINE_JOB_MANIFESTS = (
@@ -73,7 +72,6 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_backtests_reconcile.yaml": "backtests-reconcile-job",
     "job_bronze_earnings_data.yaml": "bronze-earnings-job",
     "job_bronze_economic_catalyst_data.yaml": "bronze-economic-catalyst-job",
-    "job_bronze_currency_intraday.yaml": "bronze-currency-intraday-job",
     "job_bronze_finance_data.yaml": "bronze-finance-job",
     "job_bronze_market_data.yaml": "bronze-market-job",
     "job_bronze_price_target_data.yaml": "bronze-price-target-job",
@@ -81,20 +79,19 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_failed_job_recovery.yaml": "failed-job-recovery-job",
     "job_gold_earnings_data.yaml": "gold-earnings-job",
     "job_gold_economic_catalyst_data.yaml": "gold-economic-catalyst-job",
-    "job_gold_currency_intraday.yaml": "gold-currency-intraday-job",
     "job_gold_finance_data.yaml": "gold-finance-job",
     "job_gold_market_data.yaml": "gold-market-job",
     "job_gold_price_target_data.yaml": "gold-price-target-job",
     "job_gold_quiver_data.yaml": "gold-quiver-data-job",
     "job_gold_regime_data.yaml": "gold-regime-job",
     "job_intraday_market_refresh.yaml": "intraday-market-refresh-job",
+    "job_intraday_currency_refresh.yaml": "intraday-currency-refresh-job",
     "job_intraday_monitor.yaml": "intraday-monitor-job",
     "job_intraday_on_demand_refresh.yaml": "intraday-on-demand-refresh-job",
     "job_platinum_rankings.yaml": "platinum-rankings-job",
     "job_results_reconcile.yaml": "results-reconcile-job",
     "job_silver_earnings_data.yaml": "silver-earnings-job",
     "job_silver_economic_catalyst_data.yaml": "silver-economic-catalyst-job",
-    "job_silver_currency_intraday.yaml": "silver-currency-intraday-job",
     "job_silver_finance_data.yaml": "silver-finance-job",
     "job_silver_market_data.yaml": "silver-market-job",
     "job_silver_price_target_data.yaml": "silver-price-target-job",
@@ -350,7 +347,11 @@ def test_quiver_job_manifests_define_control_plane_env_vars() -> None:
 
 def test_intraday_job_manifests_run_on_expected_weekday_cadence() -> None:
     deploy_dir = repo_root() / "deploy"
-    five_minute_manifests = ("job_intraday_monitor.yaml", "job_intraday_market_refresh.yaml")
+    five_minute_manifests = (
+        "job_intraday_monitor.yaml",
+        "job_intraday_market_refresh.yaml",
+        "job_intraday_currency_refresh.yaml",
+    )
     for manifest_name in five_minute_manifests:
         text = (deploy_dir / manifest_name).read_text(encoding="utf-8")
         assert "triggerType: Schedule" in text, manifest_name
@@ -529,29 +530,18 @@ def test_quiver_job_manifests_keep_expected_trigger_types_and_chaining() -> None
     assert "TRIGGER_NEXT_JOB_NAME" not in gold_text
 
 
-def test_currency_intraday_manifests_keep_expected_trigger_types_and_chaining() -> None:
+def test_currency_intraday_manifest_is_queue_driven_without_downstream_trigger() -> None:
     deploy_dir = repo_root() / "deploy"
 
-    bronze_text = (deploy_dir / "job_bronze_currency_intraday.yaml").read_text(encoding="utf-8")
-    assert "triggerType: Schedule" in bronze_text
-    assert 'cronExpression: "*/15 * * * *"' in bronze_text
-    assert "name: TRIGGER_NEXT_JOB_NAME" in bronze_text
-    assert "value: ${SILVER_CURRENCY_INTRADAY_JOB}" in bronze_text
-    assert "name: CURRENCY_INTRADAY_PAIRS" in bronze_text
-    assert "value: ${CURRENCY_INTRADAY_PAIRS}" in bronze_text
-    assert "name: CURRENCY_INTRADAY_PAGINATION" in bronze_text
-    assert "value: ${CURRENCY_INTRADAY_PAGINATION}" in bronze_text
-
-    silver_text = (deploy_dir / "job_silver_currency_intraday.yaml").read_text(encoding="utf-8")
-    assert "triggerType: Manual" in silver_text
-    assert "manualTriggerConfig:" in silver_text
-    assert "name: TRIGGER_NEXT_JOB_NAME" in silver_text
-    assert "value: ${GOLD_CURRENCY_INTRADAY_JOB}" in silver_text
-
-    gold_text = (deploy_dir / "job_gold_currency_intraday.yaml").read_text(encoding="utf-8")
-    assert "triggerType: Manual" in gold_text
-    assert "manualTriggerConfig:" in gold_text
-    assert "TRIGGER_NEXT_JOB_NAME" not in gold_text
+    text = (deploy_dir / "job_intraday_currency_refresh.yaml").read_text(encoding="utf-8")
+    assert "triggerType: Schedule" in text
+    assert 'cronExpression: "*/5 * * * 1-5"' in text
+    assert 'command: ["python", "-m", "tasks.currency.intraday.refresh_worker"]' in text
+    assert "TRIGGER_NEXT_JOB_NAME" not in text
+    assert "name: CURRENCY_INTRADAY_PAIRS" in text
+    assert "value: ${CURRENCY_INTRADAY_PAIRS}" in text
+    assert "name: CURRENCY_INTRADAY_PAGINATION" in text
+    assert "value: ${CURRENCY_INTRADAY_PAGINATION}" in text
 
 
 def test_quiver_bronze_manifests_define_mode_and_runtime_envs() -> None:

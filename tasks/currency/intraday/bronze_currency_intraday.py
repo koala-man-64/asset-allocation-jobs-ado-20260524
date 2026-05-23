@@ -16,9 +16,9 @@ except Exception:  # pragma: no cover - local package pins can lag during cross-
 
 from tasks.common.job_status import resolve_provider_gated_job_run_status
 from tasks.common.watermarks import load_watermarks, save_last_success, save_watermarks
-from tasks.currency_intraday import constants
-from tasks.currency_intraday.config import CurrencyIntradayConfig
-from tasks.currency_intraday.storage import computed_at_iso, write_domain_artifact
+from tasks.currency.intraday import constants
+from tasks.currency.intraday.config import CurrencyIntradayConfig
+from tasks.currency.intraday.storage import computed_at_iso, write_domain_artifact
 
 _WATERMARK_KEY = "currency_intraday_bronze"
 

@@ -76,10 +76,10 @@ def test_quiver_runtime_invariants_accept_expected_chain() -> None:
 
 def test_currency_intraday_runtime_invariants_accept_expected_chain() -> None:
     rendered_jobs = {
-        "bronze-currency-intraday-job": _job(
-            "bronze-currency-intraday-job",
+        "intraday-currency-refresh-job": _job(
+            "intraday-currency-refresh-job",
             trigger_type="Schedule",
-            cron="*/15 * * * *",
+            cron="*/5 * * * 1-5",
             env={
                 "CURRENCY_INTRADAY_PAIRS": "BTCUSD",
                 "CURRENCY_INTRADAY_INTERVALS": "1m,5m,15m",
@@ -88,14 +88,8 @@ def test_currency_intraday_runtime_invariants_accept_expected_chain() -> None:
                 "CURRENCY_INTRADAY_LIMIT": "50000",
                 "CURRENCY_INTRADAY_ADJUSTED": "true",
                 "CURRENCY_INTRADAY_PAGINATION": "true",
-                "TRIGGER_NEXT_JOB_NAME": "silver-currency-intraday-job",
             },
         ),
-        "silver-currency-intraday-job": _job(
-            "silver-currency-intraday-job",
-            env={"TRIGGER_NEXT_JOB_NAME": "gold-currency-intraday-job"},
-        ),
-        "gold-currency-intraday-job": _job("gold-currency-intraday-job"),
     }
 
     assert _manifest_runtime_invariant_errors(rendered_jobs) == []

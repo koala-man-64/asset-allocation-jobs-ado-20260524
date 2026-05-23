@@ -5,15 +5,18 @@ from typing import Final
 
 from asset_allocation_contracts.paths import DataPaths, bucket_letter
 
-DOMAIN_SLUG: Final[str] = "currency-intraday"
-BRONZE_DOMAIN_SLUG: Final[str] = DOMAIN_SLUG
-SILVER_DOMAIN_SLUG: Final[str] = DOMAIN_SLUG
-GOLD_DOMAIN_SLUG: Final[str] = DOMAIN_SLUG
-BRONZE_ROOT_PREFIX: Final[str] = f"{DOMAIN_SLUG}/runs"
+DOMAIN_SLUG: Final[str] = "currency"
+INTRADAY_SLUG: Final[str] = "intraday"
+STORAGE_PREFIX: Final[str] = f"{DOMAIN_SLUG}/{INTRADAY_SLUG}"
+BRONZE_DOMAIN_SLUG: Final[str] = STORAGE_PREFIX
+SILVER_DOMAIN_SLUG: Final[str] = STORAGE_PREFIX
+GOLD_DOMAIN_SLUG: Final[str] = STORAGE_PREFIX
+BRONZE_ROOT_PREFIX: Final[str] = f"{STORAGE_PREFIX}/runs"
 
-BRONZE_JOB_NAME: Final[str] = "bronze-currency-intraday-job"
-SILVER_JOB_NAME: Final[str] = "silver-currency-intraday-job"
-GOLD_JOB_NAME: Final[str] = "gold-currency-intraday-job"
+REFRESH_JOB_NAME: Final[str] = "intraday-currency-refresh-job"
+BRONZE_JOB_NAME: Final[str] = REFRESH_JOB_NAME
+SILVER_JOB_NAME: Final[str] = REFRESH_JOB_NAME
+GOLD_JOB_NAME: Final[str] = REFRESH_JOB_NAME
 
 SUPPORTED_INTERVALS: Final[tuple[str, ...]] = ("1m", "5m", "15m")
 DEFAULT_PAIRS: Final[tuple[str, ...]] = ("BTCUSD",)
@@ -67,7 +70,7 @@ def bronze_manifest_path(run_id: str) -> str:
 
 
 def domain_slug_for_layer(layer: str) -> str:
-    return DOMAIN_SLUG
+    return STORAGE_PREFIX
 
 
 def domain_artifact_path_for_layer(layer: str) -> str:
@@ -78,15 +81,15 @@ def silver_table_path(interval: str, bucket: str) -> str:
     helper = getattr(DataPaths, "get_silver_currency_intraday_bucket_path", None)
     if callable(helper):
         return helper(normalize_interval(interval), bucket)
-    return f"{DOMAIN_SLUG}/{normalize_interval(interval)}/buckets/{str(bucket).strip().upper()}"
+    return f"{STORAGE_PREFIX}/{normalize_interval(interval)}/buckets/{str(bucket).strip().upper()}"
 
 
 def gold_feature_table_path(interval: str, bucket: str) -> str:
     helper = getattr(DataPaths, "get_gold_currency_intraday_features_bucket_path", None)
     if callable(helper):
         return helper(normalize_interval(interval), bucket)
-    return f"{DOMAIN_SLUG}/features/{normalize_interval(interval)}/buckets/{str(bucket).strip().upper()}"
+    return f"{STORAGE_PREFIX}/features/{normalize_interval(interval)}/buckets/{str(bucket).strip().upper()}"
 
 
 def configured_domain_slug() -> str:
-    return str(os.environ.get("AZURE_FOLDER_CURRENCY_INTRADAY") or DOMAIN_SLUG).strip() or DOMAIN_SLUG
+    return str(os.environ.get("AZURE_FOLDER_CURRENCY_INTRADAY") or STORAGE_PREFIX).strip() or STORAGE_PREFIX

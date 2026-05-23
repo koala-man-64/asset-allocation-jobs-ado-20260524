@@ -4,11 +4,11 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from tasks.currency_intraday import constants
-from tasks.currency_intraday.bronze_currency_intraday import resolve_fetch_window
-from tasks.currency_intraday.config import CurrencyIntradayConfig
-from tasks.currency_intraday.gold_currency_intraday import build_feature_frame
-from tasks.currency_intraday.silver_currency_intraday import normalize_bronze_batch
+from tasks.currency.intraday import constants
+from tasks.currency.intraday.bronze_currency_intraday import resolve_fetch_window
+from tasks.currency.intraday.config import CurrencyIntradayConfig
+from tasks.currency.intraday.gold_currency_intraday import build_feature_frame
+from tasks.currency.intraday.silver_currency_intraday import normalize_bronze_batch
 
 
 def _config(**overrides) -> CurrencyIntradayConfig:
@@ -32,10 +32,10 @@ def _config(**overrides) -> CurrencyIntradayConfig:
 
 
 def test_currency_intraday_constants_use_unified_domain_paths() -> None:
-    assert constants.DOMAIN_SLUG == "currency-intraday"
-    assert constants.bronze_raw_path("run-1", "BTC", "1m") == "currency-intraday/runs/run-1/raw/BTCUSD/1m/buckets/B.json"
-    assert constants.silver_table_path("5m", "b") == "currency-intraday/5m/buckets/B"
-    assert constants.gold_feature_table_path("15m", "b") == "currency-intraday/features/15m/buckets/B"
+    assert constants.DOMAIN_SLUG == "currency"
+    assert constants.bronze_raw_path("run-1", "BTC", "1m") == "currency/intraday/runs/run-1/raw/BTCUSD/1m/buckets/B.json"
+    assert constants.silver_table_path("5m", "b") == "currency/intraday/5m/buckets/B"
+    assert constants.gold_feature_table_path("15m", "b") == "currency/intraday/features/15m/buckets/B"
 
 
 def test_bronze_fetch_window_uses_bootstrap_then_overlap_watermark() -> None:
@@ -60,7 +60,7 @@ def test_bronze_fetch_window_uses_bootstrap_then_overlap_watermark() -> None:
 def test_silver_normalizes_currency_bar_payload_and_deduplicates() -> None:
     frame = normalize_bronze_batch(
         {
-            "__source_blob_name": "currency-intraday/runs/run-1/raw/BTCUSD/1m/buckets/B.json",
+            "__source_blob_name": "currency/intraday/runs/run-1/raw/BTCUSD/1m/buckets/B.json",
             "symbol": "BTCUSD",
             "baseCurrency": "BTC",
             "quoteCurrency": "USD",

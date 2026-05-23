@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from tasks.currency_intraday import constants
+from tasks.currency.intraday import constants
 
 
 def _strip(value: object) -> str:

@@ -10,9 +10,9 @@ import psycopg
 from asset_allocation_runtime_common.market_data import core as mdc
 
 from tasks.common.watermarks import save_last_success
-from tasks.currency_intraday import constants
-from tasks.currency_intraday.config import CurrencyIntradayConfig
-from tasks.currency_intraday.storage import (
+from tasks.currency.intraday import constants
+from tasks.currency.intraday.config import CurrencyIntradayConfig
+from tasks.currency.intraday.storage import (
     computed_at_iso,
     load_parquet_snapshot,
     write_domain_artifact,
@@ -197,7 +197,7 @@ def _validate_postgres_target(dsn: str) -> None:
             record = cur.fetchone()
             if not record or record[0] is None:
                 raise RuntimeError(
-                    "Gold Postgres sync schema drift for domain=currency-intraday "
+                    "Gold Postgres sync schema drift for domain=currency/intraday "
                     f"table={_POSTGRES_TABLE}: target table does not exist. "
                     "Run jobs Postgres migration 0049_currency_intraday_features.sql."
                 )
@@ -264,7 +264,7 @@ def main() -> int:
                 result = sync_postgres_features(dsn=config.postgres_dsn, frame=bucket_frame)
                 postgres_sync_results[f"{interval}:{bucket}"] = result
                 mdc.write_line(
-                    "postgres_gold_sync_status phase=postgres_sync domain=currency-intraday "
+                    "postgres_gold_sync_status phase=postgres_sync domain=currency/intraday "
                     f"interval={interval} bucket={bucket} status={result['status']} rows_out={result['rowCount']}"
                 )
 

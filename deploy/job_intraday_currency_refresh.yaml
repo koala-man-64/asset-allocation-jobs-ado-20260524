@@ -1,15 +1,15 @@
 location: East US
-name: gold-currency-intraday-job
+name: intraday-currency-refresh-job
 type: Microsoft.App/jobs
 tags:
   owner: ${RESOURCE_TAG_OWNER}
   cost-center: ${RESOURCE_TAG_COST_CENTER}
   workload: ${RESOURCE_TAG_WORKLOAD}
   environment: ${RESOURCE_TAG_ENVIRONMENT}
-  job-category: data-pipeline
-  job-key: currency-intraday
-  job-role: publish
-  trigger-owner: pipeline-chain
+  job-category: operational-support
+  job-key: intraday-currency-refresh
+  job-role: refresh
+  trigger-owner: schedule
 identity:
   type: UserAssigned
   userAssignedIdentities:
@@ -17,8 +17,9 @@ identity:
     "${JOB_RUNTIME_IDENTITY_RESOURCE_ID}": {}
 properties:
   configuration:
-    triggerType: Manual
-    manualTriggerConfig:
+    triggerType: Schedule
+    scheduleTriggerConfig:
+      cronExpression: "*/5 * * * 1-5"
       parallelism: 1
       replicaCompletionCount: 1
     replicaRetryLimit: 3
@@ -71,15 +72,27 @@ properties:
         value: ${ASSET_ALLOCATION_API_BASE_URL}
       - name: ASSET_ALLOCATION_API_SCOPE
         value: ${ASSET_ALLOCATION_API_SCOPE}
+      - name: ASSET_ALLOCATION_API_TIMEOUT_SECONDS
+        value: "120"
       - name: CURRENCY_INTRADAY_PAIRS
         value: ${CURRENCY_INTRADAY_PAIRS}
       - name: CURRENCY_INTRADAY_INTERVALS
         value: ${CURRENCY_INTRADAY_INTERVALS}
+      - name: CURRENCY_INTRADAY_OVERLAP_MINUTES
+        value: ${CURRENCY_INTRADAY_OVERLAP_MINUTES}
+      - name: CURRENCY_INTRADAY_BOOTSTRAP_LOOKBACK_DAYS
+        value: ${CURRENCY_INTRADAY_BOOTSTRAP_LOOKBACK_DAYS}
+      - name: CURRENCY_INTRADAY_LIMIT
+        value: ${CURRENCY_INTRADAY_LIMIT}
+      - name: CURRENCY_INTRADAY_ADJUSTED
+        value: ${CURRENCY_INTRADAY_ADJUSTED}
+      - name: CURRENCY_INTRADAY_PAGINATION
+        value: ${CURRENCY_INTRADAY_PAGINATION}
       image: ${JOB_IMAGE}
       imageType: ContainerImage
-      name: gold-currency-intraday-job
-      command: ["python", "-m", "tasks.currency_intraday.gold_currency_intraday"]
+      name: intraday-currency-refresh-job
+      command: ["python", "-m", "tasks.currency.intraday.refresh_worker"]
       resources:
-        cpu: 4.0
-        memory: 8Gi
+        cpu: 2.0
+        memory: 4Gi
   workloadProfileName: Consumption

@@ -19,9 +19,9 @@ from tasks.common.watermarks import (
     save_watermarks,
     should_process_blob_since_last_success,
 )
-from tasks.currency_intraday import constants
-from tasks.currency_intraday.config import CurrencyIntradayConfig
-from tasks.currency_intraday.storage import (
+from tasks.currency.intraday import constants
+from tasks.currency.intraday.config import CurrencyIntradayConfig
+from tasks.currency.intraday.storage import (
     computed_at_iso,
     load_blob_infos,
     load_parquet_snapshot,
