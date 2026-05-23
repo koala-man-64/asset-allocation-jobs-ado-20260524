@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from tasks.currency.intraday import constants
 
+_DEFAULT_BACKFILL_START_DATE = "2024-01-01"
+
 
 def _strip(value: object) -> str:
     return str(value or "").strip()
@@ -62,6 +64,7 @@ class CurrencyIntradayConfig:
     pagination: bool
     overlap_minutes: int
     bootstrap_lookback_days: int
+    backfill_start_date: str | None
     backfill_from: str | None
     backfill_to: str | None
     postgres_dsn: str | None
@@ -93,6 +96,9 @@ class CurrencyIntradayConfig:
             pagination=_env_bool("CURRENCY_INTRADAY_PAGINATION", True),
             overlap_minutes=_env_positive_int("CURRENCY_INTRADAY_OVERLAP_MINUTES", 180),
             bootstrap_lookback_days=_env_positive_int("CURRENCY_INTRADAY_BOOTSTRAP_LOOKBACK_DAYS", 30),
+            backfill_start_date=(
+                _env_text("CURRENCY_INTRADAY_BACKFILL_START_DATE", _DEFAULT_BACKFILL_START_DATE) or None
+            ),
             backfill_from=_env_text("CURRENCY_INTRADAY_BACKFILL_FROM") or None,
             backfill_to=_env_text("CURRENCY_INTRADAY_BACKFILL_TO") or None,
             postgres_dsn=_env_text("POSTGRES_DSN") or None,

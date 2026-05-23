@@ -75,7 +75,11 @@ def resolve_fetch_window(
     current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if config.backfill_from:
         start = _parse_utc(config.backfill_from, field_name="CURRENCY_INTRADAY_BACKFILL_FROM")
-        end = _parse_utc(config.backfill_to, field_name="CURRENCY_INTRADAY_BACKFILL_TO") if config.backfill_to else current
+        end = (
+            _parse_utc(config.backfill_to, field_name="CURRENCY_INTRADAY_BACKFILL_TO")
+            if config.backfill_to
+            else current
+        )
         if start > end:
             raise ValueError("CURRENCY_INTRADAY_BACKFILL_FROM must be <= CURRENCY_INTRADAY_BACKFILL_TO.")
         return FetchWindow(from_timestamp=start, to_timestamp=end, source="backfill")
@@ -89,6 +93,12 @@ def resolve_fetch_window(
             if start > current:
                 start = current - timedelta(minutes=config.overlap_minutes)
             return FetchWindow(from_timestamp=start, to_timestamp=current, source="watermark")
+
+    if config.backfill_start_date:
+        start = _parse_utc(config.backfill_start_date, field_name="CURRENCY_INTRADAY_BACKFILL_START_DATE")
+        if start > current:
+            raise ValueError("CURRENCY_INTRADAY_BACKFILL_START_DATE must be <= the current runtime timestamp.")
+        return FetchWindow(from_timestamp=start, to_timestamp=current, source="backfill_start_date")
 
     start = current - timedelta(days=config.bootstrap_lookback_days)
     return FetchWindow(from_timestamp=start, to_timestamp=current, source="bootstrap")

@@ -85,6 +85,7 @@ CURRENCY_INTRADAY_PAIRS,deploy_var,variable,deploy_config,true,Comma-separated c
 CURRENCY_INTRADAY_INTERVALS,deploy_var,variable,deploy_config,true,Comma-separated currency intraday intervals. Supported values are 1m, 5m, and 15m.
 CURRENCY_INTRADAY_OVERLAP_MINUTES,deploy_var,variable,deploy_config,true,Overlap subtracted from the last provider timestamp when building currency intraday scheduled windows.
 CURRENCY_INTRADAY_BOOTSTRAP_LOOKBACK_DAYS,deploy_var,variable,deploy_config,true,Initial lookback in days for currency intraday Bronze when no prior watermark exists.
+CURRENCY_INTRADAY_BACKFILL_START_DATE,deploy_var,variable,deploy_config,true,Default UTC start date for currency intraday first historical/bootstrap fetches when no prior watermark exists.
 CURRENCY_INTRADAY_LIMIT,deploy_var,variable,deploy_config,true,Maximum Massive aggregate rows requested per currency intraday provider call.
 CURRENCY_INTRADAY_ADJUSTED,deploy_var,variable,deploy_config,true,Whether currency intraday provider requests should ask for adjusted bars.
 CURRENCY_INTRADAY_PAGINATION,deploy_var,variable,deploy_config,true,Whether currency intraday provider requests should follow Massive pagination.

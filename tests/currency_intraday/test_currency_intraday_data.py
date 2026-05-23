@@ -23,6 +23,7 @@ def _config(**overrides) -> CurrencyIntradayConfig:
         "pagination": True,
         "overlap_minutes": 180,
         "bootstrap_lookback_days": 30,
+        "backfill_start_date": "2024-01-01",
         "backfill_from": None,
         "backfill_to": None,
         "postgres_dsn": None,
@@ -43,8 +44,8 @@ def test_bronze_fetch_window_uses_bootstrap_then_overlap_watermark() -> None:
     config = _config()
 
     bootstrap = resolve_fetch_window(config, pair="BTCUSD", interval="1m", watermarks={}, now=now)
-    assert bootstrap.source == "bootstrap"
-    assert bootstrap.from_timestamp == datetime(2026, 4, 21, 12, 0, tzinfo=timezone.utc)
+    assert bootstrap.source == "backfill_start_date"
+    assert bootstrap.from_timestamp == datetime(2024, 1, 1, tzinfo=timezone.utc)
 
     watermark = resolve_fetch_window(
         config,
@@ -55,6 +56,27 @@ def test_bronze_fetch_window_uses_bootstrap_then_overlap_watermark() -> None:
     )
     assert watermark.source == "watermark"
     assert watermark.from_timestamp == datetime(2026, 5, 21, 8, 30, tzinfo=timezone.utc)
+
+
+def test_bronze_fetch_window_falls_back_to_lookback_when_no_backfill_start_date() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    config = _config(backfill_start_date=None)
+
+    bootstrap = resolve_fetch_window(config, pair="BTCUSD", interval="1m", watermarks={}, now=now)
+
+    assert bootstrap.source == "bootstrap"
+    assert bootstrap.from_timestamp == datetime(2026, 4, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def test_bronze_fetch_window_prefers_explicit_backfill_range() -> None:
+    now = datetime(2026, 5, 21, 12, 0, tzinfo=timezone.utc)
+    config = _config(backfill_from="2025-01-01", backfill_to="2025-01-02")
+
+    backfill = resolve_fetch_window(config, pair="BTCUSD", interval="1m", watermarks={}, now=now)
+
+    assert backfill.source == "backfill"
+    assert backfill.from_timestamp == datetime(2025, 1, 1, tzinfo=timezone.utc)
+    assert backfill.to_timestamp == datetime(2025, 1, 2, tzinfo=timezone.utc)
 
 
 def test_silver_normalizes_currency_bar_payload_and_deduplicates() -> None:

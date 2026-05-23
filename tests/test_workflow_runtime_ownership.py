@@ -540,6 +540,8 @@ def test_currency_intraday_manifest_is_queue_driven_without_downstream_trigger()
     assert "TRIGGER_NEXT_JOB_NAME" not in text
     assert "name: CURRENCY_INTRADAY_PAIRS" in text
     assert "value: ${CURRENCY_INTRADAY_PAIRS}" in text
+    assert "name: CURRENCY_INTRADAY_BACKFILL_START_DATE" in text
+    assert "value: ${CURRENCY_INTRADAY_BACKFILL_START_DATE}" in text
     assert "name: CURRENCY_INTRADAY_PAGINATION" in text
     assert "value: ${CURRENCY_INTRADAY_PAGINATION}" in text
 
