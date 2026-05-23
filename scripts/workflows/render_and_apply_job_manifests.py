@@ -28,6 +28,9 @@ DEFAULT_REPOSITORY_TAGS = {
 PROVENANCE_TAG_ENV = {
     "aa_source_sha": ("RELEASE_SOURCE_SHA", "BUILD_SOURCEVERSION"),
     "aa_image_digest": ("IMAGE_DIGEST", "JOB_IMAGE"),
+    "aa_contracts_version": ("CONTRACTS_VERSION",),
+    "aa_runtime_common_version": ("RUNTIME_COMMON_VERSION",),
+    "aa_package_version": ("JOBS_VERSION", "PACKAGE_VERSION"),
     "aa_release_pipeline": (
         "RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME",
         "RELEASE_PIPELINE_NAME",

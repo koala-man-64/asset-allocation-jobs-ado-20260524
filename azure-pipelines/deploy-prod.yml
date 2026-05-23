@@ -121,8 +121,21 @@ stages:
                     digest = str(manifest.get("image_digest") or "")
                     if "@sha256:" not in digest:
                         raise SystemExit(f"release-manifest.json image_digest is not immutable: {digest!r}")
+                    version_matrix = manifest.get("version_matrix") or {}
+                    contracts_version = str(version_matrix.get("contracts") or "")
+                    runtime_common_version = str(version_matrix.get("runtime_common") or "")
+                    jobs_version = str(manifest.get("package_version") or version_matrix.get("jobs") or "")
+                    if not contracts_version:
+                        raise SystemExit("release-manifest.json is missing version_matrix.contracts.")
+                    if not runtime_common_version:
+                        raise SystemExit("release-manifest.json is missing version_matrix.runtime_common.")
+                    if not jobs_version:
+                        raise SystemExit("release-manifest.json is missing package_version.")
                     print(f"##vso[task.setvariable variable=IMAGE_DIGEST]{digest}")
                     print(f"##vso[task.setvariable variable=RELEASE_SOURCE_SHA]{manifest['source_sha']}")
+                    print(f"##vso[task.setvariable variable=CONTRACTS_VERSION]{contracts_version}")
+                    print(f"##vso[task.setvariable variable=RUNTIME_COMMON_VERSION]{runtime_common_version}")
+                    print(f"##vso[task.setvariable variable=JOBS_VERSION]{jobs_version}")
                     print("##vso[task.setvariable variable=DEPLOY_SOURCE]jobs-release")
                     PY
                   displayName: Resolve rollout image
@@ -155,6 +168,9 @@ stages:
                       rendered_manifests_dir="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/job-rendered-manifests"
                       mkdir -p "${rendered_manifests_dir}"
                       export JOB_IMAGE="${IMAGE_DIGEST}"
+                      export CONTRACTS_VERSION="${CONTRACTS_VERSION}"
+                      export RUNTIME_COMMON_VERSION="${RUNTIME_COMMON_VERSION}"
+                      export JOBS_VERSION="${JOBS_VERSION}"
                       export RELEASE_PIPELINE_NAME="${RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME:-asset-allocation-jobs-release}"
                       export RELEASE_RUN_ID="${RESOURCES_PIPELINE_JOBSRELEASE_RUNID:-}"
                       export RELEASE_RUN_NUMBER="${RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME:-}"
@@ -199,6 +215,9 @@ stages:
                     payload = {
                         "image_digest": os.environ["IMAGE_DIGEST"],
                         "release_source_sha": os.environ["RELEASE_SOURCE_SHA"],
+                        "contracts_version": os.environ["CONTRACTS_VERSION"],
+                        "runtime_common_version": os.environ["RUNTIME_COMMON_VERSION"],
+                        "package_version": os.environ["JOBS_VERSION"],
                         "release_pipeline": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME") or "asset-allocation-jobs-release",
                         "release_run_id": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_RUNID") or "",
                         "release_run_number": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME") or "",

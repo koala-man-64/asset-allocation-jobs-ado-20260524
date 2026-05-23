@@ -1113,6 +1113,9 @@ def test_render_and_apply_manifests_stamps_job_provenance_tags(monkeypatch: pyte
             "JOB_IMAGE": "registry/image@sha256:1234",
             "IMAGE_DIGEST": "registry/image@sha256:1234",
             "RELEASE_SOURCE_SHA": "420db20a1b1a5a3d70f26c8c23e2fa82a283ca82",
+            "CONTRACTS_VERSION": "3.49.0",
+            "RUNTIME_COMMON_VERSION": "2.14.0",
+            "JOBS_VERSION": "0.3.0",
             "RESOURCES_PIPELINE_JOBSRELEASE_RUNID": "1501",
             "RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME": "jobs-release-20260514.1",
             "BUILD_DEFINITIONNAME": "asset-allocation-jobs-deploy-prod",
@@ -1127,6 +1130,9 @@ def test_render_and_apply_manifests_stamps_job_provenance_tags(monkeypatch: pyte
     assert "Merge" in tag_command
     assert "aa_repo=asset-allocation-jobs" in tag_command
     assert "aa_source_sha=420db20a1b1a5a3d70f26c8c23e2fa82a283ca82" in tag_command
+    assert "aa_contracts_version=3.49.0" in tag_command
+    assert "aa_runtime_common_version=2.14.0" in tag_command
+    assert "aa_package_version=0.3.0" in tag_command
     assert "aa_release_run_id=1501" in tag_command
     assert "aa_deploy_run_id=1502" in tag_command
 
@@ -1722,6 +1728,9 @@ def test_deploy_prod_workflow_resolves_release_manifest_digest() -> None:
     assert "release-manifest.json" in workflow_text
     assert 'if "@sha256:" not in digest:' in workflow_text
     assert "##vso[task.setvariable variable=IMAGE_DIGEST]" in workflow_text
+    assert "##vso[task.setvariable variable=CONTRACTS_VERSION]" in workflow_text
+    assert "##vso[task.setvariable variable=RUNTIME_COMMON_VERSION]" in workflow_text
+    assert "##vso[task.setvariable variable=JOBS_VERSION]" in workflow_text
 
 
 def test_deploy_prod_workflow_resolves_container_apps_environment_from_azure() -> None:
@@ -1786,12 +1795,18 @@ def test_deploy_prod_workflow_uploads_only_redacted_manifests() -> None:
 def test_deploy_prod_workflow_exports_provenance_for_job_resource_tags() -> None:
     workflow_text = (repo_root() / "azure-pipelines" / "deploy-prod.yml").read_text(encoding="utf-8")
 
+    assert 'export CONTRACTS_VERSION="${CONTRACTS_VERSION}"' in workflow_text
+    assert 'export RUNTIME_COMMON_VERSION="${RUNTIME_COMMON_VERSION}"' in workflow_text
+    assert 'export JOBS_VERSION="${JOBS_VERSION}"' in workflow_text
     assert (
         'export RELEASE_PIPELINE_NAME="${RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME:-asset-allocation-jobs-release}"'
         in workflow_text
     )
     assert 'export RELEASE_RUN_ID="${RESOURCES_PIPELINE_JOBSRELEASE_RUNID:-}"' in workflow_text
     assert 'export RELEASE_RUN_NUMBER="${RESOURCES_PIPELINE_JOBSRELEASE_RUNNAME:-}"' in workflow_text
+    assert '"contracts_version": os.environ["CONTRACTS_VERSION"]' in workflow_text
+    assert '"runtime_common_version": os.environ["RUNTIME_COMMON_VERSION"]' in workflow_text
+    assert '"package_version": os.environ["JOBS_VERSION"]' in workflow_text
     assert '"release_pipeline": os.environ.get("RESOURCES_PIPELINE_JOBSRELEASE_DEFINITIONNAME")' in workflow_text
     assert (
         '"deploy_pipeline": os.environ.get("BUILD_DEFINITIONNAME") or "asset-allocation-jobs-deploy-prod"'
