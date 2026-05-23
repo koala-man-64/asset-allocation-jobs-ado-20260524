@@ -1,29 +1,21 @@
 from __future__ import annotations
 
 import logging
-import json
 import os
 import time
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from typing import Callable
 
 from asset_allocation_runtime_common.control_plane_transport import ControlPlaneTransport
 from asset_allocation_runtime_common.shared_core import config as runtime_config
 
+from tasks.common.intraday_refresh_worker import IntradayRefreshWorkerConfig, run_intraday_refresh_worker
 from tasks.common.intraday_runtime import market_layer_lock, require_intraday_lock_prerequisites
-from tasks.common.intraday_contracts_compat import (
-    IntradayRefreshClaimRequest,
-    IntradayRefreshClaimResponse,
-    IntradayRefreshCompleteRequest,
-    IntradayRefreshFailRequest,
-)
 from tasks.common.market_refresh_scope import (
     SCOPE_MODE_ENV,
     SCOPE_SYMBOLS_ENV,
     normalize_scope_symbols,
 )
-from tasks.common.secret_redaction import safe_exception_message
 from tasks.market_data import bronze_market_data, silver_market_data, gold_market_data
 
 logger = logging.getLogger("asset-allocation.tasks.intraday-refresh")
@@ -32,18 +24,6 @@ logger = logging.getLogger("asset-allocation.tasks.intraday-refresh")
 def _execution_name() -> str | None:
     value = str(os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME") or "").strip()
     return value or None
-
-
-def _log_lifecycle(phase: str, **fields: object) -> None:
-    parts = [f"phase={phase}"]
-    for key, value in fields.items():
-        if value is None:
-            continue
-        text = str(value).strip()
-        if not text:
-            continue
-        parts.append(f"{key}={text}")
-    logger.info("intraday_refresh_event %s", " ".join(parts))
 
 
 def _log_metric(phase: str, **fields: object) -> None:
@@ -56,14 +36,6 @@ def _log_metric(phase: str, **fields: object) -> None:
             continue
         parts.append(f"{key}={text}")
     logger.info("intraday_refresh_metric %s", " ".join(parts))
-
-
-def _age_seconds(value: datetime | None, *, now: datetime | None = None) -> int | None:
-    if value is None:
-        return None
-    observed = now or datetime.now(UTC)
-    timestamp = value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    return max(0, int((observed - timestamp).total_seconds()))
 
 
 @contextmanager
@@ -129,34 +101,6 @@ def preflight_dependencies() -> None:
         transport.close()
 
 
-def _validate_refresh_claim(claim: IntradayRefreshClaimResponse):
-    if claim.batch is None and claim.claimToken is None:
-        return None
-    if claim.batch is None or claim.claimToken is None:
-        raise ValueError("Malformed intraday refresh claim: batch and claimToken must both be present.")
-
-    batch = claim.batch
-    domain = str(getattr(batch, "domain", "") or "").strip().lower()
-    if domain != "market":
-        raise ValueError(f"Unsupported intraday refresh domain: {domain or 'missing'}.")
-    if str(getattr(batch, "status", "") or "").strip().lower() != "claimed":
-        raise ValueError(f"Malformed intraday refresh claim: batch status must be claimed for {batch.batchId}.")
-
-    symbols = list(normalize_scope_symbols(list(batch.symbols)))
-    if not symbols:
-        raise ValueError(f"Malformed intraday refresh claim: batch {batch.batchId} contains no symbols.")
-    if int(batch.symbolCount or 0) != len(symbols):
-        raise ValueError(
-            f"Malformed intraday refresh claim: batch {batch.batchId} symbolCount={batch.symbolCount} "
-            f"does not match unique symbols={len(symbols)}."
-        )
-
-    bucket = str(batch.bucketLetter or "").strip().upper()
-    if len(bucket) != 1:
-        raise ValueError(f"Malformed intraday refresh claim: batch {batch.batchId} bucketLetter is invalid.")
-    return batch, str(claim.claimToken), symbols
-
-
 def _run_stage(stage: str, run: Callable[[], int]) -> None:
     started = time.perf_counter()
     with market_layer_lock(stage) as lock_outcome:
@@ -180,117 +124,27 @@ def _run_market_refresh_pipeline(symbols: list[str]) -> None:
         _run_stage("gold", gold_market_data.main)
 
 
+def _normalize_market_items(symbols: list[str]) -> list[str]:
+    return list(normalize_scope_symbols(symbols))
+
+
 def main() -> int:
-    execution_name = _execution_name()
-    try:
-        preflight_dependencies()
-    except Exception:
-        logger.exception("Intraday refresh preflight failed.")
-        return 1
-
-    with ControlPlaneTransport.from_env() as transport:
-        try:
-            claim = IntradayRefreshClaimResponse.model_validate(
-                transport.request_json(
-                    "POST",
-                    "/api/internal/intraday-refresh/claim",
-                    json_body=IntradayRefreshClaimRequest(
-                        executionName=execution_name,
-                        domain="market",
-                    ).model_dump(
-                        mode="json",
-                        exclude_none=True,
-                    ),
-                )
-            )
-        except Exception as exc:
-            logger.error("Intraday refresh claim failed: %s", safe_exception_message(exc, phase="claim"))
-            _log_metric("claim", status="failed", error_type=type(exc).__name__)
-            return 1
-        try:
-            active_claim = _validate_refresh_claim(claim)
-        except Exception as exc:
-            logger.error("Malformed intraday refresh claim: %s", safe_exception_message(exc, phase="claim"))
-            _log_metric("claim", status="malformed", error_type=type(exc).__name__)
-            return 1
-
-        if active_claim is None:
-            logger.info("No queued intraday refresh batches found.")
-            _log_metric("claim", status="no_work")
-            return 0
-
-        batch, claim_token, symbols = active_claim
-        _log_lifecycle(
-            "claim",
-            batch_id=batch.batchId,
-            watchlist_id=batch.watchlistId,
-            bucket=batch.bucketLetter,
-            symbol_count=len(symbols),
-            execution_name=execution_name,
+    return run_intraday_refresh_worker(
+        IntradayRefreshWorkerConfig(
+            domain="market",
+            job_name="intraday-market-refresh-job",
+            item_label="symbol",
+            logger=logger,
+            preflight=preflight_dependencies,
+            execution_name=_execution_name,
+            normalize_items=_normalize_market_items,
+            run_pipeline=_run_market_refresh_pipeline,
+            transport_factory=ControlPlaneTransport.from_env,
+            worker_label="Intraday refresh",
+            event_name="intraday_refresh_event",
+            metric_name="intraday_refresh_metric",
         )
-        _log_metric(
-            "claim",
-            status="claimed",
-            symbol_count=len(symbols),
-            batch_age_seconds=_age_seconds(batch.createdAt),
-        )
-
-        try:
-            pipeline_started = time.perf_counter()
-            _run_market_refresh_pipeline(symbols)
-            _log_metric(
-                "pipeline",
-                status="ok",
-                duration_ms=int((time.perf_counter() - pipeline_started) * 1000),
-                symbol_count=len(symbols),
-            )
-        except Exception as exc:
-            error = safe_exception_message(exc, phase="pipeline")
-            logger.error("Intraday refresh batch failed: batch_id=%s error=%s", batch.batchId, error)
-            try:
-                transport.request_json(
-                    "POST",
-                    f"/api/internal/intraday-refresh/batches/{batch.batchId}/fail",
-                    json_body=IntradayRefreshFailRequest(
-                        claimToken=claim_token,
-                        error=error,
-                    ).model_dump(mode="json"),
-                )
-            except Exception as fail_exc:
-                logger.error(
-                    "Intraday refresh failure reporting failed: batch_id=%s error=%s",
-                    batch.batchId,
-                    safe_exception_message(fail_exc, phase="fail_report"),
-                )
-            _log_metric("pipeline", status="failed", error_type=type(exc).__name__, symbol_count=len(symbols))
-            return 1
-
-        try:
-            complete_payload = IntradayRefreshCompleteRequest(claimToken=claim_token)
-            complete_body = complete_payload.model_dump(mode="json")
-            payload_bytes = len(json.dumps(complete_body, separators=(",", ":")).encode("utf-8"))
-            transport.request_json(
-                "POST",
-                f"/api/internal/intraday-refresh/batches/{batch.batchId}/complete",
-                json_body=complete_body,
-            )
-            _log_lifecycle(
-                "complete",
-                batch_id=batch.batchId,
-                watchlist_id=batch.watchlistId,
-                symbol_count=len(symbols),
-            )
-            _log_metric("complete", status="ok", symbol_count=len(symbols), payload_bytes=payload_bytes)
-            return 0
-        except Exception as exc:
-            logger.error(
-                "Intraday refresh completion status unknown: batch_id=%s error=%s",
-                batch.batchId,
-                safe_exception_message(exc, phase="complete"),
-            )
-            _log_lifecycle("completion_unknown", batch_id=batch.batchId, error_type=type(exc).__name__)
-            _log_metric("complete", status="unknown", error_type=type(exc).__name__, symbol_count=len(symbols))
-            return 1
+    )
 
 
 if __name__ == "__main__":

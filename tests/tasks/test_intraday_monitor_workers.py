@@ -288,6 +288,59 @@ def test_intraday_refresh_worker_scopes_symbols_and_restores_debug_env(
     assert os.environ.get("MARKET_REFRESH_SCOPE_SYMBOLS") is None
 
 
+def test_intraday_refresh_worker_returns_zero_when_no_market_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {"batch": None, "claimToken": None}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert refresh_worker.main() == 0
+    assert requests == [("POST", "/api/internal/intraday-refresh/claim", {"domain": "market"})]
+
+
+def test_intraday_refresh_worker_reports_redacted_pipeline_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {
+                "batch": {
+                    "batchId": "batch-1",
+                    "runId": "run-1",
+                    "watchlistId": "watch-1",
+                    "domain": "market",
+                    "bucketLetter": "A",
+                    "status": "claimed",
+                    "symbols": ["AAPL"],
+                    "symbolCount": 1,
+                },
+                "claimToken": "claim-1",
+            }
+        if path == "/api/internal/intraday-refresh/batches/batch-1/fail":
+            return {"status": "ok"}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def _fail_pipeline(_symbols: list[str]) -> None:
+        raise RuntimeError("provider failed with api_key=secret-token")
+
+    monkeypatch.setattr(refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+    monkeypatch.setattr(refresh_worker, "_run_market_refresh_pipeline", _fail_pipeline)
+
+    assert refresh_worker.main() == 1
+    fail_body = requests[-1][2]
+    assert requests[-1][1] == "/api/internal/intraday-refresh/batches/batch-1/fail"
+    assert fail_body is not None
+    assert "secret-token" not in fail_body["error"]
+
+
 def test_intraday_currency_refresh_worker_scopes_pairs_and_restores_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -340,6 +393,24 @@ def test_intraday_currency_refresh_worker_scopes_pairs_and_restores_env(
     assert os.environ.get("CURRENCY_INTRADAY_PAIRS") == "USDJPY"
 
 
+def test_intraday_currency_refresh_worker_returns_zero_when_no_currency_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {"batch": None, "claimToken": None}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(currency_refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(currency_refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert currency_refresh_worker.main() == 0
+    assert requests == [("POST", "/api/internal/intraday-refresh/claim", {"domain": "currency"})]
+
+
 def test_intraday_currency_refresh_rejects_non_currency_batch(monkeypatch: pytest.MonkeyPatch) -> None:
     requests: list[tuple[str, str, dict | None]] = []
 
@@ -366,6 +437,75 @@ def test_intraday_currency_refresh_rejects_non_currency_batch(monkeypatch: pytes
 
     assert currency_refresh_worker.main() == 1
     assert requests == [("POST", "/api/internal/intraday-refresh/claim", {"domain": "currency"})]
+
+
+def test_intraday_currency_refresh_partial_claim_returns_nonzero_without_complete_or_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {
+                "batch": {
+                    "batchId": "batch-1",
+                    "runId": "run-1",
+                    "watchlistId": "watch-1",
+                    "domain": "currency",
+                    "bucketLetter": "E",
+                    "status": "claimed",
+                    "symbols": ["EURUSD"],
+                    "symbolCount": 1,
+                },
+                "claimToken": None,
+            }
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    monkeypatch.setattr(currency_refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(currency_refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+
+    assert currency_refresh_worker.main() == 1
+    assert [path for _, path, _ in requests] == ["/api/internal/intraday-refresh/claim"]
+
+
+def test_intraday_currency_refresh_worker_reports_redacted_pipeline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[tuple[str, str, dict | None]] = []
+
+    def _handle(method: str, path: str, json_body: dict | None):
+        requests.append((method, path, json_body))
+        if path == "/api/internal/intraday-refresh/claim":
+            return {
+                "batch": {
+                    "batchId": "batch-1",
+                    "runId": "run-1",
+                    "watchlistId": "watch-1",
+                    "domain": "currency",
+                    "bucketLetter": "E",
+                    "status": "claimed",
+                    "symbols": ["EURUSD"],
+                    "symbolCount": 1,
+                },
+                "claimToken": "claim-1",
+            }
+        if path == "/api/internal/intraday-refresh/batches/batch-1/fail":
+            return {"status": "ok"}
+        raise AssertionError(f"Unexpected request: {method} {path}")
+
+    def _fail_pipeline(_pairs: list[str]) -> None:
+        raise RuntimeError("provider failed with claimToken=secret-token")
+
+    monkeypatch.setattr(currency_refresh_worker, "preflight_dependencies", lambda: None)
+    monkeypatch.setattr(currency_refresh_worker.ControlPlaneTransport, "from_env", lambda: _FakeTransport(_handle))
+    monkeypatch.setattr(currency_refresh_worker, "_run_currency_refresh_pipeline", _fail_pipeline)
+
+    assert currency_refresh_worker.main() == 1
+    fail_body = requests[-1][2]
+    assert requests[-1][1] == "/api/internal/intraday-refresh/batches/batch-1/fail"
+    assert fail_body is not None
+    assert "secret-token" not in fail_body["error"]
 
 
 def test_intraday_on_demand_worker_enqueues_enabled_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
