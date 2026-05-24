@@ -5,12 +5,12 @@ LANES = (
     (
         "finish",
         ("finish it", "complete workflow", "complete your workflow", "commit", "push", "pull request", " pr ", "merge", "squash"),
-        "delivery-orchestrator-agent -> gateway-bookkeeper -> git-hygiene-orchestrator -> qa-release-gate-agent as needed",
+        "delivery-orchestrator-agent -> gateway-bookkeeper -> code-drift-sentinel -> software-testing-validation-architect -> qa-release-gate-agent -> git-hygiene-orchestrator",
     ),
     (
         "ci-pipeline",
         ("pipeline", "build failed", "failed build", "failing check", "failed check", "ci", "validation failed", "re-queue", "rerun"),
-        "delivery-orchestrator-agent -> actionmedic -> azure-devops-cicd-expert -> qa-release-gate-agent -> gateway-bookkeeper",
+        "delivery-orchestrator-agent -> actionmedic -> azure-devops-cicd-expert -> software-testing-validation-architect -> qa-release-gate-agent -> gateway-bookkeeper",
     ),
     (
         "production-incident",
@@ -25,12 +25,12 @@ LANES = (
     (
         "repo-cleanup",
         ("git hygiene", "branch cleanup", "stale branch", "worktree", "repo cleanup", "prune", "conflict"),
-        "delivery-orchestrator-agent -> repoops-custodian -> git-hygiene-orchestrator -> gateway-bookkeeper",
+        "delivery-orchestrator-agent -> repoops-custodian -> code-drift-sentinel as needed -> git-hygiene-orchestrator -> gateway-bookkeeper",
     ),
     (
         "review",
         ("review", "audit", "risks", "findings", "regression"),
-        "delivery-orchestrator-agent -> relevant reviewer -> qa-release-gate-agent as needed -> gateway-bookkeeper when tracked",
+        "delivery-orchestrator-agent -> relevant reviewer -> code-drift-sentinel as needed -> software-testing-validation-architect as needed -> qa-release-gate-agent as needed -> gateway-bookkeeper when tracked",
     ),
     (
         "frontend",
@@ -65,7 +65,7 @@ def classify(prompt: str) -> tuple[str, str]:
     for lane, needles, sequence in LANES:
         if any(needle in normalized for needle in needles):
             return lane, sequence
-    return "implementation", "delivery-orchestrator-agent -> gateway-bookkeeper when tracked -> delivery-engineer-agent -> qa-release-gate-agent -> git-hygiene-orchestrator"
+    return "implementation", "delivery-orchestrator-agent -> gateway-bookkeeper when tracked -> delivery-engineer-agent -> code-drift-sentinel -> software-testing-validation-architect -> qa-release-gate-agent -> git-hygiene-orchestrator"
 
 
 def contract_hint(prompt: str) -> str:
@@ -87,6 +87,8 @@ def main() -> int:
             f"- Recommended agent sequence: {sequence}",
             "- Start substantive task execution with delivery-orchestrator-agent.",
             "- Use gateway-bookkeeper before and after auditable, multi-repo, PR, CI/CD, deployment, or Azure DevOps work.",
+            "- Run code-drift-sentinel after implementation/hardening and before final validation for code, config, pipeline, or workflow changes.",
+            "- Run software-testing-validation-architect before qa-release-gate-agent when behavior, data, tests, CI, or release risk changes.",
             "- If the prompt asks to finish, commit, push, open a PR, merge, or complete workflows, run the git-hygiene-orchestrator finish workflow before closeout.",
             f"- Contract routing: {contract_hint(prompt)}",
         ]

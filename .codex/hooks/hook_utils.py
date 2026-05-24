@@ -12,6 +12,8 @@ CORE_AGENTS = (
     "gateway-bookkeeper",
     "git-hygiene-orchestrator",
     "strict-branch-and-merge-discipline",
+    "code-drift-sentinel",
+    "software-testing-validation-architect",
 )
 
 

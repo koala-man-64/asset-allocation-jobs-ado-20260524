@@ -102,6 +102,11 @@ def main() -> int:
         missing.append("git-hygiene-orchestrator completed or blocker")
     if "gateway-bookkeeper" not in normalized:
         missing.append("gateway-bookkeeper completed or blocker")
+    if contains_any(normalized, CHANGE_MARKERS):
+        if "code-drift-sentinel" not in normalized:
+            missing.append("code-drift-sentinel completed, not applicable, or blocker")
+        if "software-testing-validation-architect" not in normalized:
+            missing.append("software-testing-validation-architect completed, not applicable, or blocker")
 
     incomplete = contains_any(normalized, BLOCKER_MARKERS)
     if incomplete and not ("next action" in normalized or "remaining" in normalized or "left" in normalized):

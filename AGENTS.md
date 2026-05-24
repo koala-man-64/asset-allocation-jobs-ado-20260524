@@ -46,4 +46,6 @@ Default:
 - Discovery: repo-local agents live under `.codex/skills`.
 - Trigger rules: if the user names an agent or the task clearly matches one, use the minimal set that covers the request.
 - Coordination: for planning and workflow decisions, treat `delivery-orchestrator-agent` as the authoritative routing surface and `gateway-bookkeeper` as the Azure DevOps tracking surface.
+- Drift gate: after implementation or hardening, run `code-drift-sentinel` before final validation for code, config, pipeline, or workflow changes; record either completion, not-applicable rationale, or the blocker.
+- Testing gate: run `software-testing-validation-architect` before `qa-release-gate-agent` when behavior, data integrity, test coverage, CI, release risk, or rollback confidence changes.
 - Safety: do not plan consumer-repo-only implementation for shared contract field changes unless the corresponding `asset-allocation-contracts` work is already included.

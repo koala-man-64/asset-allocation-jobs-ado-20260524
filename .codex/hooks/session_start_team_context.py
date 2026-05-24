@@ -32,6 +32,8 @@ def main() -> int:
             "- Start substantive work through delivery-orchestrator-agent.",
             "- Establish gateway-bookkeeper tracking for auditable, multi-repo, PR, pipeline, or Azure DevOps work.",
             "- Apply strict-branch-and-merge-discipline before edits, branches, commits, pushes, or PRs.",
+            "- Run code-drift-sentinel after implementation/hardening and before final validation for code, config, pipeline, or workflow changes.",
+            "- Run software-testing-validation-architect before qa-release-gate-agent when behavior, coverage, CI, or release risk changes.",
             "- Classify changes as local-only or contracts-repo-first before editing shared API, schema, serialization, or mirrored contract shapes.",
             "- Avoid mixing new work into unrelated active branches; use an isolated branch or worktree when history is already scoped to another task.",
         ]
