@@ -2,7 +2,27 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tasks.common.gold_output_contracts import project_gold_output_frame
 from tasks.market_data.gold_market_data import compute_features
+
+_RUNNER_COLUMNS = (
+    "runner_distance_to_20d_high_pct",
+    "runner_distance_to_55d_high_pct",
+    "runner_base_age_days",
+    "runner_volume_dryup_10d_50d",
+    "runner_close_location_value",
+    "runner_range_expansion_atr",
+    "runner_days_since_breakout",
+    "runner_breakout_hold_1d",
+    "runner_failed_breakout_1d",
+)
+
+_RUNNER_INTEGER_COLUMNS = (
+    "runner_base_age_days",
+    "runner_days_since_breakout",
+    "runner_breakout_hold_1d",
+    "runner_failed_breakout_1d",
+)
 
 
 def _make_market_df(rows: int = 300) -> pd.DataFrame:
@@ -26,6 +46,18 @@ def _make_market_df(rows: int = 300) -> pd.DataFrame:
             "Symbol": ["AAPL"] * rows,
         }
     )
+
+
+def _make_runner_window_df(rows: int = 70) -> pd.DataFrame:
+    df = _make_market_df(rows)
+    df[["Open", "Close", "Volume"]] = [95.0, 95.0, 1000.0]
+    df["High"] = 100.0
+    df["Low"] = 90.0
+
+    df.loc[20, ["Open", "High", "Low", "Close"]] = [95.0, 200.0, 90.0, 99.0]
+    df.loc[21, ["Open", "High", "Low", "Close"]] = [200.0, 202.0, 190.0, 201.0]
+    df.loc[22, ["Open", "High", "Low", "Close"]] = [201.0, 201.0, 190.0, 199.0]
+    return df
 
 
 def test_compute_features_adds_expected_columns():
@@ -189,4 +221,49 @@ def test_compute_features_liquidity_features_handle_zero_volume_without_inf() ->
         "liquidity_stress_score",
     ):
         finite = out[column].dropna()
+        assert np.isfinite(finite).all(), f"{column} emitted non-finite values"
+
+
+def test_compute_features_runner_signals_use_prior_completed_windows() -> None:
+    out = compute_features(_make_runner_window_df())
+
+    row_19 = out.iloc[19]
+    row_20 = out.iloc[20]
+    row_21 = out.iloc[21]
+    row_22 = out.iloc[22]
+    row_55 = out.iloc[55]
+
+    assert pd.isna(row_19["runner_distance_to_20d_high_pct"])
+    assert row_20["runner_distance_to_20d_high_pct"] == pytest.approx(-0.01)
+    assert row_20["runner_close_location_value"] == pytest.approx(9.0 / 110.0)
+    assert row_20["runner_range_expansion_atr"] == pytest.approx(11.0)
+    assert pd.isna(row_20["runner_days_since_breakout"])
+
+    assert row_21["runner_distance_to_20d_high_pct"] == pytest.approx(0.005)
+    assert row_21["runner_base_age_days"] == 1
+    assert row_21["runner_days_since_breakout"] == 0
+
+    assert row_22["runner_days_since_breakout"] == 1
+    assert row_22["runner_breakout_hold_1d"] == 0
+    assert row_22["runner_failed_breakout_1d"] == 1
+
+    assert pd.isna(out.iloc[54]["runner_distance_to_55d_high_pct"])
+    assert row_55["runner_distance_to_55d_high_pct"] == pytest.approx((95.0 / 202.0) - 1.0)
+    assert out.iloc[50]["runner_volume_dryup_10d_50d"] == pytest.approx(1.0)
+
+
+def test_runner_gold_projection_preserves_data_quality_contract() -> None:
+    features = compute_features(_make_runner_window_df())
+    projected = project_gold_output_frame(features, domain="market")
+
+    assert set(_RUNNER_COLUMNS).issubset(projected.columns)
+
+    for column in _RUNNER_INTEGER_COLUMNS:
+        assert str(projected[column].dtype) == "Int64"
+
+    assert pd.isna(projected.loc[19, "runner_distance_to_20d_high_pct"])
+    assert projected.loc[22, "runner_failed_breakout_1d"] == 1
+
+    for column in _RUNNER_COLUMNS:
+        finite = pd.to_numeric(projected[column], errors="coerce").dropna()
         assert np.isfinite(finite).all(), f"{column} emitted non-finite values"
