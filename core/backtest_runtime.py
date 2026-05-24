@@ -93,6 +93,8 @@ _RANKING_COLUMNS = ["rebalance_ts", "symbol", "score", "ordinal", "selected", "t
 _VIX_SYMBOL = "^VIX"
 _RESEARCH_INTEGRITY_STRICT = "strict"
 _RESEARCH_INTEGRITY_LEGACY = "legacy_replay"
+_BENCHMARK_ATTRIBUTION_METHOD = "simple_total_return"
+_BENCHMARK_ATTRIBUTION_INSUFFICIENT_DATA = "benchmark_attribution_insufficient_data"
 _SLOW_AVAILABILITY_COLUMNS = (
     "available_at",
     "available_ts",
@@ -314,6 +316,8 @@ def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
 def _assert_no_duplicate_snapshot_symbols(
     snapshot: pd.DataFrame,
     *,
@@ -363,10 +367,79 @@ def _normalize_timestamp_value(value: Any, *, kind: str) -> datetime:
     return parsed.to_pydatetime()
 
 
+def _normalize_benchmark_symbol(value: Any) -> str | None:
+    if value is None:
+        return None
+    symbol = str(value).strip().upper()
+    return symbol or None
+
+
+def _benchmark_timestamp_key(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    parsed = pd.to_datetime(value, utc=True, errors="coerce")
+    if pd.isna(parsed):
+        return None
+    return parsed.to_pydatetime()
+
+
 def _bounds_for_spec(spec: universe_service.UniverseTableSpec, start_ts: datetime, end_ts: datetime) -> tuple[Any, Any]:
     if spec.as_of_kind == "intraday":
         return start_ts, end_ts
     return start_ts.date(), end_ts.date()
+
+
+def _load_benchmark_close_by_timestamp(
+    dsn: str,
+    *,
+    table_spec: universe_service.UniverseTableSpec,
+    benchmark_symbol: str,
+    start_ts: datetime,
+    end_ts: datetime,
+    bar_size: str | None,
+) -> tuple[dict[datetime, float], set[datetime]]:
+    if "close" not in table_spec.columns:
+        return {}, set()
+
+    start_bound, end_bound = _bounds_for_spec(table_spec, start_ts, end_ts)
+    as_of_sql = universe_service._quote_identifier(table_spec.as_of_column)
+    close_sql = universe_service._quote_identifier("close")
+    symbol_sql = universe_service._quote_identifier("symbol")
+    sql = f"""
+        SELECT {as_of_sql} AS as_of_value, {close_sql} AS close_value
+        FROM "gold".{universe_service._quote_identifier(_PRICE_TABLE)}
+        WHERE {as_of_sql} >= %s
+          AND {as_of_sql} <= %s
+          AND UPPER({symbol_sql}) = %s
+    """
+    params: list[Any] = [start_bound, end_bound, benchmark_symbol]
+    if bar_size and "bar_size" in table_spec.columns:
+        sql += f" AND {universe_service._quote_identifier('bar_size')} = %s"
+        params.append(bar_size)
+    sql += " ORDER BY as_of_value"
+
+    with connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    closes: dict[datetime, float] = {}
+    seen_timestamps: set[datetime] = set()
+    duplicate_timestamps: set[datetime] = set()
+    for row in rows:
+        if not row or row[0] is None:
+            continue
+        timestamp = _normalize_timestamp_value(row[0], kind=table_spec.as_of_kind)
+        if timestamp in seen_timestamps:
+            duplicate_timestamps.add(timestamp)
+            closes.pop(timestamp, None)
+            continue
+        seen_timestamps.add(timestamp)
+        close = _maybe_float(row[1])
+        if close is None or close <= 0:
+            continue
+        closes[timestamp] = close
+    return closes, duplicate_timestamps
 
 
 def _load_run_schedule(
@@ -942,9 +1015,14 @@ def resolve_backtest_definition_for_run(
 def _required_columns(definition: ResolvedBacktestDefinition) -> dict[str, set[str]]:
     required = ranking_service._collect_required_columns(
         definition.strategy_universe,
+        definition.ranking_schema,
+    )
+    ranking_universe_required = ranking_service._collect_required_columns(
         definition.ranking_universe,
         definition.ranking_schema,
     )
+    for table_name, columns in ranking_universe_required.items():
+        required.setdefault(table_name, set()).update(columns)
     required.setdefault(_PRICE_TABLE, set()).update(_PRICE_COLUMNS)
     for rule in definition.strategy_config.exits:
         if rule.atrColumn:
@@ -3435,6 +3513,99 @@ def _compute_summary(
     }
 
 
+def _compute_benchmark_attribution(
+    timeseries: pd.DataFrame,
+    summary: dict[str, Any],
+    *,
+    run_id: str,
+    benchmark_symbol: str | None,
+    benchmark_close_by_timestamp: dict[datetime, float],
+    benchmark_duplicate_timestamps: set[datetime] | None = None,
+    periods_per_year: float,
+    data_quality_event_rows: list[dict[str, Any]],
+    fallback_start_ts: datetime,
+    fallback_end_ts: datetime,
+) -> dict[str, Any] | None:
+    symbol = _normalize_benchmark_symbol(benchmark_symbol)
+    if symbol is None:
+        return None
+
+    if timeseries.empty or "date" not in timeseries.columns:
+        required_timestamps: list[datetime] = []
+    else:
+        required_timestamps = [
+            ts
+            for ts in (_benchmark_timestamp_key(value) for value in timeseries["date"].tolist())
+            if ts is not None
+        ]
+
+    observed_closes = [benchmark_close_by_timestamp.get(ts) for ts in required_timestamps]
+    observed_count = sum(1 for close in observed_closes if close is not None and close > 0)
+    duplicate_timestamps = benchmark_duplicate_timestamps or set()
+    duplicate_required_timestamps = sorted(ts for ts in required_timestamps if ts in duplicate_timestamps)
+    complete = (
+        len(required_timestamps) >= 2
+        and observed_count == len(required_timestamps)
+        and not duplicate_required_timestamps
+    )
+    if not complete:
+        detail_start_ts = required_timestamps[0] if required_timestamps else _ensure_utc(fallback_start_ts)
+        detail_end_ts = required_timestamps[-1] if required_timestamps else _ensure_utc(fallback_end_ts)
+        _record_data_quality_event(
+            data_quality_event_rows,
+            run_id=run_id,
+            bar_ts=detail_end_ts,
+            severity="warning",
+            table_name=_PRICE_TABLE,
+            symbol=symbol,
+            field_name="close",
+            reason_code=_BENCHMARK_ATTRIBUTION_INSUFFICIENT_DATA,
+            action="benchmark_attribution_null",
+            details={
+                "benchmarkSymbol": symbol,
+                "requiredObservationCount": len(required_timestamps),
+                "observedObservationCount": observed_count,
+                "duplicateObservationCount": len(duplicate_required_timestamps),
+                "duplicateObservationTimestamps": [
+                    ts.isoformat() for ts in duplicate_required_timestamps[:10]
+                ],
+                "startTs": detail_start_ts.isoformat(),
+                "endTs": detail_end_ts.isoformat(),
+                "attributionMethod": _BENCHMARK_ATTRIBUTION_METHOD,
+            },
+        )
+        return None
+
+    start_close = float(observed_closes[0])
+    end_close = float(observed_closes[-1])
+    benchmark_total_return = end_close / start_close - 1.0
+    strategy_total_return = float(_maybe_float(summary.get("total_return")) or 0.0)
+    strategy_annualized_return = _maybe_float(summary.get("annualized_return"))
+    observation_count = len(required_timestamps)
+    benchmark_annualized_return = (
+        (1.0 + benchmark_total_return) ** (float(periods_per_year) / max(observation_count, 1)) - 1.0
+    )
+    excess_annualized_return = (
+        None
+        if strategy_annualized_return is None
+        else float(strategy_annualized_return - benchmark_annualized_return)
+    )
+    return {
+        "benchmarkSymbol": symbol,
+        "attributionMethod": _BENCHMARK_ATTRIBUTION_METHOD,
+        "dataQualityStatus": "complete",
+        "strategyTotalReturn": strategy_total_return,
+        "benchmarkTotalReturn": float(benchmark_total_return),
+        "excessTotalReturn": float(strategy_total_return - benchmark_total_return),
+        "strategyAnnualizedReturn": strategy_annualized_return,
+        "benchmarkAnnualizedReturn": float(benchmark_annualized_return),
+        "excessAnnualizedReturn": excess_annualized_return,
+        "startTs": required_timestamps[0].isoformat(),
+        "endTs": required_timestamps[-1].isoformat(),
+        "observationCount": observation_count,
+    }
+
+
 def _compute_rolling_metrics(
     timeseries: pd.DataFrame,
     *,
@@ -4434,6 +4605,33 @@ def execute_backtest_run(
         run_name=run.get("run_name"),
         periods_per_year=periods_per_year,
         initial_cash_override=initial_equity,
+    )
+    benchmark_symbol = _normalize_benchmark_symbol(
+        execution_settings.benchmarkSymbol if execution_settings is not None else None
+    )
+    benchmark_close_by_timestamp, benchmark_duplicate_timestamps = (
+        _load_benchmark_close_by_timestamp(
+            dsn,
+            table_spec=table_specs[_PRICE_TABLE],
+            benchmark_symbol=benchmark_symbol,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            bar_size=bar_size,
+        )
+        if benchmark_symbol
+        else ({}, set())
+    )
+    summary["benchmarkAttribution"] = _compute_benchmark_attribution(
+        timeseries,
+        summary,
+        run_id=run_id,
+        benchmark_symbol=benchmark_symbol,
+        benchmark_close_by_timestamp=benchmark_close_by_timestamp,
+        benchmark_duplicate_timestamps=benchmark_duplicate_timestamps,
+        periods_per_year=periods_per_year,
+        data_quality_event_rows=data_quality_event_rows,
+        fallback_start_ts=start_ts,
+        fallback_end_ts=end_ts,
     )
     summary.update(
         {

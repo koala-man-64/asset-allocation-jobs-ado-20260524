@@ -25,8 +25,10 @@ from core.backtest_runtime import (
     _bar_is_signal_eligible,
     _build_intraday_frames_by_timestamp,
     _build_snapshot_symbol_index,
+    _compute_benchmark_attribution,
     _execution_settings_from_run,
     _gate_decision,
+    _load_benchmark_close_by_timestamp,
     _pending_plan_from_records,
     _prepare_slow_snapshot_frames,
     _snapshot_for_timestamp,
@@ -1915,6 +1917,202 @@ def test_compute_summary_handles_empty_and_single_row_inputs() -> None:
     assert single_row_summary["avg_net_exposure"] == pytest.approx(0.6)
     assert rolling["gross_exposure_avg"].iloc[0] == pytest.approx(1.2)
     assert rolling["net_exposure_avg"].iloc[0] == pytest.approx(0.6)
+
+
+def test_compute_benchmark_attribution_returns_contract_payload_for_aligned_data() -> None:
+    timeseries = pd.DataFrame(
+        {
+            "date": [
+                "2026-03-03T14:30:00+00:00",
+                "2026-03-03T14:35:00+00:00",
+                "2026-03-03T14:40:00+00:00",
+            ],
+        }
+    )
+    summary = {"total_return": 0.12, "annualized_return": 0.24}
+    closes = {
+        datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc): 100.0,
+        datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc): 103.0,
+        datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc): 110.0,
+    }
+    events: list[dict[str, object]] = []
+
+    attribution = _compute_benchmark_attribution(
+        timeseries,
+        summary,
+        run_id="run-123",
+        benchmark_symbol=" spy ",
+        benchmark_close_by_timestamp=closes,
+        periods_per_year=252.0,
+        data_quality_event_rows=events,
+        fallback_start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        fallback_end_ts=datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+    )
+
+    assert events == []
+    assert attribution is not None
+    assert attribution["benchmarkSymbol"] == "SPY"
+    assert attribution["attributionMethod"] == "simple_total_return"
+    assert attribution["dataQualityStatus"] == "complete"
+    assert attribution["strategyTotalReturn"] == pytest.approx(0.12)
+    assert attribution["benchmarkTotalReturn"] == pytest.approx(0.10)
+    assert attribution["excessTotalReturn"] == pytest.approx(0.02)
+    assert attribution["observationCount"] == 3
+    assert attribution["excessAnnualizedReturn"] == pytest.approx(
+        0.24 - (((1.10) ** (252.0 / 3.0)) - 1.0)
+    )
+
+
+def test_compute_benchmark_attribution_warns_and_returns_null_for_missing_data() -> None:
+    timeseries = pd.DataFrame(
+        {
+            "date": [
+                "2026-03-03T14:30:00+00:00",
+                "2026-03-03T14:35:00+00:00",
+                "2026-03-03T14:40:00+00:00",
+            ],
+        }
+    )
+    events: list[dict[str, object]] = []
+
+    attribution = _compute_benchmark_attribution(
+        timeseries,
+        {"total_return": 0.12, "annualized_return": 0.24},
+        run_id="run-123",
+        benchmark_symbol="SPY",
+        benchmark_close_by_timestamp={
+            datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc): 100.0,
+            datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc): 110.0,
+        },
+        periods_per_year=252.0,
+        data_quality_event_rows=events,
+        fallback_start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        fallback_end_ts=datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+    )
+
+    assert attribution is None
+    assert events[0]["severity"] == "warning"
+    assert events[0]["reason_code"] == "benchmark_attribution_insufficient_data"
+    assert events[0]["action"] == "benchmark_attribution_null"
+    assert events[0]["details"]["benchmarkSymbol"] == "SPY"
+    assert events[0]["details"]["requiredObservationCount"] == 3
+    assert events[0]["details"]["observedObservationCount"] == 2
+
+
+def test_compute_benchmark_attribution_warns_and_returns_null_for_duplicate_data() -> None:
+    duplicate_ts = datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc)
+    events: list[dict[str, object]] = []
+
+    attribution = _compute_benchmark_attribution(
+        pd.DataFrame(
+            {
+                "date": [
+                    "2026-03-03T14:30:00+00:00",
+                    "2026-03-03T14:35:00+00:00",
+                    "2026-03-03T14:40:00+00:00",
+                ],
+            }
+        ),
+        {"total_return": 0.12, "annualized_return": 0.24},
+        run_id="run-123",
+        benchmark_symbol="SPY",
+        benchmark_close_by_timestamp={
+            datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc): 100.0,
+            datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc): 110.0,
+        },
+        benchmark_duplicate_timestamps={duplicate_ts},
+        periods_per_year=252.0,
+        data_quality_event_rows=events,
+        fallback_start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        fallback_end_ts=datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+    )
+
+    assert attribution is None
+    assert events[0]["details"]["duplicateObservationCount"] == 1
+    assert events[0]["details"]["duplicateObservationTimestamps"] == [duplicate_ts.isoformat()]
+
+
+def test_load_benchmark_close_by_timestamp_drops_duplicate_timestamps(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeCursor:
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def execute(self, sql: str, params: list[object]) -> None:
+            self.sql = sql
+            self.params = params
+
+        def fetchall(self) -> list[tuple[datetime, float]]:
+            return [
+                (datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc), 100.0),
+                (datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc), 103.0),
+                (datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc), 104.0),
+                (datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc), 110.0),
+            ]
+
+    class _FakeConnection:
+        def __init__(self) -> None:
+            self.cursor_instance = _FakeCursor()
+
+        def __enter__(self) -> "_FakeConnection":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def cursor(self) -> _FakeCursor:
+            return self.cursor_instance
+
+    monkeypatch.setattr("core.backtest_runtime.connect", lambda _dsn: _FakeConnection())
+    spec = universe_service.UniverseTableSpec(
+        name="market_data",
+        as_of_column="as_of_ts",
+        as_of_kind="intraday",
+        columns={
+            "as_of_ts": universe_service.UniverseColumnSpec("as_of_ts", "timestamp with time zone", "datetime", []),
+            "symbol": universe_service.UniverseColumnSpec("symbol", "text", "string", []),
+            "close": universe_service.UniverseColumnSpec("close", "double precision", "number", []),
+            "bar_size": universe_service.UniverseColumnSpec("bar_size", "text", "string", []),
+        },
+    )
+
+    closes, duplicates = _load_benchmark_close_by_timestamp(
+        "postgresql://test",
+        table_spec=spec,
+        benchmark_symbol="SPY",
+        start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        end_ts=datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc),
+        bar_size="5m",
+    )
+
+    duplicate_ts = datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc)
+    assert duplicate_ts not in closes
+    assert duplicates == {duplicate_ts}
+    assert closes == {
+        datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc): 100.0,
+        datetime(2026, 3, 3, 14, 40, tzinfo=timezone.utc): 110.0,
+    }
+
+
+def test_compute_benchmark_attribution_skips_without_requested_benchmark() -> None:
+    events: list[dict[str, object]] = []
+
+    attribution = _compute_benchmark_attribution(
+        pd.DataFrame({"date": ["2026-03-03T14:30:00+00:00", "2026-03-03T14:35:00+00:00"]}),
+        {"total_return": 0.12, "annualized_return": 0.24},
+        run_id="run-123",
+        benchmark_symbol=None,
+        benchmark_close_by_timestamp={},
+        periods_per_year=252.0,
+        data_quality_event_rows=events,
+        fallback_start_ts=datetime(2026, 3, 3, 14, 30, tzinfo=timezone.utc),
+        fallback_end_ts=datetime(2026, 3, 3, 14, 35, tzinfo=timezone.utc),
+    )
+
+    assert attribution is None
+    assert events == []
 
 
 def test_apply_trade_to_position_tracks_partial_reductions_until_flat() -> None:

@@ -575,6 +575,23 @@ def test_market_signals_quiver_daily_measures_migration_is_additive() -> None:
     assert "DROP TABLE" not in text
 
 
+def test_backtest_benchmark_attribution_v9_migration_adds_jsonb_summary_surface() -> None:
+    repo_root = _repo_root()
+    migration = (
+        repo_root
+        / "deploy"
+        / "sql"
+        / "postgres"
+        / "migrations"
+        / "0052_backtest_benchmark_attribution_v9.sql"
+    )
+    text = migration.read_text(encoding="utf-8")
+
+    assert "ADD COLUMN IF NOT EXISTS benchmark_attribution_json JSONB" in text
+    assert "backtest_run_summary_benchmark_attribution_json_check" in text
+    assert "jsonb_typeof(benchmark_attribution_json) = 'object'" in text
+
+
 def test_gold_market_sync_shard_state_migration_is_additive_control_state() -> None:
     repo_root = _repo_root()
     migration = (

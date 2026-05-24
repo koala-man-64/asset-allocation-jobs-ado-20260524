@@ -103,8 +103,8 @@ def test_project_dependency_pins_resolve_from_configured_package_index() -> None
 
 def test_shared_dependency_validator_requires_importable_active_packages(monkeypatch: pytest.MonkeyPatch) -> None:
     expected_versions = {
-        "asset-allocation-contracts": "3.50.0",
-        "asset-allocation-runtime-common": "3.27.0",
+        "asset-allocation-contracts": "3.54.0",
+        "asset-allocation-runtime-common": "3.30.0",
     }
 
     def fake_version(package_name: str) -> str:
@@ -133,7 +133,7 @@ def test_shared_dependency_validator_surfaces_feed_bootstrap_hint(monkeypatch: p
             command,
             1,
             stdout="",
-            stderr="ERROR: No matching distribution found for asset-allocation-contracts==3.50.0",
+            stderr="ERROR: No matching distribution found for asset-allocation-contracts==3.54.0",
         )
 
     monkeypatch.setattr(validator_module.subprocess, "run", fake_run)
@@ -141,8 +141,8 @@ def test_shared_dependency_validator_surfaces_feed_bootstrap_hint(monkeypatch: p
     with pytest.raises(SystemExit) as exc:
         validator_module.validate_shared_dependency_compatibility(
             python_exe=sys.executable,
-            contracts_version="3.50.0",
-            runtime_common_version="3.27.0",
+            contracts_version="3.54.0",
+            runtime_common_version="3.30.0",
         )
 
     message = str(exc.value)
@@ -156,7 +156,7 @@ def test_runtime_common_backtest_persistence_contract_accepts_v7_data_quality_su
     signature = inspect.signature(backtest_results.persist_backtest_results)
 
     assert "data_quality_event_rows" in signature.parameters
-    assert backtest_results.BACKTEST_RESULTS_SCHEMA_VERSION == 8
+    assert backtest_results.BACKTEST_RESULTS_SCHEMA_VERSION == 9
 
 
 def test_jobs_dockerfile_does_not_copy_sibling_repos() -> None:
