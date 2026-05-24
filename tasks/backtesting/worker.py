@@ -1,19 +1,37 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
-import json
-from pathlib import Path
+import re
 import time as monotonic_time
+from pathlib import Path
 
 from asset_allocation_contracts.options import OptionChainSnapshot
 from asset_allocation_runtime_common.backtest_repository import BacktestRepository
-from core.backtest_runtime import execute_backtest_run
 from asset_allocation_runtime_common.control_plane_transport import ControlPlaneTransport
 from asset_allocation_runtime_common.foundation.postgres import connect
+from core.backtest_runtime import (
+    BacktestCompletionUncertainError,
+    BacktestRunNotExecutableError,
+    execute_backtest_run,
+)
 from tasks.common.system_health_markers import write_system_health_marker
 
 logger = logging.getLogger("asset-allocation.tasks.backtesting")
+
+_TERMINAL_RUN_STATUSES = frozenset({"completed", "failed", "canceled", "cancelled"})
+_EXECUTABLE_RUN_STATUSES = frozenset({"queued", "running"})
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|"
+    r"connection[_-]?string|dsn)\s*=\s*[^\s,;]+"
+)
+_URL_CREDENTIAL_RE = re.compile(
+    r"([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+_MAX_FAILURE_TEXT_LENGTH = 512
 
 
 def _require_env(name: str) -> str:
@@ -23,12 +41,56 @@ def _require_env(name: str) -> str:
     return value
 
 
+def _sanitize_failure_text(value: object, *, limit: int = _MAX_FAILURE_TEXT_LENGTH) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = _URL_CREDENTIAL_RE.sub(r"\1<redacted>:<redacted>@", text)
+    text = _SECRET_ASSIGNMENT_RE.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _AUTH_HEADER_RE.sub(lambda match: f"{match.group(1)} <redacted>", text)
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def _failure_summary(exc: Exception) -> str:
+    message = _sanitize_failure_text(exc)
+    if message:
+        return f"{type(exc).__name__}: {message}"
+    return type(exc).__name__
+
+
+def _run_status(run: dict[str, object] | None) -> str:
+    if not isinstance(run, dict):
+        return ""
+    return str(run.get("status") or "").strip().lower()
+
+
+def _run_execution_name(run: dict[str, object] | None) -> str:
+    if not isinstance(run, dict):
+        return ""
+    return str(run.get("execution_name") or run.get("executionName") or "").strip()
+
+
+def _run_can_execute(run: dict[str, object], *, execution_name: str | None) -> tuple[bool, str]:
+    status = _run_status(run)
+    if status in _TERMINAL_RUN_STATUSES:
+        return False, "terminal_state"
+    if status not in _EXECUTABLE_RUN_STATUSES:
+        return False, "unsupported_state"
+    if status == "running" and execution_name:
+        owner = _run_execution_name(run)
+        if owner and owner != execution_name:
+            return False, "foreign_execution_owner"
+    return True, ""
+
+
 def _log_lifecycle(phase: str, **fields: object) -> None:
     parts = [f"phase={phase}"]
     for key, value in fields.items():
         if value is None:
             continue
-        text = str(value).strip()
+        text = _sanitize_failure_text(value)
         if not text:
             continue
         parts.append(f"{key}={text}")
@@ -132,7 +194,7 @@ def preflight_dependencies(*, dsn: str, execution_name: str | None, explicit_run
             "backtest_preflight_failed phase=preflight execution_name=%s run_id=%s error=%s",
             execution_name or "-",
             explicit_run_id or "-",
-            exc,
+            _failure_summary(exc),
         )
         raise
     finally:
@@ -156,12 +218,46 @@ def main() -> int:
         if not run:
             raise ValueError(f"Run '{explicit_run_id}' not found.")
         run_id = explicit_run_id
+        can_execute, blocked_reason = _run_can_execute(run, execution_name=execution_name)
+        if not can_execute:
+            _log_lifecycle(
+                "target_noop",
+                run_id=run_id,
+                execution_name=execution_name,
+                status=_run_status(run),
+                reason=blocked_reason,
+                owner=_run_execution_name(run),
+            )
+            return 0 if blocked_reason in {"terminal_state", "foreign_execution_owner"} else 1
     else:
         claimed = repo.claim_next_run(execution_name=execution_name)
         if not claimed:
             logger.info("No queued backtest runs found.")
             return 0
-        run_id = str(claimed["run_id"])
+        run_id = str(claimed.get("run_id") or "").strip()
+        if not run_id:
+            _log_lifecycle("claim_invalid", execution_name=execution_name, reason="missing_run_id")
+            return 1
+        if _run_status(claimed) != "running":
+            _log_lifecycle(
+                "claim_invalid",
+                run_id=run_id,
+                execution_name=execution_name,
+                status=_run_status(claimed),
+                reason="claim_not_running",
+            )
+            return 1
+        if execution_name:
+            owner = _run_execution_name(claimed)
+            if owner and owner != execution_name:
+                _log_lifecycle(
+                    "claim_invalid",
+                    run_id=run_id,
+                    execution_name=execution_name,
+                    owner=owner,
+                    reason="claim_owner_mismatch",
+                )
+                return 1
         _log_lifecycle(
             "claim",
             run_id=run_id,
@@ -194,18 +290,47 @@ def main() -> int:
                 metadata={"targetId": completed_run.get("canonical_target_id"), "runId": run_id},
             )
         return 0
+    except BacktestRunNotExecutableError as exc:
+        _log_lifecycle(
+            "not_executable",
+            run_id=run_id,
+            execution_name=execution_name,
+            status=exc.status,
+            reason=exc.reason,
+        )
+        return 0 if exc.no_op else 1
+    except BacktestCompletionUncertainError as exc:
+        logger.error(
+            "Backtest completion uncertain: run_id=%s status=%s error=%s",
+            run_id,
+            exc.status,
+            _failure_summary(exc.cause),
+        )
+        _log_lifecycle(
+            "completion_uncertain",
+            run_id=run_id,
+            execution_name=execution_name,
+            status=exc.status,
+            failure_reason=_failure_summary(exc.cause),
+        )
+        return 1
     except Exception as exc:
-        logger.exception("Backtest run failed: run_id=%s", run_id)
+        failure_text = _failure_summary(exc)
+        logger.error("Backtest run failed: run_id=%s error=%s", run_id, failure_text)
         _log_lifecycle(
             "fail",
             run_id=run_id,
             execution_name=execution_name,
-            failure_reason=str(exc),
+            failure_reason=failure_text,
         )
         try:
-            repo.fail_run(run_id, error=str(exc))
-        except Exception:
-            logger.exception("Backtest failure reporting failed: run_id=%s", run_id)
+            repo.fail_run(run_id, error=failure_text)
+        except Exception as report_exc:
+            logger.error(
+                "Backtest failure reporting failed: run_id=%s error=%s",
+                run_id,
+                _failure_summary(report_exc),
+            )
         return 1
 
 

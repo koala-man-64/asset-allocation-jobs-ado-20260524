@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import inspect
+import subprocess
 import sys
 from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
 from pathlib import Path
 import tomllib
 
+import pytest
+
+from scripts.workflows import validate_shared_dependency_compatibility as validator_module
 from scripts.workflows.validate_shared_dependency_compatibility import validate_repo_shared_dependency_compatibility
 
 
@@ -95,6 +99,55 @@ def test_python_dependency_manifests_stay_in_sync() -> None:
 
 def test_project_dependency_pins_resolve_from_configured_package_index() -> None:
     validate_repo_shared_dependency_compatibility(repo_root=repo_root(), python_exe=sys.executable)
+
+
+def test_shared_dependency_validator_requires_importable_active_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected_versions = {
+        "asset-allocation-contracts": "3.50.0",
+        "asset-allocation-runtime-common": "3.27.0",
+    }
+
+    def fake_version(package_name: str) -> str:
+        return expected_versions[package_name]
+
+    def fake_import_module(import_name: str) -> object:
+        if import_name == "asset_allocation_runtime_common":
+            raise ModuleNotFoundError("No module named 'asset_allocation_runtime_common'")
+        return object()
+
+    monkeypatch.setattr(validator_module.importlib.metadata, "version", fake_version)
+    monkeypatch.setattr(validator_module.importlib, "import_module", fake_import_module)
+
+    with pytest.raises(SystemExit) as exc:
+        validator_module.validate_active_shared_dependency_versions(expected_versions)
+
+    message = str(exc.value)
+    assert "imports failed" in message
+    assert "asset-allocation-runtime-common" in message
+    assert "asset_allocation_runtime_common" in message
+
+
+def test_shared_dependency_validator_surfaces_feed_bootstrap_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(command: list[str], check: bool, text: bool, capture_output: bool) -> object:
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            stdout="",
+            stderr="ERROR: No matching distribution found for asset-allocation-contracts==3.50.0",
+        )
+
+    monkeypatch.setattr(validator_module.subprocess, "run", fake_run)
+
+    with pytest.raises(SystemExit) as exc:
+        validator_module.validate_shared_dependency_compatibility(
+            python_exe=sys.executable,
+            contracts_version="3.50.0",
+            runtime_common_version="3.27.0",
+        )
+
+    message = str(exc.value)
+    assert "Azure Artifacts package feed" in message
+    assert "without echoing tokens or secrets" in message
 
 
 def test_runtime_common_backtest_persistence_contract_accepts_v7_data_quality_surface() -> None:

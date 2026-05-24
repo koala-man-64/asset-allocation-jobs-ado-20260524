@@ -99,6 +99,11 @@ EXPECTED_JOB_RESOURCE_NAMES = {
     "job_symbol_cleanup.yaml": "symbol-cleanup-job",
 }
 
+EXPECTED_REPLICA_RETRY_LIMITS = {
+    "backtests-job": 0,
+    "backtests-reconcile-job": 0,
+}
+
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
@@ -190,11 +195,13 @@ def test_job_manifests_are_utf8_without_bom() -> None:
         assert not manifest.read_bytes().startswith(b"\xef\xbb\xbf"), manifest.name
 
 
-def test_job_manifests_define_retry_limit_three() -> None:
+def test_job_manifests_define_expected_retry_limits() -> None:
     for manifest in sorted((repo_root() / "deploy").glob("job_*.yaml")):
         payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+        job_name = str(payload["name"])
+        expected_retry_limit = EXPECTED_REPLICA_RETRY_LIMITS.get(job_name, 3)
         configuration = payload["properties"]["configuration"]
-        assert configuration["replicaRetryLimit"] == 3, manifest.name
+        assert configuration["replicaRetryLimit"] == expected_retry_limit, manifest.name
 
 
 def test_pg_dsn_secret_is_always_bound_to_postgres_env() -> None:

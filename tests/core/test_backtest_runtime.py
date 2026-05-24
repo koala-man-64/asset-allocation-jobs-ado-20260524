@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from core.backtest_runtime import (
     BacktestDataQualityError,
+    BacktestRunNotExecutableError,
     PendingRebalancePlan,
     PolicyRuntimeState,
     RebalanceTarget,
@@ -824,6 +825,44 @@ def test_execution_settings_from_run_accepts_legacy_assumptions_payload() -> Non
     assert settings.initialCapital == pytest.approx(250_000)
     assert settings.executionModel == "simple_bps"
     assert settings.commissionBps == pytest.approx(2.0)
+
+
+def test_execute_backtest_run_rejects_terminal_run_without_starting(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            self.started = False
+
+        def get_run(self, run_id: str):  # type: ignore[no-untyped-def]
+            return {"run_id": run_id, "status": "completed"}
+
+        def start_run(self, run_id: str, execution_name: str | None = None) -> None:
+            self.started = True
+            raise AssertionError("terminal runs must not be started")
+
+    monkeypatch.setattr("core.backtest_runtime.BacktestRepository", _FakeRepo)
+
+    with pytest.raises(BacktestRunNotExecutableError) as exc:
+        execute_backtest_run("postgresql://test", run_id="run-123", execution_name="worker-1")
+
+    assert exc.value.no_op is True
+    assert exc.value.reason == "terminal_state"
+
+
+def test_execute_backtest_run_rejects_foreign_running_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            return None
+
+        def get_run(self, run_id: str):  # type: ignore[no-untyped-def]
+            return {"run_id": run_id, "status": "running", "execution_name": "other-worker"}
+
+    monkeypatch.setattr("core.backtest_runtime.BacktestRepository", _FakeRepo)
+
+    with pytest.raises(BacktestRunNotExecutableError) as exc:
+        execute_backtest_run("postgresql://test", run_id="run-123", execution_name="worker-1")
+
+    assert exc.value.no_op is True
+    assert exc.value.reason == "foreign_execution_owner"
 
 
 def test_pending_plan_preserves_removed_positions_when_close_removed_positions_disabled() -> None:
@@ -1984,6 +2023,7 @@ def test_execute_backtest_run_publishes_full_results_payload(monkeypatch: pytest
             assert run_id == self._state["run_id"]
             captured["completed_summary"] = dict(summary)
             self._state["status"] = "completed"
+            raise RuntimeError("completion response lost after server commit")
 
     def _definition() -> ResolvedBacktestDefinition:
         base = _sample_definition()

@@ -2023,7 +2023,7 @@ properties:
     assert any("cronExpression invariant mismatch" in error for error in errors)
 
 
-def test_verify_deployed_job_runtime_rejects_non_three_retry_limit() -> None:
+def test_verify_deployed_job_runtime_rejects_non_default_retry_limit() -> None:
     module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime_policy")
     rendered_jobs = {
         "example-job": yaml.safe_load(
@@ -2043,6 +2043,62 @@ properties:
     errors = module._manifest_runtime_invariant_errors(rendered_jobs)
 
     assert any("replicaRetryLimit invariant mismatch" in error for error in errors)
+
+
+def test_verify_deployed_job_runtime_accepts_backtest_retry_limit_zero() -> None:
+    module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime_policy")
+    rendered_jobs = {
+        "backtests-job": yaml.safe_load(
+            """
+name: backtests-job
+properties:
+  configuration:
+    triggerType: Manual
+    replicaRetryLimit: 0
+  template:
+    containers:
+    - image: registry/image@sha256:expected
+"""
+        ),
+        "backtests-reconcile-job": yaml.safe_load(
+            """
+name: backtests-reconcile-job
+properties:
+  configuration:
+    triggerType: Schedule
+    replicaRetryLimit: 0
+  template:
+    containers:
+    - image: registry/image@sha256:expected
+"""
+        ),
+    }
+
+    errors = module._manifest_runtime_invariant_errors(rendered_jobs)
+
+    assert not errors
+
+
+def test_verify_deployed_job_runtime_rejects_backtest_non_zero_retry_limit() -> None:
+    module = load_module("scripts/workflows/verify_deployed_job_runtime.py", "verify_deployed_job_runtime_policy")
+    rendered_jobs = {
+        "backtests-job": yaml.safe_load(
+            """
+name: backtests-job
+properties:
+  configuration:
+    triggerType: Manual
+    replicaRetryLimit: 3
+  template:
+    containers:
+    - image: registry/image@sha256:expected
+"""
+        )
+    }
+
+    errors = module._manifest_runtime_invariant_errors(rendered_jobs)
+
+    assert any("expected 0, found 3" in error for error in errors)
 
 
 def test_verify_deployed_job_runtime_detects_drift_without_printing_env_values(

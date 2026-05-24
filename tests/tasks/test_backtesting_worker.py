@@ -195,7 +195,7 @@ def test_main_preserves_primary_failure_when_reporting_also_fails(monkeypatch: p
     monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
     monkeypatch.setattr(worker.logger, "info", lambda *args, **kwargs: None)
     messages: list[str] = []
-    monkeypatch.setattr(worker.logger, "exception", lambda message, *args: messages.append(message % args))
+    monkeypatch.setattr(worker.logger, "error", lambda message, *args: messages.append(message % args))
 
     class _FakeRepo:
         def __init__(self, _dsn: str) -> None:
@@ -214,6 +214,120 @@ def test_main_preserves_primary_failure_when_reporting_also_fails(monkeypatch: p
     assert worker.main() == 1
     assert any("Backtest run failed: run_id=run-123" in message for message in messages)
     assert any("Backtest failure reporting failed: run_id=run-123" in message for message in messages)
+
+
+def test_main_returns_success_for_terminal_explicit_run_without_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.setenv("BACKTEST_RUN_ID", "run-123")
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+    monkeypatch.setattr(worker, "execute_backtest_run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no-op")))
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            self.failed = False
+
+        def get_run(self, run_id: str):
+            return {"run_id": run_id, "status": "completed"}
+
+        def fail_run(self, run_id: str, *, error: str) -> None:
+            self.failed = True
+            raise AssertionError("terminal no-op must not fail the run")
+
+    monkeypatch.setattr(worker, "BacktestRepository", _FakeRepo)
+
+    assert worker.main() == 0
+
+
+def test_main_rejects_claim_that_is_not_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.delenv("BACKTEST_RUN_ID", raising=False)
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+    monkeypatch.setattr(worker, "execute_backtest_run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no-op")))
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            return None
+
+        def claim_next_run(self, *, execution_name: str | None = None):
+            return {"run_id": "run-123", "status": "queued", "execution_name": execution_name}
+
+    monkeypatch.setattr(worker, "BacktestRepository", _FakeRepo)
+
+    assert worker.main() == 1
+
+
+def test_main_rejects_foreign_claim_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.setenv("CONTAINER_APP_JOB_EXECUTION_NAME", "worker-1")
+    monkeypatch.delenv("BACKTEST_RUN_ID", raising=False)
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+    monkeypatch.setattr(worker, "execute_backtest_run", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("no-op")))
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            return None
+
+        def claim_next_run(self, *, execution_name: str | None = None):
+            return {"run_id": "run-123", "status": "running", "execution_name": "worker-2"}
+
+    monkeypatch.setattr(worker, "BacktestRepository", _FakeRepo)
+
+    assert worker.main() == 1
+
+
+def test_main_does_not_fail_run_when_completion_is_uncertain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.setenv("BACKTEST_RUN_ID", "run-123")
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            return None
+
+        def get_run(self, run_id: str):
+            return {"run_id": run_id, "status": "running"}
+
+        def fail_run(self, run_id: str, *, error: str) -> None:
+            raise AssertionError("completion-uncertain runs must not be failed by the worker")
+
+    def _raise_completion_uncertain(*args, **kwargs):  # type: ignore[no-untyped-def]
+        cause = RuntimeError("complete failed")
+        raise worker.BacktestCompletionUncertainError("run-123", status="running", cause=cause)
+
+    monkeypatch.setattr(worker, "BacktestRepository", _FakeRepo)
+    monkeypatch.setattr(worker, "execute_backtest_run", _raise_completion_uncertain)
+
+    assert worker.main() == 1
+
+
+def test_main_sanitizes_persisted_failure_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://test:test@localhost:5432/asset_allocation")
+    monkeypatch.setenv("BACKTEST_RUN_ID", "run-123")
+    monkeypatch.setattr(worker, "preflight_dependencies", lambda **_kwargs: None)
+    failures: list[str] = []
+
+    class _FakeRepo:
+        def __init__(self, _dsn: str) -> None:
+            return None
+
+        def get_run(self, run_id: str):
+            return {"run_id": run_id, "status": "running"}
+
+        def fail_run(self, run_id: str, *, error: str) -> None:
+            failures.append(error)
+
+    def _raise_sensitive_failure(*args, **kwargs):  # type: ignore[no-untyped-def]
+        url = "postgresql://" + "alice" + ":" + "s3cr3t" + "@db/app"
+        raise RuntimeError(url + " " + "pass" + "word=abc123")
+
+    monkeypatch.setattr(worker, "BacktestRepository", _FakeRepo)
+    monkeypatch.setattr(worker, "execute_backtest_run", _raise_sensitive_failure)
+
+    assert worker.main() == 1
+    assert len(failures) == 1
+    assert "<redacted>" in failures[0]
+    assert "s3cr3t" not in failures[0]
+    assert "abc123" not in failures[0]
 
 
 def test_reconcile_task_returns_success_and_logs_counts(monkeypatch: pytest.MonkeyPatch) -> None:

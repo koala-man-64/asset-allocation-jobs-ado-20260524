@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.metadata
 from pathlib import Path
 import subprocess
@@ -12,6 +13,14 @@ REQUIRED_SHARED_PACKAGES = (
     "asset-allocation-contracts",
     "asset-allocation-runtime-common",
 )
+REQUIRED_SHARED_IMPORTS = {
+    "asset-allocation-contracts": "asset_allocation_contracts",
+    "asset-allocation-runtime-common": "asset_allocation_runtime_common",
+}
+
+
+def is_current_python_executable(python_exe: str) -> bool:
+    return Path(python_exe).resolve() == Path(sys.executable).resolve()
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +70,12 @@ def validate_shared_dependency_compatibility(
         return
 
     details = completed.stderr.strip() or completed.stdout.strip() or "pip reported a dependency resolution failure."
+    if "No matching distribution found for asset-allocation-" in details:
+        details += (
+            "\n\nAction: authenticate and configure the Azure Artifacts package feed before running this gate. "
+            "In Azure Pipelines, run PipAuthenticate first. Locally, configure pip with the project feed "
+            "without echoing tokens or secrets."
+        )
     raise SystemExit(
         "Shared package pins do not resolve together:\n"
         f"- asset-allocation-contracts=={contracts_version}\n"
@@ -69,7 +84,7 @@ def validate_shared_dependency_compatibility(
     )
 
 
-def validate_active_shared_dependency_versions(expected_versions: dict[str, str]) -> None:
+def validate_active_shared_dependency_versions(expected_versions: dict[str, str], *, verify_imports: bool = True) -> None:
     mismatches: list[str] = []
     for package_name, expected_version in expected_versions.items():
         try:
@@ -81,8 +96,21 @@ def validate_active_shared_dependency_versions(expected_versions: dict[str, str]
             mismatches.append(
                 f"- {package_name} active version {active_version} does not match pinned version {expected_version}"
             )
+            continue
+
+        if not verify_imports:
+            continue
+
+        import_name = REQUIRED_SHARED_IMPORTS[package_name]
+        try:
+            importlib.import_module(import_name)
+        except Exception as exc:
+            mismatches.append(
+                f"- {package_name} metadata version {active_version} is installed, "
+                f"but importing {import_name} failed: {type(exc).__name__}: {exc}"
+            )
     if mismatches:
-        raise SystemExit("Active shared package versions differ from repo pins:\n" + "\n".join(mismatches))
+        raise SystemExit("Active shared package versions differ from repo pins or imports failed:\n" + "\n".join(mismatches))
 
 
 def validate_repo_shared_dependency_compatibility(
@@ -104,7 +132,8 @@ def validate_repo_shared_dependency_compatibility(
         {
             "asset-allocation-contracts": resolved_contracts_version,
             "asset-allocation-runtime-common": resolved_runtime_common_version,
-        }
+        },
+        verify_imports=is_current_python_executable(python_exe),
     )
     return resolved_contracts_version, resolved_runtime_common_version
 

@@ -10,7 +10,11 @@ import yaml
 
 
 _BOOLEAN_TEXT = {"true": "true", "false": "false"}
-_REQUIRED_REPLICA_RETRY_LIMIT = 3
+_DEFAULT_REPLICA_RETRY_LIMIT = 3
+_JOB_REPLICA_RETRY_LIMITS = {
+    "backtests-job": 0,
+    "backtests-reconcile-job": 0,
+}
 _REQUIRED_MARKET_RUNTIME = {
     "bronze-market-job": {"triggerType": "schedule", "cronExpression": "0 22 * * 1-5"},
     "silver-market-job": {"triggerType": "manual"},
@@ -193,6 +197,10 @@ def _cron(configuration: dict[str, Any]) -> str:
     return _normalize(trigger.get("cronExpression"))
 
 
+def _expected_replica_retry_limit(job_name: str) -> int:
+    return _JOB_REPLICA_RETRY_LIMITS.get(job_name, _DEFAULT_REPLICA_RETRY_LIMIT)
+
+
 def query_job_runtime(*, job_name: str, resource_group: str) -> dict[str, Any]:
     output = subprocess.check_output(
         [
@@ -319,15 +327,17 @@ def _manifest_runtime_invariant_errors(rendered_jobs: dict[str, dict[str, Any]])
         try:
             actual_retry = int(configuration.get("replicaRetryLimit"))
         except (TypeError, ValueError):
+            expected_retry = _expected_replica_retry_limit(job_name)
             errors.append(
                 f"{job_name}: replicaRetryLimit invariant mismatch: "
-                f"expected {_REQUIRED_REPLICA_RETRY_LIMIT}, found invalid"
+                f"expected {expected_retry}, found invalid"
             )
             continue
-        if actual_retry != _REQUIRED_REPLICA_RETRY_LIMIT:
+        expected_retry = _expected_replica_retry_limit(job_name)
+        if actual_retry != expected_retry:
             errors.append(
                 f"{job_name}: replicaRetryLimit invariant mismatch: "
-                f"expected {_REQUIRED_REPLICA_RETRY_LIMIT}, found {actual_retry}"
+                f"expected {expected_retry}, found {actual_retry}"
             )
 
         identity_settings = _identity_settings(configuration)

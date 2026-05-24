@@ -11,10 +11,12 @@ Runtime-owned jobs repository for:
 Local development installs versioned shared packages rather than sibling repos:
 
 ```powershell
-python -m pip install asset-allocation-contracts==3.45.0
-python -m pip install asset-allocation-runtime-common==3.23.0
+python -m pip install asset-allocation-contracts==3.50.0
+python -m pip install asset-allocation-runtime-common==3.27.0
 python scripts/run_quality_gate.py check-fast
 ```
+
+Configure pip for the Azure Artifacts project feed before installing or running `scripts/workflows/validate_shared_dependency_compatibility.py`. In Azure Pipelines this is handled by `PipAuthenticate`; locally, use a pip config or `PIP_EXTRA_INDEX_URL` without printing tokens or feed credentials to the console.
 
 Run the full suite separately when needed:
 
@@ -113,5 +115,5 @@ Backtest lifecycle state is owned by `asset-allocation-contracts` plus the contr
 - `core/backtest_runtime.py` sends wall-clock heartbeats during long sections and writes Postgres-backed v7 results. Strict research integrity mode is the default: date-only slow data uses the prior session, timestamped slow data must be available by the bar timestamp, held or selected symbols with missing execution/valuation prices fail before result publication, construction leaves residual cash when fewer names qualify than `topN`, and buy sizing reserves simple flat-bps costs. `legacy_replay` is only for reproducing older survivability behavior.
 - The execution model remains `simple_bps` with `executionModelQuality=not_tca_grade` and `approvalReadiness=research_only`; these backtests are deterministic research replay outputs, not execution-quality or live-risk approval artifacts.
 - Default-regime backtest policy is observe-only under the published contracts. The runtime records regime trace rows but does not block entries or rescale exposure from default-regime state.
-- `scripts/profile_backtest_runtime.py` is the profiling harness for the multiprocessing gate. `BACKTEST_RANKING_MAX_WORKERS` remains a benchmark-only knob and defaults to `1`.
+- `scripts/profile_backtest_runtime.py` is the profiling harness for the multiprocessing gate. It requires `--environment` with an explicit non-production value such as `local`, `dev`, `test`, `qa`, `staging`, `sandbox`, `ci`, or `perf`, and it rejects production-like values before execution. `BACKTEST_RANKING_MAX_WORKERS` remains a benchmark-only knob and defaults to `1`.
 - Multiprocessing is intentionally disabled by default. Scale backtests by starting more ACA executions, not by turning one worker into a multi-run drain loop.

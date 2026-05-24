@@ -14,9 +14,9 @@ from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, model_validator
 from asset_allocation_runtime_common import BACKTEST_RESULTS_SCHEMA_VERSION, persist_backtest_results
 
+from asset_allocation_contracts.backtest import BacktestExecutionSettings
 from asset_allocation_runtime_common.backtest_repository import BacktestRepository
 from asset_allocation_runtime_common.foundation.postgres import connect
 from asset_allocation_runtime_common.ranking_engine import service as ranking_service
@@ -25,39 +25,6 @@ from asset_allocation_runtime_common.ranking_engine.compat import (
     normalize_ranking_schema_config_payload,
 )
 from asset_allocation_runtime_common.ranking_engine.contracts import RankingSchemaConfig
-try:
-    from asset_allocation_contracts.backtest import BacktestExecutionSettings
-except ImportError:
-    class BacktestExecutionSettings(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-
-        initialCapital: float | None = Field(default=None, gt=0)
-        benchmarkSymbol: str | None = Field(default=None, min_length=1, max_length=32)
-        executionModel: str = "simple_bps"
-        commissionBps: float | None = Field(default=None, ge=0)
-        slippageBps: float | None = Field(default=None, ge=0)
-        notes: str = Field(default="", max_length=2000)
-
-        @model_validator(mode="before")
-        @classmethod
-        def normalize_legacy_cost_model(cls, value: object) -> object:
-            if not isinstance(value, dict):
-                return value
-            payload = dict(value)
-            if "executionModel" not in payload and "costModel" in payload:
-                legacy_cost_model = str(payload.get("costModel") or "").strip().lower()
-                if legacy_cost_model:
-                    payload["executionModel"] = "simple_bps" if legacy_cost_model == "default" else legacy_cost_model
-            payload.pop("costModel", None)
-            return payload
-
-        @model_validator(mode="after")
-        def validate_supported_execution_model(self) -> "BacktestExecutionSettings":
-            if self.executionModel != "simple_bps":
-                raise ValueError(
-                    "Backtests currently only support executionSettings.executionModel='simple_bps'."
-                )
-            return self
 from asset_allocation_runtime_common.domain.regime import (
     DEFAULT_REGIME_MODEL_NAME,
     evaluate_regime_gate,
@@ -76,6 +43,45 @@ from core.backtest_rebalance_policy import (
     normalize_rebalance_frequency,
 )
 logger = logging.getLogger(__name__)
+
+_BACKTEST_STATUS_QUEUED = "queued"
+_BACKTEST_STATUS_RUNNING = "running"
+_BACKTEST_STATUS_COMPLETED = "completed"
+_TERMINAL_BACKTEST_STATUSES = frozenset({"completed", "failed", "canceled", "cancelled"})
+_EXECUTABLE_BACKTEST_STATUSES = frozenset({_BACKTEST_STATUS_QUEUED, _BACKTEST_STATUS_RUNNING})
+
+
+class BacktestRunNotExecutableError(RuntimeError):
+    """Raised when a run is not in a lifecycle state this worker may compute."""
+
+    def __init__(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        reason: str,
+        no_op: bool = False,
+    ) -> None:
+        super().__init__(
+            f"Backtest run '{run_id}' is not executable: status={status or '-'} reason={reason}."
+        )
+        self.run_id = run_id
+        self.status = status
+        self.reason = reason
+        self.no_op = no_op
+
+
+class BacktestCompletionUncertainError(RuntimeError):
+    """Raised after result publish when terminal completion cannot be confirmed."""
+
+    def __init__(self, run_id: str, *, status: str | None, cause: Exception) -> None:
+        clean_status = status or "unknown"
+        super().__init__(
+            f"Backtest run '{run_id}' published results but completion could not be confirmed: status={clean_status}."
+        )
+        self.run_id = run_id
+        self.status = clean_status
+        self.cause = cause
 
 _PRICE_TABLE = "market_data"
 _PRICE_COLUMNS = {"open", "high", "low", "close", "volume"}
@@ -209,6 +215,35 @@ def _execution_settings_from_run(run: dict[str, Any]) -> BacktestExecutionSettin
         if validated.model_dump(exclude_none=True):
             return validated
     return None
+
+
+def _run_status(run: dict[str, Any] | None) -> str:
+    if not isinstance(run, dict):
+        return ""
+    return str(run.get("status") or "").strip().lower()
+
+
+def _run_execution_name(run: dict[str, Any] | None) -> str:
+    if not isinstance(run, dict):
+        return ""
+    return str(run.get("execution_name") or run.get("executionName") or "").strip()
+
+
+def _assert_backtest_run_executable(
+    run: dict[str, Any],
+    *,
+    run_id: str,
+    execution_name: str | None,
+) -> None:
+    status = _run_status(run)
+    if status in _TERMINAL_BACKTEST_STATUSES:
+        raise BacktestRunNotExecutableError(run_id, status=status, reason="terminal_state", no_op=True)
+    if status not in _EXECUTABLE_BACKTEST_STATUSES:
+        raise BacktestRunNotExecutableError(run_id, status=status, reason="unsupported_state")
+    if status == _BACKTEST_STATUS_RUNNING and execution_name:
+        owner = _run_execution_name(run)
+        if owner and owner != execution_name:
+            raise BacktestRunNotExecutableError(run_id, status=status, reason="foreign_execution_owner", no_op=True)
 
 
 def _strict_research_integrity(mode: str) -> bool:
@@ -3470,11 +3505,13 @@ def execute_backtest_run(
     run = repo.get_run(run_id)
     if not run:
         raise ValueError(f"Run '{run_id}' not found.")
-    if run["status"] == "queued":
+    _assert_backtest_run_executable(run, run_id=run_id, execution_name=execution_name)
+    if _run_status(run) == _BACKTEST_STATUS_QUEUED:
         repo.start_run(run_id, execution_name=execution_name)
         run = repo.get_run(run_id)
     if not run:
         raise ValueError(f"Run '{run_id}' not found after start.")
+    _assert_backtest_run_executable(run, run_id=run_id, execution_name=execution_name)
 
     start_ts = _ensure_utc(run["start_ts"])
     end_ts = _ensure_utc(run["end_ts"])
@@ -4455,5 +4492,20 @@ def execute_backtest_run(
         data_quality_rows=len(data_quality_event_rows),
         policy_event_rows=len(policy_event_rows),
     )
-    repo.complete_run(run_id, summary=summary)
+    try:
+        repo.complete_run(run_id, summary=summary)
+    except Exception as exc:
+        current_status: str | None = None
+        try:
+            current_status = _run_status(repo.get_run(run_id))
+        except Exception:
+            current_status = None
+        if current_status == _BACKTEST_STATUS_COMPLETED:
+            _log_stage_timing(
+                "complete_confirmed_after_error",
+                runtime_started_at,
+                run_id=run_id,
+            )
+            return {"summary": summary}
+        raise BacktestCompletionUncertainError(run_id, status=current_status, cause=exc) from exc
     return {"summary": summary}
