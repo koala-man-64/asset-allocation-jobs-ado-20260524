@@ -53,7 +53,8 @@ OFFICIAL_SOURCES: Final[frozenset[str]] = frozenset(
         "treasury_auction_schedule",
     }
 )
-STRUCTURED_VENDOR_SOURCES: Final[frozenset[str]] = frozenset({"nasdaq_tables"})
+ALPHA_VANTAGE_INDICATOR_SOURCE: Final[str] = "alpha_vantage_indicators"
+STRUCTURED_VENDOR_SOURCES: Final[frozenset[str]] = frozenset({"nasdaq_tables", ALPHA_VANTAGE_INDICATOR_SOURCE})
 HEADLINE_SOURCES: Final[frozenset[str]] = frozenset(
     {"massive_news", "alpaca_news", "alpha_vantage_news"}
 )
@@ -68,6 +69,7 @@ ALL_SOURCES: Final[tuple[str, ...]] = (
     "boj_release_schedule",
     "treasury_auction_schedule",
     "nasdaq_tables",
+    ALPHA_VANTAGE_INDICATOR_SOURCE,
     "massive_news",
     "alpaca_news",
     "alpha_vantage_news",
@@ -83,6 +85,7 @@ DEFAULT_SOURCE_CADENCE_MINUTES: Final[dict[str, int]] = {
     "boj_release_schedule": 1440,
     "treasury_auction_schedule": 720,
     "nasdaq_tables": 60,
+    ALPHA_VANTAGE_INDICATOR_SOURCE: 1440,
     "massive_news": 15,
     "alpaca_news": 15,
     "alpha_vantage_news": 15,
@@ -301,9 +304,42 @@ SOURCE_PRIORITY: Final[dict[str, int]] = {
     "boj_release_schedule": 10,
     "treasury_auction_schedule": 10,
     "nasdaq_tables": 20,
+    ALPHA_VANTAGE_INDICATOR_SOURCE: 30,
     "massive_news": 10,
     "alpaca_news": 20,
     "alpha_vantage_news": 30,
+}
+
+DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS: Final[tuple[str, ...]] = (
+    "REAL_GDP",
+    "REAL_GDP_PER_CAPITA",
+    "TREASURY_YIELD",
+    "FEDERAL_FUNDS_RATE",
+    "CPI",
+    "INFLATION",
+    "RETAIL_SALES",
+    "DURABLES",
+    "UNEMPLOYMENT",
+    "NONFARM_PAYROLL",
+)
+ALPHA_VANTAGE_ECONOMIC_INDICATORS: Final[frozenset[str]] = frozenset(DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS)
+ALPHA_VANTAGE_INDICATOR_DEFAULT_PARAMS: Final[dict[str, dict[str, str]]] = {
+    "REAL_GDP": {"interval": "quarterly"},
+    "TREASURY_YIELD": {"interval": "monthly", "maturity": "10year"},
+    "FEDERAL_FUNDS_RATE": {"interval": "monthly"},
+    "CPI": {"interval": "monthly"},
+}
+ALPHA_VANTAGE_INDICATOR_FIELD_NAMES: Final[dict[str, str]] = {
+    "REAL_GDP": "real_gdp",
+    "REAL_GDP_PER_CAPITA": "real_gdp_per_capita",
+    "TREASURY_YIELD": "treasury_yield_10year",
+    "FEDERAL_FUNDS_RATE": "federal_funds_rate",
+    "CPI": "cpi",
+    "INFLATION": "inflation",
+    "RETAIL_SALES": "retail_sales",
+    "DURABLES": "durable_goods_orders",
+    "UNEMPLOYMENT": "unemployment_rate",
+    "NONFARM_PAYROLL": "nonfarm_payroll",
 }
 
 FRED_MACRO_OBSERVATION_SOURCE: Final[str] = "fred_macro_observations"

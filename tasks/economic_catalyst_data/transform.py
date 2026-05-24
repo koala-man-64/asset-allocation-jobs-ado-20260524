@@ -224,6 +224,28 @@ def _fred_macro_series() -> dict[str, str]:
     return {}
 
 
+def _alpha_vantage_indicator_source() -> str:
+    return str(getattr(constants, "ALPHA_VANTAGE_INDICATOR_SOURCE", "alpha_vantage_indicators")).strip()
+
+
+def _alpha_vantage_indicator_field_name(function_name: str, params: dict[str, Any]) -> str:
+    function = _normalize_text(function_name).upper()
+    if function == "TREASURY_YIELD":
+        maturity = _normalize_key(params.get("maturity") or "10year")
+        return f"treasury_yield_{maturity}" if maturity else "treasury_yield"
+    return getattr(constants, "ALPHA_VANTAGE_INDICATOR_FIELD_NAMES", {}).get(function, _normalize_key(function))
+
+
+def _alpha_vantage_indicator_series_id(function_name: str, params: dict[str, Any]) -> str:
+    function = _normalize_text(function_name).upper()
+    parts = [function]
+    for key in ("interval", "maturity"):
+        value = _normalize_text(params.get(key))
+        if value:
+            parts.append(f"{key}={value}")
+    return ":".join(parts)
+
+
 def _ensure_frame(records: Sequence[dict[str, Any]], columns: Sequence[str]) -> pd.DataFrame:
     if not records:
         return _blank_frame(columns)
@@ -626,12 +648,14 @@ def _bronze_run_id_from_blob_name(value: Any) -> str:
 def parse_macro_observation_batches(
     batches: Sequence[dict[str, Any]],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    source_name = _fred_macro_observation_source()
+    fred_source_name = _fred_macro_observation_source()
+    alpha_vantage_source_name = _alpha_vantage_indicator_source()
     series_map = _fred_macro_series()
     observations: list[dict[str, Any]] = []
     quarantine: list[dict[str, Any]] = []
     for batch in batches:
-        if _normalize_text(batch.get("source_name")) != source_name:
+        source_name = _normalize_text(batch.get("source_name"))
+        if source_name not in {fred_source_name, alpha_vantage_source_name}:
             continue
         payload = batch.get("payload") or {}
         if not isinstance(payload, dict):
@@ -649,17 +673,39 @@ def parse_macro_observation_batches(
             )
             continue
 
+        metadata = batch.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
         ingested_at = _parse_datetime(batch.get("fetched_at") or batch.get("ingested_at"))
         source_blob_name = _normalize_text(batch.get("__source_blob_name"))
         bronze_content_hash = _normalize_text(batch.get("content_hash"))
         bronze_run_id = _normalize_text(batch.get("bronze_run_id")) or _bronze_run_id_from_blob_name(source_blob_name)
         silver_run_id = _normalize_text(batch.get("silver_run_id"))
         items = payload.get("observations") or payload.get("data") or []
+        alpha_params = {}
+        if source_name == alpha_vantage_source_name:
+            raw_params = payload.get("parameters") or metadata.get("parameters") or {}
+            alpha_params = raw_params if isinstance(raw_params, dict) else {}
+            alpha_function = (
+                _normalize_text(payload.get("function"))
+                or _normalize_text(metadata.get("function"))
+                or _normalize_text(batch.get("dataset_name")).split("_", 1)[0]
+            ).upper()
+            alpha_field_name = (
+                _normalize_text(payload.get("target_field"))
+                or _normalize_text(metadata.get("target_field"))
+                or _alpha_vantage_indicator_field_name(alpha_function, alpha_params)
+            )
+            alpha_series_id = _alpha_vantage_indicator_series_id(alpha_function, alpha_params)
         for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
-            series_id = _candidate_series_id(batch, item, payload)
-            field_name = series_map.get(series_id)
+            if source_name == alpha_vantage_source_name:
+                series_id = alpha_series_id
+                field_name = alpha_field_name
+            else:
+                series_id = _candidate_series_id(batch, item, payload)
+                field_name = series_map.get(series_id)
             raw_identifier = ":".join(
                 part
                 for part in (
@@ -1241,6 +1287,12 @@ def _parse_alpha_vantage_headlines(batch: dict[str, Any]) -> tuple[list[dict[str
     return [], headlines, []
 
 
+def _parse_alpha_vantage_indicator_batch(
+    batch: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    return [], [], []
+
+
 _PARSERS: dict[str, Any] = {
     "fred_releases": _parse_fred_batch,
     _fred_macro_observation_source(): _parse_fred_macro_observations_batch,
@@ -1252,6 +1304,7 @@ _PARSERS: dict[str, Any] = {
     "boj_release_schedule": _parse_boj_batch,
     "treasury_auction_schedule": _parse_treasury_batch,
     "nasdaq_tables": _parse_nasdaq_batch,
+    _alpha_vantage_indicator_source(): _parse_alpha_vantage_indicator_batch,
     "massive_news": _parse_massive_headlines,
     "alpaca_news": _parse_alpaca_headlines,
     "alpha_vantage_news": _parse_alpha_vantage_headlines,

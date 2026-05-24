@@ -110,11 +110,13 @@ ECONOMIC_CATALYST_CADENCE_NASDAQ_TABLES_MINUTES,deploy_var,variable,deploy_confi
 ECONOMIC_CATALYST_CADENCE_MASSIVE_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Massive economic catalyst headlines.
 ECONOMIC_CATALYST_CADENCE_ALPACA_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Alpaca economic catalyst headlines.
 ECONOMIC_CATALYST_CADENCE_ALPHA_VANTAGE_NEWS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Alpha Vantage economic catalyst headlines.
+ECONOMIC_CATALYST_CADENCE_ALPHA_VANTAGE_INDICATORS_MINUTES,deploy_var,variable,deploy_config,true,Per-source Bronze cadence in minutes for Alpha Vantage economic indicator observations.
 ECONOMIC_CATALYST_JOB_MODE,deploy_var,variable,deploy_config,true,Economic catalyst bronze mode. Use incremental for scheduled runs and historical_backfill for operator backfills.
 ECONOMIC_CATALYST_BACKFILL_START_DATE,deploy_var,variable,deploy_config,true,Oldest date requested by economic catalyst historical_backfill mode.
 ECONOMIC_CATALYST_BACKFILL_END_DATE,deploy_var,variable,deploy_config,false,Optional end date for economic catalyst historical_backfill mode. Leave unset to backfill through the current forward horizon.
 ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS,deploy_var,variable,deploy_config,true,Headline query window size in days for economic catalyst historical_backfill mode.
 ECONOMIC_CATALYST_ALPHA_VANTAGE_TOPICS,deploy_var,variable,deploy_config,true,Alpha Vantage news topics used by the economic catalyst bronze job.
+ECONOMIC_CATALYST_ALPHA_VANTAGE_INDICATORS,deploy_var,variable,deploy_config,true,Comma-separated Alpha Vantage economic indicator functions ingested by the economic catalyst bronze job.
 ECONOMIC_CATALYST_FOMC_SCHEDULE_URLS,deploy_var,variable,deploy_config,true,Comma-separated Federal Reserve schedule URLs used for FOMC calendar scraping.
 ECONOMIC_CATALYST_BLS_ICS_URL,deploy_var,variable,deploy_config,true,BLS release calendar ICS URL.
 ECONOMIC_CATALYST_BEA_SCHEDULE_URL,deploy_var,variable,deploy_config,true,BEA release schedule URL.

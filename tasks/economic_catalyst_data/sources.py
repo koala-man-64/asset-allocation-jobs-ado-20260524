@@ -368,6 +368,62 @@ def _fred_observation_window(config: EconomicCatalystConfig, *, now: datetime) -
     return start.date().isoformat(), end.date().isoformat()
 
 
+def _alpha_vantage_indicator_dataset_name(function_name: str, params: dict[str, str]) -> str:
+    parts = [str(function_name or "").strip().lower()]
+    for key in ("interval", "maturity"):
+        value = str(params.get(key) or "").strip().lower()
+        if value:
+            parts.append(value)
+    return "_".join(parts)
+
+
+def _alpha_vantage_indicator_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
+    if not config.alpha_vantage_api_key or not config.alpha_vantage_indicators:
+        return []
+    client = AlphaVantageClient(
+        AlphaVantageConfig(
+            api_key=config.alpha_vantage_api_key,
+            rate_limit_per_min=5,
+            max_workers=1,
+            timeout=config.http_timeout_seconds,
+            circuit_breaker_failure_threshold=config.alpha_vantage_circuit_failure_threshold,
+            circuit_breaker_open_seconds=config.alpha_vantage_circuit_open_seconds,
+        )
+    )
+    batches: list[RawSourceBatch] = []
+    try:
+        for function_name in config.alpha_vantage_indicators:
+            function = str(function_name or "").strip().upper()
+            params = dict(constants.ALPHA_VANTAGE_INDICATOR_DEFAULT_PARAMS.get(function, {}))
+            payload = client.fetch(function, None, **params)
+            batch_payload = dict(payload) if isinstance(payload, dict) else payload
+            if isinstance(batch_payload, dict):
+                batch_payload.setdefault("function", function)
+                if params:
+                    batch_payload.setdefault("parameters", params)
+                batch_payload.setdefault(
+                    "target_field",
+                    constants.ALPHA_VANTAGE_INDICATOR_FIELD_NAMES.get(function, function.lower()),
+                )
+            batches.append(
+                _json_batch(
+                    source_name=constants.ALPHA_VANTAGE_INDICATOR_SOURCE,
+                    dataset_name=_alpha_vantage_indicator_dataset_name(function, params),
+                    url="https://www.alphavantage.co/query",
+                    payload=batch_payload,
+                    fetched_at=now,
+                    metadata={
+                        "function": function,
+                        "parameters": params,
+                        "target_field": constants.ALPHA_VANTAGE_INDICATOR_FIELD_NAMES.get(function, function.lower()),
+                    },
+                )
+            )
+    finally:
+        client.close()
+    return batches
+
+
 def _fred_macro_observation_batches(config: EconomicCatalystConfig, *, now: datetime) -> list[RawSourceBatch]:
     if not config.fred_api_key:
         return []
@@ -757,6 +813,7 @@ _FETCHERS: dict[str, Callable[[EconomicCatalystConfig, datetime], list[RawSource
     "boj_release_schedule": lambda config, now: _boj_schedule_batches(config, now=now),
     "treasury_auction_schedule": lambda config, now: _treasury_auction_batches(config, now=now),
     "nasdaq_tables": lambda config, now: _nasdaq_table_batches(config, now=now),
+    constants.ALPHA_VANTAGE_INDICATOR_SOURCE: lambda config, now: _alpha_vantage_indicator_batches(config, now=now),
     "massive_news": lambda config, now: _massive_news_batches(config, now=now),
     "alpaca_news": lambda config, now: _alpaca_news_batches(config, now=now),
     "alpha_vantage_news": lambda config, now: _alpha_vantage_news_batches(config, now=now),

@@ -177,6 +177,7 @@ class EconomicCatalystConfig:
     alpaca_secret_key: str
     nasdaq_api_key: str
     alpha_vantage_news_topics: str
+    alpha_vantage_indicators: tuple[str, ...]
     fomc_schedule_urls: tuple[str, ...]
     bls_ics_url: str
     bea_schedule_url: str
@@ -262,6 +263,13 @@ class EconomicCatalystConfig:
                 "ECONOMIC_CATALYST_ALPHA_VANTAGE_TOPICS",
                 "economy_macro,financial_markets,fiscal_policy,finance",
             ),
+            alpha_vantage_indicators=tuple(
+                indicator.upper()
+                for indicator in _csv_or_default(
+                    os.environ.get("ECONOMIC_CATALYST_ALPHA_VANTAGE_INDICATORS", ""),
+                    constants.DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS,
+                )
+            ),
             fomc_schedule_urls=_csv_or_default(
                 os.environ.get("ECONOMIC_CATALYST_FOMC_SCHEDULE_URLS", ""),
                 constants.DEFAULT_FOMC_SCHEDULE_URLS,
@@ -302,6 +310,8 @@ class EconomicCatalystConfig:
         )
         if self.nasdaq_table_configs:
             sources.append("nasdaq_tables")
+        if self.alpha_vantage_api_key and self.alpha_vantage_indicators:
+            sources.append(constants.ALPHA_VANTAGE_INDICATOR_SOURCE)
         if self.massive_api_key:
             sources.append("massive_news")
         if self.alpaca_key_id and self.alpaca_secret_key:
@@ -351,6 +361,21 @@ class EconomicCatalystConfig:
                     errors[source_name] = "ECONOMIC_CATALYST_NASDAQ_TABLES is empty."
                 elif not self.nasdaq_api_key:
                     errors[source_name] = "NASDAQ_API_KEY is not configured."
+            elif source_name == constants.ALPHA_VANTAGE_INDICATOR_SOURCE:
+                if not self.alpha_vantage_api_key:
+                    errors[source_name] = "ALPHA_VANTAGE_API_KEY is not configured."
+                elif not self.alpha_vantage_indicators:
+                    errors[source_name] = "ECONOMIC_CATALYST_ALPHA_VANTAGE_INDICATORS is empty."
+                else:
+                    invalid = tuple(
+                        indicator
+                        for indicator in self.alpha_vantage_indicators
+                        if indicator not in constants.ALPHA_VANTAGE_ECONOMIC_INDICATORS
+                    )
+                    if invalid:
+                        errors[source_name] = (
+                            "Unsupported Alpha Vantage economic indicator(s): " + ", ".join(invalid)
+                        )
             elif source_name == "massive_news" and not self.massive_api_key:
                 errors[source_name] = "MASSIVE_API_KEY is not configured."
             elif source_name == "alpaca_news" and (not self.alpaca_key_id or not self.alpaca_secret_key):

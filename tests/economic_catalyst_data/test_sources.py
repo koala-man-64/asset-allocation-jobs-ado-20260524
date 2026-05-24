@@ -14,6 +14,8 @@ from tasks.economic_catalyst_data import sources as source_module
 def _config(
     *,
     fred_api_key: str = "",
+    alpha_vantage_api_key: str = "",
+    alpha_vantage_indicators: tuple[str, ...] = constants.DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS,
     massive_api_key: str = "massive",
     nasdaq_api_key: str = "nasdaq",
     nasdaq_tables: tuple[NasdaqTableConfig, ...] | None = None,
@@ -40,7 +42,7 @@ def _config(
         disable_dedupe=False,
         disable_cadence=False,
         fred_api_key=fred_api_key,
-        alpha_vantage_api_key="",
+        alpha_vantage_api_key=alpha_vantage_api_key,
         alpha_vantage_circuit_failure_threshold=3,
         alpha_vantage_circuit_open_seconds=300.0,
         massive_api_key=massive_api_key,
@@ -48,6 +50,7 @@ def _config(
         alpaca_secret_key="",
         nasdaq_api_key=nasdaq_api_key,
         alpha_vantage_news_topics="economy_macro",
+        alpha_vantage_indicators=alpha_vantage_indicators,
         fomc_schedule_urls=("https://example.com/fomc",),
         bls_ics_url="https://example.com/bls.ics",
         bea_schedule_url="https://example.com/bea",
@@ -204,6 +207,24 @@ def test_fetch_requested_sources_rejects_fred_macro_observations_missing_config(
             _config(fred_api_key=""),
             now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
             source_names=("fred_macro_observations",),
+        )
+
+
+def test_fetch_requested_sources_rejects_alpha_vantage_indicators_missing_config() -> None:
+    with pytest.raises(RuntimeError, match="alpha_vantage_indicators: ALPHA_VANTAGE_API_KEY is not configured"):
+        fetch_requested_sources(
+            _config(alpha_vantage_api_key="", alpha_vantage_indicators=("CPI",)),
+            now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+            source_names=(constants.ALPHA_VANTAGE_INDICATOR_SOURCE,),
+        )
+
+
+def test_fetch_requested_sources_rejects_unsupported_alpha_vantage_indicator() -> None:
+    with pytest.raises(RuntimeError, match="Unsupported Alpha Vantage economic indicator\\(s\\): NOT_A_SERIES"):
+        fetch_requested_sources(
+            _config(alpha_vantage_api_key="av", alpha_vantage_indicators=("CPI", "NOT_A_SERIES")),
+            now=datetime(2026, 4, 18, 12, 0, tzinfo=timezone.utc),
+            source_names=(constants.ALPHA_VANTAGE_INDICATOR_SOURCE,),
         )
 
 
@@ -368,9 +389,15 @@ def test_fred_macro_observations_requires_fred_api_key_for_configured_sources() 
     assert "fred_macro_observations" in _config(fred_api_key="fred").configured_sources()
 
 
+def test_alpha_vantage_indicators_require_key_for_configured_sources() -> None:
+    assert constants.ALPHA_VANTAGE_INDICATOR_SOURCE not in _config(alpha_vantage_api_key="").configured_sources()
+    assert constants.ALPHA_VANTAGE_INDICATOR_SOURCE in _config(alpha_vantage_api_key="av").configured_sources()
+
+
 def test_economic_catalyst_source_cadence_envs_override_defaults(monkeypatch) -> None:
     monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_FRED_RELEASES_MINUTES", "120")
     monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_FRED_MACRO_OBSERVATIONS_MINUTES", "360")
+    monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_ALPHA_VANTAGE_INDICATORS_MINUTES", "1440")
     monkeypatch.setenv("ECONOMIC_CATALYST_CADENCE_BLS_RELEASE_CALENDAR_MINUTES", "0")
     monkeypatch.setenv("ECONOMIC_CATALYST_NASDAQ_TABLES", "[]")
 
@@ -378,6 +405,7 @@ def test_economic_catalyst_source_cadence_envs_override_defaults(monkeypatch) ->
 
     assert config.source_cadence_minutes_for("fred_releases") == 120
     assert config.source_cadence_minutes_for("fred_macro_observations") == 360
+    assert config.source_cadence_minutes_for(constants.ALPHA_VANTAGE_INDICATOR_SOURCE) == 1440
     assert config.source_cadence_minutes_for("bls_release_calendar") == 1
     assert config.source_cadence_minutes_for("unknown_source") == 60
 
@@ -477,6 +505,58 @@ def test_fred_macro_observation_batches_fetches_target_series_with_stable_metada
     assert [params["series_id"] for params in captured] == ["DGS2", "DGS10", "BAMLH0A0HYM2"]
     assert all(params["api_key"] == "fred" for params in captured)
     assert all(params["limit"] == 1000 and params["offset"] == 0 for params in captured)
+
+
+def test_alpha_vantage_indicator_batches_fetch_configured_functions_with_metadata(monkeypatch) -> None:
+    captured: list[dict[str, object]] = []
+    closed = False
+
+    class _Client:
+        def __init__(self, config):
+            self.config = config
+
+        def fetch(self, function, symbol=None, **params):
+            captured.append({"function": function, "symbol": symbol, **params})
+            return {
+                "name": function,
+                "interval": params.get("interval", "monthly"),
+                "unit": "percent",
+                "data": [{"date": "2026-05-15", "value": "3.1"}],
+            }
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(source_module, "AlphaVantageClient", _Client)
+    config = _config(
+        alpha_vantage_api_key="av",
+        alpha_vantage_indicators=("CPI", "TREASURY_YIELD", "UNEMPLOYMENT"),
+    )
+
+    batches = source_module._alpha_vantage_indicator_batches(
+        config,
+        now=datetime(2026, 5, 17, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert [batch.source_name for batch in batches] == [constants.ALPHA_VANTAGE_INDICATOR_SOURCE] * 3
+    assert [batch.dataset_name for batch in batches] == [
+        "cpi_monthly",
+        "treasury_yield_monthly_10year",
+        "unemployment",
+    ]
+    assert [batch.metadata["function"] for batch in batches] == ["CPI", "TREASURY_YIELD", "UNEMPLOYMENT"]
+    assert [batch.payload["target_field"] for batch in batches] == [
+        "cpi",
+        "treasury_yield_10year",
+        "unemployment_rate",
+    ]
+    assert captured == [
+        {"function": "CPI", "symbol": None, "interval": "monthly"},
+        {"function": "TREASURY_YIELD", "symbol": None, "interval": "monthly", "maturity": "10year"},
+        {"function": "UNEMPLOYMENT", "symbol": None},
+    ]
+    assert closed is True
 
 
 def test_fred_macro_observation_batches_paginates_each_series_safely(monkeypatch) -> None:

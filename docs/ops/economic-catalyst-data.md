@@ -5,7 +5,7 @@ The `economic_catalyst_data` domain ingests official macro calendars, structured
 ## Scope
 
 - Official schedule and release sources: FRED, BLS, BEA, Federal Reserve, Treasury, ECB, BOE, BOJ.
-- Structured vendor overlays: Nasdaq Data Link table mappings configured through `ECONOMIC_CATALYST_NASDAQ_TABLES`.
+- Structured vendor overlays: Nasdaq Data Link table mappings configured through `ECONOMIC_CATALYST_NASDAQ_TABLES` and Alpha Vantage economic indicators configured through `ECONOMIC_CATALYST_ALPHA_VANTAGE_INDICATORS`.
 - Headline overlays: Massive primary, Alpaca and Alpha Vantage secondary.
 - Bronze selects sources from concrete runtime configuration: default official URLs, configured API credentials, and Nasdaq table mappings when present.
 - Postgres stores structured event surfaces plus headline metadata only. Raw payloads and full article text remain in Bronze storage.
@@ -24,7 +24,7 @@ Macro observation design for FRED regime-input source series is documented in [`
 ## Cadence
 
 - Bronze job runs every 30 minutes on weekdays with `replicaRetryLimit: 3`.
-- The Bronze runtime applies per-source cadences by default. Official calendar feeds default to daily, Treasury auction XML defaults to every 12 hours, FRED and Nasdaq tables default to hourly, and headline feeds default to every 15 minutes.
+- The Bronze runtime applies per-source cadences by default. Official calendar feeds default to daily, Treasury auction XML defaults to every 12 hours, FRED and Nasdaq tables default to hourly, Alpha Vantage economic indicators default to daily, and headline feeds default to every 15 minutes.
 - `ECONOMIC_CATALYST_GENERAL_POLL_MINUTES` is retained for the legacy full/hot-window selection path when `ECONOMIC_CATALYST_DISABLE_CADENCE=true`.
 - `ECONOMIC_CATALYST_DISABLED_SOURCES` and `ECONOMIC_CATALYST_ENABLED_SOURCES` provide runtime source kill switches. The current template disables `bls_release_calendar`, `massive_news`, and `alpaca_news` because recent production runs showed provider-side 403/400 failures.
 - Bronze manifests include `batches[]` entries with `{source, dataset, contentHash, changed, canonicalPath}`. Unchanged source payloads reuse the prior canonical raw path and are marked `changed=false`, so Silver does not reprocess them.
@@ -57,7 +57,7 @@ Serving views:
 
 ## Operations
 
-- Configure cadence, source URLs, credentials, and Nasdaq table mappings from `.env.web` using the `ECONOMIC_CATALYST_*` contract surface.
+- Configure cadence, source URLs, credentials, Nasdaq table mappings, and Alpha Vantage indicator functions from `.env.web` using the `ECONOMIC_CATALYST_*` contract surface.
 - Keep Bronze storage from `2024-01-01` forward. Delete older raw runs only after a cutoff-guarded enumeration confirms they are older than that retention boundary.
 - Bronze uses `ECONOMIC_CATALYST_JOB_MODE=incremental` for scheduled runs. Set `ECONOMIC_CATALYST_JOB_MODE=historical_backfill` with `ECONOMIC_CATALYST_BACKFILL_START_DATE` to widen structured and headline source windows; `ECONOMIC_CATALYST_BACKFILL_END_DATE` is optional and `ECONOMIC_CATALYST_BACKFILL_WINDOW_DAYS` controls headline query chunking.
 - Silver drains large Bronze backlogs in bounded replay windows. `SILVER_ECONOMIC_CATALYST_MAX_BLOBS_PER_RUN` defaults to `100`, `SILVER_ECONOMIC_CATALYST_RUN_BUDGET_SECONDS` defaults to `13800`, and `SILVER_ECONOMIC_CATALYST_MAX_CANDIDATE_BYTES` defaults to `256MiB`.

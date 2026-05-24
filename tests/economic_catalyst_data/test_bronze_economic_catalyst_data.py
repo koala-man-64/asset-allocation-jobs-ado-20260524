@@ -38,6 +38,7 @@ def _config(**overrides: object) -> EconomicCatalystConfig:
         "alpaca_secret_key": "alpaca-secret",
         "nasdaq_api_key": "nasdaq",
         "alpha_vantage_news_topics": "economy_macro",
+        "alpha_vantage_indicators": constants.DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS,
         "fomc_schedule_urls": ("https://example.com/fomc",),
         "bls_ics_url": "https://example.com/bls.ics",
         "bea_schedule_url": "https://example.com/bea",
@@ -77,6 +78,7 @@ def test_selected_sources_limits_hot_window_runs_to_fast_sources() -> None:
     assert selected == (
         "fred_releases",
         "nasdaq_tables",
+        "alpha_vantage_indicators",
         "massive_news",
         "alpaca_news",
         "alpha_vantage_news",

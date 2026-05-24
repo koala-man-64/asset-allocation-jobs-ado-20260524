@@ -290,6 +290,50 @@ def test_parse_macro_observation_batches_normalizes_fred_values_and_quarantines_
     assert quarantine.iloc[0]["reason"] == "invalid_observation_value_or_date"
 
 
+def test_parse_macro_observation_batches_normalizes_alpha_vantage_indicators() -> None:
+    observations, quarantine = transform.parse_macro_observation_batches(
+        [
+            {
+                "source_name": constants.ALPHA_VANTAGE_INDICATOR_SOURCE,
+                "dataset_name": "cpi_monthly",
+                "fetched_at": "2026-05-17T07:00:00Z",
+                "content_hash": "bronze-hash-av",
+                "__source_blob_name": "economic-catalyst/runs/run-1/raw/alpha_vantage_indicators/cpi_monthly.json",
+                "silver_run_id": "silver-run-1",
+                "metadata": {
+                    "function": "CPI",
+                    "parameters": {"interval": "monthly"},
+                    "target_field": "cpi",
+                },
+                "payload": {
+                    "function": "CPI",
+                    "parameters": {"interval": "monthly"},
+                    "target_field": "cpi",
+                    "data": [
+                        {"date": "2026-05-01", "value": "318.2"},
+                        {"date": "2026-06-01", "value": "."},
+                    ],
+                },
+            }
+        ]
+    )
+
+    assert len(observations) == 1
+    row = observations.iloc[0]
+    assert row["as_of_date"] == datetime(2026, 5, 1).date()
+    assert row["series_id"] == "CPI:interval=monthly"
+    assert row["field_name"] == "cpi"
+    assert row["value"] == pytest.approx(318.2)
+    assert row["source_name"] == constants.ALPHA_VANTAGE_INDICATOR_SOURCE
+    assert row["source_blob_name"] == "economic-catalyst/runs/run-1/raw/alpha_vantage_indicators/cpi_monthly.json"
+    assert row["bronze_content_hash"] == "bronze-hash-av"
+    assert row["bronze_run_id"] == "run-1"
+    assert row["silver_run_id"] == "silver-run-1"
+    assert len(quarantine) == 1
+    assert quarantine.iloc[0]["source_name"] == constants.ALPHA_VANTAGE_INDICATOR_SOURCE
+    assert quarantine.iloc[0]["reason"] == "invalid_observation_value_or_date"
+
+
 def test_dedupe_macro_observations_preserves_realtime_vintages_and_compacts_exact_duplicates() -> None:
     columns = transform._macro_observation_columns()
     existing = _frame(

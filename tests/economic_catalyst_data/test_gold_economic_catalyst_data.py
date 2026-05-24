@@ -36,6 +36,7 @@ def _config() -> EconomicCatalystConfig:
         alpaca_secret_key="alpaca-secret",
         nasdaq_api_key="nasdaq",
         alpha_vantage_news_topics="economy_macro",
+        alpha_vantage_indicators=constants.DEFAULT_ALPHA_VANTAGE_ECONOMIC_INDICATORS,
         fomc_schedule_urls=("https://example.com/fomc",),
         bls_ics_url="https://example.com/bls.ics",
         bea_schedule_url="https://example.com/bea",
