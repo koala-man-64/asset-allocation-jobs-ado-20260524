@@ -1,20 +1,67 @@
-from hook_utils import additional_context, emit_json, extract_prompt, read_hook_input
+from hook_utils import (
+    additional_context,
+    azure_devops_agent_authority_lines,
+    emit_json,
+    extract_prompt,
+    read_hook_input,
+)
 
 
 LANES = (
     (
         "finish",
-        ("finish it", "complete workflow", "complete your workflow", "commit", "push", "pull request", " pr ", "merge", "squash"),
+        (
+            "finish it",
+            "complete workflow",
+            "complete your workflow",
+            "commit",
+            "push",
+            "pull request",
+            " pr ",
+            "merge",
+            "squash",
+            "auto-complete",
+            "approve pr",
+            "approve pull request",
+            "complete pr",
+            "complete pull request",
+            "close work item",
+            "close workitem",
+            "complete work item",
+            "complete workitem",
+            "transition-work-items",
+        ),
         "delivery-orchestrator-agent -> gateway-bookkeeper -> code-drift-sentinel -> software-testing-validation-architect -> qa-release-gate-agent -> git-hygiene-orchestrator",
     ),
     (
         "ci-pipeline",
-        ("pipeline", "build failed", "failed build", "failing check", "failed check", "ci", "validation failed", "re-queue", "rerun"),
+        (
+            "pipeline",
+            "build failed",
+            "failed build",
+            "failing check",
+            "failed check",
+            "ci",
+            "validation failed",
+            "re-queue",
+            "rerun",
+        ),
         "delivery-orchestrator-agent -> actionmedic -> azure-devops-cicd-expert -> software-testing-validation-architect -> qa-release-gate-agent -> gateway-bookkeeper",
     ),
     (
         "production-incident",
-        ("production", "prod", "live", "incident", "500", "traceback", "exception", "relation ", "does not exist", "unavailable"),
+        (
+            "production",
+            "prod",
+            "live",
+            "incident",
+            "500",
+            "traceback",
+            "exception",
+            "relation ",
+            "does not exist",
+            "unavailable",
+        ),
         "delivery-orchestrator-agent -> forensic-debugger -> relevant specialist -> qa-release-gate-agent -> gateway-bookkeeper",
     ),
     (
@@ -65,12 +112,24 @@ def classify(prompt: str) -> tuple[str, str]:
     for lane, needles, sequence in LANES:
         if any(needle in normalized for needle in needles):
             return lane, sequence
-    return "implementation", "delivery-orchestrator-agent -> gateway-bookkeeper when tracked -> delivery-engineer-agent -> code-drift-sentinel -> software-testing-validation-architect -> qa-release-gate-agent -> git-hygiene-orchestrator"
+    return (
+        "implementation",
+        "delivery-orchestrator-agent -> gateway-bookkeeper when tracked -> delivery-engineer-agent -> code-drift-sentinel -> software-testing-validation-architect -> qa-release-gate-agent -> git-hygiene-orchestrator",
+    )
 
 
 def contract_hint(prompt: str) -> str:
     normalized = prompt.lower()
-    shared_terms = ("api response", "api request", "payload", "schema", "serialization", "contract", "@asset-allocation/contracts", "asset-allocation-contracts")
+    shared_terms = (
+        "api response",
+        "api request",
+        "payload",
+        "schema",
+        "serialization",
+        "contract",
+        "@asset-allocation/contracts",
+        "asset-allocation-contracts",
+    )
     if any(term in normalized for term in shared_terms):
         return "Potential shared contract surface detected. Route authoring through asset-allocation-contracts first unless local evidence proves this is repo-private."
     return "Before editing, classify the work as local-only or contracts-repo-first if shared shapes are involved."
@@ -91,6 +150,7 @@ def main() -> int:
             "- Run software-testing-validation-architect before qa-release-gate-agent when behavior, data, tests, CI, or release risk changes.",
             "- If the prompt asks to finish, commit, push, open a PR, merge, or complete workflows, run the git-hygiene-orchestrator finish workflow before closeout.",
             f"- Contract routing: {contract_hint(prompt)}",
+            *azure_devops_agent_authority_lines(),
         ]
     )
     return emit_json(additional_context("UserPromptSubmit", context))
